@@ -12,7 +12,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::McpProc;
-use rmcp::serde_json::{Value, json};
+use serde_json::{Value, json};
 
 const EXE: &str = env!("CARGO_BIN_EXE_nas-mcp");
 
@@ -68,7 +68,7 @@ fn g5_protocol_over_stdio() {
             json!(!r["structuredContent"]["ok"].as_bool().unwrap_or(false))
         );
         let text = r["content"][0]["text"].as_str().expect("text");
-        let parsed: Value = rmcp::serde_json::from_str(text).expect("json text");
+        let parsed: Value = serde_json::from_str(text).expect("json text");
         assert_eq!(parsed, r["structuredContent"]);
     }
 

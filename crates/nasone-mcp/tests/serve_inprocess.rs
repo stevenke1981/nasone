@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use nasone_core::registry::Risk;
-use rmcp::serde_json::{Value, json};
+use serde_json::{Value, json};
 use support::{CLIENT_NAME, error_code, start};
 
 fn names(tools: &[Value]) -> BTreeSet<String> {

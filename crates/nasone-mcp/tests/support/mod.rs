@@ -2,8 +2,8 @@
 //! backend, a test registry (probe, read, write, a destructive write and a
 //! gated slow probe) and a raw JSON-RPC client over a `tokio::io::duplex`.
 //!
-//! Serde, schemars and serde_json come through `rmcp`'s re-exports because
-//! the crate declares no direct dependency on them.
+//! Serde derives and schemars come through `rmcp`'s re-exports because the
+//! crate declares no direct dependency on them.
 #![allow(dead_code)]
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -24,7 +24,7 @@ use nasone_core::registry::{
 use nasone_mcp::{ServeError, ServeOptions, serve_transport};
 use rmcp::schemars::JsonSchema;
 use rmcp::serde::{Deserialize, Serialize};
-use rmcp::serde_json::{Map, Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
 use tokio::task::JoinHandle;
 
@@ -523,7 +523,7 @@ pub fn envelope_of(result: &Value) -> Value {
         .as_str()
         .unwrap_or_else(|| panic!("content[0].text missing: {result}"));
     assert_eq!(result["content"][0]["type"], json!("text"));
-    let parsed: Value = rmcp::serde_json::from_str(text).expect("content text is JSON");
+    let parsed: Value = serde_json::from_str(text).expect("content text is JSON");
     assert_eq!(parsed, sc, "content text differs from structuredContent");
     let ok = sc["ok"].as_bool().expect("ok is bool");
     assert_eq!(
@@ -532,7 +532,7 @@ pub fn envelope_of(result: &Value) -> Value {
         "isError must be !ok: {result}"
     );
     let env: Envelope =
-        rmcp::serde_json::from_value(sc.clone()).expect("structuredContent is an Envelope");
+        serde_json::from_value(sc.clone()).expect("structuredContent is an Envelope");
     env.check_invariants()
         .unwrap_or_else(|e| panic!("envelope invariant: {e}: {sc}"));
     for key in [

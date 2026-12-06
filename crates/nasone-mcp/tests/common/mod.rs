@@ -4,8 +4,6 @@
 //!
 //! It speaks raw newline-delimited JSON-RPC over std::process pipes (no rmcp client)
 //! and enforces: every stdout line is single-line, valid UTF-8, valid JSON.
-//! `serde_json` is reached through `rmcp`'s re-export: the crate has no direct
-//! `serde_json` dependency.
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Write};
@@ -14,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rmcp::serde_json::{self, Value, json};
+use serde_json::{Value, json};
 
 pub struct McpProc {
     child: Child,
