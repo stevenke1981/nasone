@@ -1,14 +1,12 @@
 //! End-to-end check of the F-02 public API: registry → input validation →
 //! policy → envelope, as a front end would use it.
 
-use nasone_core::backend::BackendInfo;
-use nasone_core::envelope::{Envelope, Meta};
-use nasone_core::error::ErrorCode;
-use nasone_core::invoke::{Actor, ActorKind, InvokeRequest, Via};
+use nasone_core::backend::{BackendInfo, Txn, View};
+use nasone_core::envelope::{Envelope, Meta, Plan};
+use nasone_core::error::{ErrorCode, NasError};
+use nasone_core::invoke::{Actor, ActorKind, Ctx, InvokeRequest, Via};
 use nasone_core::policy::{PolicyRequest, Profile, evaluate};
-use nasone_core::registry::{
-    CapabilityDescriptor, CapabilityKind, CapabilitySpec, Example, Registry, Risk, Stability,
-};
+use nasone_core::registry::{CapabilitySpec, Example, Registry, Risk, Stability, WriteCapability};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -44,6 +42,25 @@ const SPEC: CapabilitySpec = CapabilitySpec {
     tags: &["share"],
 };
 
+struct ShareCreate;
+
+impl WriteCapability for ShareCreate {
+    type Input = ShareCreateInput;
+    type Output = ShareOut;
+    const SPEC: CapabilitySpec = SPEC;
+    fn plan(&self, _: &Ctx<'_>, _: &dyn View, _: &ShareCreateInput) -> Result<Plan, NasError> {
+        Err(NasError::internal("not executed in this test"))
+    }
+    fn apply(
+        &self,
+        _: &Ctx<'_>,
+        _: &mut dyn Txn,
+        _: ShareCreateInput,
+    ) -> Result<ShareOut, NasError> {
+        Err(NasError::internal("not executed in this test"))
+    }
+}
+
 fn meta() -> Meta {
     Meta {
         profile: "default".into(),
@@ -57,11 +74,7 @@ fn meta() -> Meta {
 #[test]
 fn front_end_flow() {
     let mut reg = Registry::new();
-    reg.register_descriptor(CapabilityDescriptor::new::<ShareCreateInput, ShareOut>(
-        SPEC,
-        CapabilityKind::Write,
-    ))
-    .expect("register");
+    reg.register_write(ShareCreate).expect("register");
 
     let actor = Actor::new(ActorKind::Agent, "test", Via::Mcp);
     let req = InvokeRequest::from_raw_input(

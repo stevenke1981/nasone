@@ -500,11 +500,91 @@ fn dry_run_returns_plan_and_writes_nothing() {
     assert_eq!(audit_count(&h), 1);
 }
 
+fn reason(env: &Envelope) -> Value {
+    env.error
+        .as_ref()
+        .map(|e| e.details["reason"].clone())
+        .unwrap_or(Value::Null)
+}
+
 #[test]
 fn dry_run_on_read_is_rejected() {
     let h = harness();
-    let env = call(&h, "share.list", json!({"dry_run": true}));
+    for v in [json!(true), json!(false)] {
+        let env = call(&h, "share.list", json!({"dry_run": v}));
+        assert_eq!(code(&env), Some(ErrorCode::Validation), "{v}");
+        assert_eq!(reason(&env), json!("transport_field_not_supported"));
+    }
+    let env = h
+        .invoker
+        .invoke(InvokeRequest::new("system.info", json!({}), actor()).with_dry_run(true));
+    assert_eq!(reason(&env), json!("transport_field_not_supported"));
+}
+
+#[test]
+fn non_boolean_dry_run_never_executes() {
+    let h = harness();
+    for bad in [json!(null), json!(0), json!("false"), json!({})] {
+        // CLI-style: raw input handed to the invoker
+        let env = call(
+            &h,
+            "share.create",
+            json!({"name": "media", "volume": "volume1", "dry_run": bad}),
+        );
+        assert_eq!(code(&env), Some(ErrorCode::Validation), "cli {bad}");
+        assert_eq!(reason(&env), json!("type_mismatch"), "cli {bad}");
+        // MCP-style: request built with from_raw_input
+        let e = InvokeRequest::from_raw_input(
+            "share.create",
+            json!({"name": "media", "volume": "volume1", "dry_run": bad}),
+            actor(),
+        )
+        .expect_err("from_raw_input rejects");
+        assert_eq!(e.code, ErrorCode::Validation, "mcp {bad}");
+        assert_eq!(e.details["reason"], json!("type_mismatch"), "mcp {bad}");
+    }
+    assert_nothing_written(&h);
+}
+
+#[test]
+fn confirm_token_is_not_supported_in_first_batch() {
+    let h = harness();
+    // in the raw input
+    let env = call(
+        &h,
+        "share.create",
+        json!({"name": "media", "volume": "volume1", "confirm_token": "tok"}),
+    );
     assert_eq!(code(&env), Some(ErrorCode::Validation));
+    assert_eq!(reason(&env), json!("transport_field_not_supported"));
+    // via from_raw_input (MCP path) and as a request field
+    let req = InvokeRequest::from_raw_input(
+        "share.create",
+        json!({"name": "media", "volume": "volume1", "confirm_token": "tok"}),
+        actor(),
+    )
+    .expect("well-typed");
+    assert_eq!(req.confirm_token.as_deref(), Some("tok"));
+    let env = h.invoker.invoke(req);
+    env.check_invariants().expect("invariants");
+    assert_eq!(reason(&env), json!("transport_field_not_supported"));
+    let mut req = InvokeRequest::new("share.list", json!({}), actor());
+    req.confirm_token = Some("tok".into());
+    let env = h.invoker.invoke(req);
+    assert_eq!(reason(&env), json!("transport_field_not_supported"));
+    assert_nothing_written(&h);
+}
+
+#[test]
+fn explicit_false_dry_run_executes_write() {
+    let h = harness();
+    let env = call(
+        &h,
+        "share.create",
+        json!({"name": "media", "volume": "volume1", "dry_run": false}),
+    );
+    assert!(env.ok && !env.dry_run, "{env:?}");
+    assert_eq!(env.meta.revision, Some(1));
 }
 
 #[test]

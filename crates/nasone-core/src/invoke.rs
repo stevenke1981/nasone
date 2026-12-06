@@ -20,7 +20,7 @@ use crate::domain::Revision;
 use crate::envelope::{Envelope, Meta, Plan};
 use crate::error::{ErrorCode, NasError};
 use crate::policy::{PolicyRequest, Profile, ResolvedProfile, evaluate, profile_dir};
-use crate::registry::{Handler, Registry, Risk, strip_transport_fields};
+use crate::registry::{Handler, Registry, Risk, TransportFields, strip_transport_fields};
 
 /// Who is acting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -93,7 +93,13 @@ impl InvokeRequest {
 
     /// Builds a request from raw front-end input, moving `dry_run` and
     /// `confirm_token` out of `input` (ADR-001 §4.1). Fails with
-    /// `E_VALIDATION` if they have the wrong type.
+    /// `E_VALIDATION` if they have the wrong type, including an explicit
+    /// `null`. Whether the capability accepts them is checked by the invoker.
+    ///
+    /// An explicit `"dry_run": false` becomes `dry_run = false` here and is
+    /// indistinguishable from absence afterwards; pass the raw input to
+    /// [`InvokeRequest::new`] instead when the invoker should also reject a
+    /// `dry_run` key on read/probe capabilities.
     pub fn from_raw_input(
         capability: impl Into<String>,
         mut input: Value,
@@ -103,7 +109,7 @@ impl InvokeRequest {
         Ok(Self {
             capability: capability.into(),
             input,
-            dry_run: transport.dry_run,
+            dry_run: transport.is_dry_run(),
             confirm_token: transport.confirm_token,
             actor,
         })
@@ -407,26 +413,19 @@ impl LocalInvoker {
         &self,
         req: &InvokeRequest,
         input: Value,
-        dry_run: bool,
+        transport: &TransportFields,
         request_id: &str,
         revision: &mut Option<Revision>,
     ) -> Result<Outcome, NasError> {
+        let dry_run = transport.is_dry_run();
         let cap = self.registry.get(&req.capability).ok_or_else(|| {
             NasError::not_found(format!("unknown capability `{}`", req.capability))
                 .with_detail("capability", req.capability.as_str())
                 .with_hint("see `nas help`")
         })?;
         let id = cap.id();
+        cap.check_transport(transport)?;
         cap.validate_input(&input)?;
-        let is_write = matches!(cap.handler(), Some(Handler::Write(_)));
-        if dry_run && !is_write {
-            return Err(NasError::validation(format!(
-                "`{id}` does not change state; dry-run applies only to write capabilities"
-            ))
-            .with_detail("capability", id)
-            .with_detail("field", "dry_run")
-            .with_detail("reason", "dry_run_not_supported"));
-        }
         let info = self.backend.info();
         let risk = cap.spec().risk;
         evaluate(&PolicyRequest {
@@ -562,11 +561,16 @@ impl Invoker for LocalInvoker {
         let request_id = self.next_request_id();
         let mut input = req.input.clone();
         let mut revision = None;
+        // Transport fields may arrive as request fields or still inside the
+        // raw input; both are checked against what the capability exposes.
         let (dry_run, result) = match strip_transport_fields(&mut input) {
             Ok(t) => {
-                let dry_run = req.dry_run || t.dry_run;
-                let r = self.run(&req, input, dry_run, &request_id, &mut revision);
-                (dry_run, r)
+                let transport = TransportFields {
+                    dry_run: if req.dry_run { Some(true) } else { t.dry_run },
+                    confirm_token: req.confirm_token.clone().or(t.confirm_token),
+                };
+                let r = self.run(&req, input, &transport, &request_id, &mut revision);
+                (transport.is_dry_run(), r)
             }
             Err(e) => (req.dry_run, Err(e)),
         };
@@ -617,9 +621,18 @@ mod tests {
         assert!(r.dry_run);
         assert_eq!(r.confirm_token.as_deref(), Some("t"));
 
-        let e = InvokeRequest::from_raw_input("share.create", json!({"dry_run": "x"}), actor())
-            .expect_err("bad");
-        assert_eq!(e.code, ErrorCode::Validation);
+        for bad in [
+            json!({"dry_run": "x"}),
+            json!({"dry_run": null}),
+            json!({"dry_run": 1}),
+            json!({"confirm_token": null}),
+            json!({"confirm_token": 7}),
+        ] {
+            let e = InvokeRequest::from_raw_input("share.create", bad.clone(), actor())
+                .expect_err("bad");
+            assert_eq!(e.code, ErrorCode::Validation, "{bad}");
+            assert_eq!(e.details["reason"], json!("type_mismatch"), "{bad}");
+        }
 
         let r = InvokeRequest::new("share.list", json!({}), actor()).with_dry_run(true);
         assert!(r.dry_run && r.confirm_token.is_none());

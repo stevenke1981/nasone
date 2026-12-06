@@ -552,40 +552,82 @@ pub fn analyze_input_schema(schema: &Value) -> Result<Vec<InputField>, FlatError
 /// Transport fields removed from the input before validation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TransportFields {
-    /// `dry_run` (absent or null ⇒ false).
-    pub dry_run: bool,
-    /// `confirm_token`, if given.
+    /// `dry_run`, if present (always a boolean; `null` is rejected).
+    pub dry_run: Option<bool>,
+    /// `confirm_token`, if present (always a string; `null` is rejected).
     pub confirm_token: Option<String>,
 }
 
+impl TransportFields {
+    /// Whether a dry-run was requested.
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run == Some(true)
+    }
+}
+
+fn transport_type_error(field: &str, expected: &str) -> NasError {
+    NasError::validation(format!("`{field}` must be a {expected}"))
+        .with_detail("field", field)
+        .with_detail("reason", "type_mismatch")
+        .with_detail("expected", expected)
+}
+
 /// Removes `dry_run` and `confirm_token` from a JSON object input and returns
-/// them. Non-object input is left untouched (validation rejects it later).
+/// them. Types are strict: `dry_run` must be a boolean and `confirm_token` a
+/// string; an explicit `null` or any other type is `E_VALIDATION` (it never
+/// defaults to executing). Non-object input is left untouched (validation
+/// rejects it later). Whether the capability accepts the fields at all is
+/// checked by [`RegisteredCapability::check_transport`].
 pub fn strip_transport_fields(input: &mut Value) -> Result<TransportFields, NasError> {
     let mut out = TransportFields::default();
     let Value::Object(obj) = input else {
         return Ok(out);
     };
     match obj.remove("dry_run") {
-        None | Some(Value::Null) => {}
-        Some(Value::Bool(b)) => out.dry_run = b,
-        Some(_) => {
-            return Err(NasError::validation("`dry_run` must be a boolean")
-                .with_detail("field", "dry_run")
-                .with_detail("reason", "type_mismatch")
-                .with_detail("expected", "boolean"));
-        }
+        None => {}
+        Some(Value::Bool(b)) => out.dry_run = Some(b),
+        Some(_) => return Err(transport_type_error("dry_run", "boolean")),
     }
     match obj.remove("confirm_token") {
-        None | Some(Value::Null) => {}
+        None => {}
         Some(Value::String(s)) => out.confirm_token = Some(s),
-        Some(_) => {
-            return Err(NasError::validation("`confirm_token` must be a string")
-                .with_detail("field", "confirm_token")
-                .with_detail("reason", "type_mismatch")
-                .with_detail("expected", "string"));
-        }
+        Some(_) => return Err(transport_type_error("confirm_token", "string")),
     }
     Ok(out)
+}
+
+fn transport_not_supported(capability: &str, field: &str, why: &str) -> NasError {
+    validation_error(
+        capability,
+        format!("`{capability}` does not accept `{field}`: {why}"),
+        "transport_field_not_supported",
+    )
+    .with_detail("field", field)
+}
+
+/// Checks which transport fields `kind` exposes: `dry_run` only on write
+/// capabilities; `confirm_token` on none in the first batch (plan tokens are
+/// second batch).
+fn check_transport_for(
+    capability: &str,
+    kind: CapabilityKind,
+    t: &TransportFields,
+) -> Result<(), NasError> {
+    if t.dry_run.is_some() && kind != CapabilityKind::Write {
+        return Err(transport_not_supported(
+            capability,
+            "dry_run",
+            "dry-run applies only to write capabilities",
+        ));
+    }
+    if t.confirm_token.is_some() {
+        return Err(transport_not_supported(
+            capability,
+            "confirm_token",
+            "no capability takes a plan token in this release",
+        ));
+    }
+    Ok(())
 }
 
 /// Deserialization check against the typed input.
@@ -929,6 +971,18 @@ impl RegisteredCapability {
         self.handler.as_ref()
     }
 
+    /// Rejects transport fields this capability does not expose
+    /// (`E_VALIDATION`, reason `transport_field_not_supported`).
+    pub fn check_transport(&self, t: &TransportFields) -> Result<(), NasError> {
+        check_transport_for(self.id(), self.kind(), t)
+    }
+
+    /// Whether the capability has an executable handler. Only executable
+    /// capabilities are listed by [`Registry::iter`] and the catalog.
+    pub fn is_executable(&self) -> bool {
+        self.handler.is_some()
+    }
+
     /// Validates input whose transport fields were already stripped.
     pub fn validate_input(&self, input: &Value) -> Result<(), NasError> {
         validate_against(self.id(), &self.fields, self.descriptor.validator, input)
@@ -1226,11 +1280,7 @@ impl Registry {
             let mut args: Value =
                 serde_json::from_str(ex.args).map_err(|e| invalid(format!("not JSON: {e}")))?;
             let transport = strip_transport_fields(&mut args).map_err(|e| invalid(e.message))?;
-            if d.kind != CapabilityKind::Write && transport != TransportFields::default() {
-                return Err(invalid(
-                    "transport fields are only allowed for write capabilities".into(),
-                ));
-            }
+            check_transport_for(id, d.kind, &transport).map_err(|e| invalid(e.message))?;
             validate_against(id, &fields, d.validator, &args).map_err(|e| invalid(e.message))?;
         }
         Ok(RegisteredCapability {
@@ -1242,9 +1292,13 @@ impl Registry {
         })
     }
 
-    /// Checks and registers a descriptor without an executable handler
-    /// (catalog-only; invoking it yields `E_INTERNAL`). Prefer
+    /// Checks and registers a descriptor without an executable handler. Such
+    /// entries take part in registration checks and [`Registry::get`] but are
+    /// never listed: [`Registry::iter`], [`Registry::by_mcp_tool`],
+    /// [`Registry::by_cli_path`] and [`Registry::catalog`] skip them, and
+    /// invoking one yields `E_INTERNAL`. Front ends must use
     /// `register_probe/read/write`.
+    #[doc(hidden)]
     pub fn register_descriptor(&mut self, d: CapabilityDescriptor) -> Result<(), RegistryError> {
         self.insert(d, None)
     }
@@ -1285,23 +1339,24 @@ impl Registry {
 
     /// Looks up a capability by MCP tool name.
     pub fn by_mcp_tool(&self, tool: &str) -> Option<&RegisteredCapability> {
-        self.entries.values().find(|e| e.mcp_tool == tool)
+        self.iter().find(|e| e.mcp_tool == tool)
     }
 
     /// Looks up a capability by exact CLI path.
     pub fn by_cli_path<S: AsRef<str>>(&self, path: &[S]) -> Option<&RegisteredCapability> {
-        self.entries.values().find(|e| {
+        self.iter().find(|e| {
             e.cli_path.len() == path.len()
                 && e.cli_path.iter().zip(path).all(|(a, b)| a == b.as_ref())
         })
     }
 
-    /// All capabilities, ordered by id.
+    /// Executable capabilities, ordered by id (the source for help, MCP
+    /// tools/list and xtask).
     pub fn iter(&self) -> impl Iterator<Item = &RegisteredCapability> {
-        self.entries.values()
+        self.entries.values().filter(|e| e.is_executable())
     }
 
-    /// Number of registered capabilities.
+    /// Number of registered entries, including descriptor-only ones.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -1325,6 +1380,7 @@ impl Registry {
                 .with_hint("see `nas help`")
         })?;
         let transport = strip_transport_fields(&mut input)?;
+        cap.check_transport(&transport)?;
         cap.validate_input(&input)?;
         Ok((input, transport))
     }
@@ -1332,8 +1388,7 @@ impl Registry {
     /// Builds the catalog for the given backend (ADR-001 §4 help).
     pub fn catalog(&self, backend: &BackendInfo) -> Catalog {
         let capabilities = self
-            .entries
-            .values()
+            .iter()
             .map(|e| {
                 let spec = e.spec();
                 let mut availability = BTreeMap::new();
@@ -1512,13 +1567,6 @@ mod tests {
         }
     }
 
-    fn create(id: &'static str) -> CapabilityDescriptor {
-        CapabilityDescriptor::new::<CreateInput, Out>(
-            spec(id, Risk::Write, EX_CREATE),
-            CapabilityKind::Write,
-        )
-    }
-
     fn list(id: &'static str) -> CapabilityDescriptor {
         CapabilityDescriptor::new::<NoInput, Out>(
             spec(id, Risk::Read, EX_EMPTY),
@@ -1528,8 +1576,8 @@ mod tests {
 
     fn registry() -> Registry {
         let mut r = Registry::new();
-        assert_eq!(r.register_descriptor(create("share.create")), Ok(()));
-        assert_eq!(r.register_descriptor(list("share.list")), Ok(()));
+        assert_eq!(r.register_write(TWrite), Ok(()));
+        assert_eq!(r.register_read(TRead), Ok(()));
         r
     }
 
@@ -1997,12 +2045,12 @@ mod tests {
         let (input, t) = r
             .prepare_input(
                 "share.create",
-                json!({"name":"m","volume":"v","dry_run":true,"confirm_token":"t"}),
+                json!({"name":"m","volume":"v","dry_run":true}),
             )
             .expect("valid");
         assert_eq!(input, json!({"name":"m","volume":"v"}));
-        assert!(t.dry_run);
-        assert_eq!(t.confirm_token.as_deref(), Some("t"));
+        assert!(t.is_dry_run());
+        assert_eq!(t.confirm_token, None);
 
         let e = r
             .prepare_input("share.nope", json!({}))
@@ -2046,6 +2094,82 @@ mod tests {
             .prepare_input("share.create", json!({"name":"m","volume":"v","dry_run":1}))
             .expect_err("bad dry_run");
         assert_eq!(e.code, ErrorCode::Validation);
+    }
+
+    #[test]
+    fn transport_fields_are_locked_down() {
+        let r = registry();
+        // dry_run on a write: booleans only; null never defaults to executing
+        for bad in [json!(null), json!(1), json!("true"), json!([])] {
+            let e = r
+                .prepare_input(
+                    "share.create",
+                    json!({"name":"m","volume":"v","dry_run": bad}),
+                )
+                .expect_err("bad dry_run");
+            assert_eq!(e.code, ErrorCode::Validation, "{bad}");
+            assert_eq!(reason(&e), "type_mismatch", "{bad}");
+        }
+        let (_, t) = r
+            .prepare_input(
+                "share.create",
+                json!({"name":"m","volume":"v","dry_run":false}),
+            )
+            .expect("explicit false");
+        assert_eq!(t.dry_run, Some(false));
+        // confirm_token is exposed by no capability in the first batch
+        for (id, input) in [
+            (
+                "share.create",
+                json!({"name":"m","volume":"v","confirm_token":"t"}),
+            ),
+            ("share.list", json!({"confirm_token":"t"})),
+        ] {
+            let e = r.prepare_input(id, input).expect_err("token");
+            assert_eq!(e.code, ErrorCode::Validation, "{id}");
+            assert_eq!(reason(&e), "transport_field_not_supported", "{id}");
+            assert_eq!(e.details["field"], json!("confirm_token"));
+        }
+        // dry_run (even false) is not exposed by read capabilities
+        for v in [json!(true), json!(false)] {
+            let e = r
+                .prepare_input("share.list", json!({"dry_run": v}))
+                .expect_err("read dry_run");
+            assert_eq!(reason(&e), "transport_field_not_supported", "{v}");
+            assert_eq!(e.details["field"], json!("dry_run"));
+        }
+    }
+
+    #[test]
+    fn descriptor_only_entries_are_not_listed() {
+        let mut r = registry();
+        assert_eq!(r.register_descriptor(list("system.ghost")), Ok(()));
+        // still subject to registration checks
+        assert!(matches!(
+            r.register_probe(GhostProbe),
+            Err(RegistryError::DuplicateId { .. })
+        ));
+        assert!(r.get("system.ghost").is_some());
+        assert!(r.iter().all(|c| c.id() != "system.ghost"));
+        assert!(r.by_mcp_tool("nas_system_ghost").is_none());
+        assert!(r.by_cli_path(&["system", "ghost"]).is_none());
+        let cat = r.catalog(&BackendInfo {
+            kind: "mock",
+            simulated: true,
+            supported: &["system.ghost"],
+        });
+        let ids: Vec<&str> = cat.capabilities.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["share.create", "share.list"]);
+    }
+
+    struct GhostProbe;
+    impl ProbeCapability for GhostProbe {
+        type Input = NoInput;
+        type Output = Out;
+        const SPEC: CapabilitySpec = spec("system.ghost", Risk::Read, EX_EMPTY);
+        fn run(&self, _: &Ctx<'_>, _: NoInput) -> Result<Out, NasError> {
+            Err(NasError::internal("unused"))
+        }
     }
 
     #[test]
