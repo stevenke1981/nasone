@@ -27,7 +27,7 @@
 | L-07 | CLI golden、MCP 協定、兩入口相等性測試 | claude | Sonnet 5.5 | L-02、L-04 | `claude/dev` | todo | - |
 | X-01 | ADR 第 7 節 G1–G11 跨行程驗收 | claude 撰寫，codex 複核 | Sonnet 5.5／GPT-6.2 Sol high | L-03、L-06、L-07 | `claude/dev` | todo | - |
 | X-02 | 效能樣本、平台紀錄、獨立審查與首批簽核 | codex | GPT-6.2 Sol high | X-01 | `codex/dev` | todo | - |
-| C-10 | DSM WebAPI 佐證紀錄 | codex | GPT-6.2 Sol medium | 無 | `codex/dev` | todo | - |
+| C-10 | DSM WebAPI 佐證紀錄 | codex | Codex | 無 | `main`（設計文件） | done | [21 項對照與 9 個原廠來源](../design/DSM-WEBAPI-EVIDENCE.md)，`5fa2249`，實機 `NOT_RUN` |
 
 ## 共享變更
 
