@@ -449,6 +449,7 @@ dependencies = [
 name = "nasone-doctor"
 version = "0.1.0"
 dependencies = [
+ "nasone-backend-mock",
  "nasone-core",
  "schemars",
  "serde",
