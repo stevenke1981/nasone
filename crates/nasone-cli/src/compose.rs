@@ -38,23 +38,28 @@ pub fn open_backend(state_dir: &Path, profile: &str) -> Result<Arc<dyn Backend>,
     Ok(Arc::new(backend))
 }
 
-/// Builds the capability registry: `nasone_ops` capabilities, plus
-/// `doctor.run` once L-03 is merged.
-pub fn build_registry(env: Option<&RegistryEnv>) -> Result<Registry, NasError> {
-    let mut registry = Registry::new();
-    nasone_ops::register_all(&mut registry).map_err(|e| {
+/// Builds the capability registry (ops plus `doctor.run`) and returns the
+/// doctor's registry handle, which the caller sets to the final shared
+/// registry.
+pub fn build_registry_with_handle(
+    env: Option<&RegistryEnv>,
+) -> Result<(Registry, nasone_doctor::RegistryHandle), NasError> {
+    let bug = |e: &dyn std::fmt::Display| {
         NasError::internal(format!("capability registration failed: {e}"))
             .with_hint("this is a bug; see `nas doctor`")
-    })?;
-    // WIRE: L-03 (origin/claude/doctor):
-    //   let denv = nasone_doctor::DoctorEnv::new(
-    //       env.map(|e| e.state_dir.clone()).unwrap_or_default(),
-    //   )
-    //   .with_config_error(env.and_then(|e| e.config_error.clone()));
-    //   *doctor_handle = Some(denv.registry.clone());   // see Production::registry_shared
-    //   nasone_doctor::register(&mut registry, denv).map_err(..same as above..)?;
-    let _ = env;
-    Ok(registry)
+    };
+    let mut registry = Registry::new();
+    nasone_ops::register_all(&mut registry).map_err(|e| bug(&e))?;
+    let denv = nasone_doctor::DoctorEnv::new(env.map(|e| e.state_dir.clone()).unwrap_or_default())
+        .with_config_error(env.and_then(|e| e.config_error.clone()));
+    let handle = denv.registry.clone();
+    nasone_doctor::register(&mut registry, denv).map_err(|e| bug(&e))?;
+    Ok((registry, handle))
+}
+
+/// Builds the capability registry; see [`build_registry_with_handle`].
+pub fn build_registry(env: Option<&RegistryEnv>) -> Result<Registry, NasError> {
+    build_registry_with_handle(env).map(|(r, _)| r)
 }
 
 /// How the CLI obtains its registry and backend. The binary uses
@@ -74,7 +79,7 @@ pub trait Compose {
 /// The composition used by the `nas` binary.
 #[derive(Debug, Default)]
 pub struct Production {
-    // WIRE: L-03: doctor_handle: std::sync::Mutex<Option<nasone_doctor::RegistryHandle>>,
+    doctor_handle: std::sync::Mutex<Option<nasone_doctor::RegistryHandle>>,
 }
 
 impl Compose for Production {
@@ -83,13 +88,18 @@ impl Compose for Production {
     }
 
     fn registry(&self, env: Option<&RegistryEnv>) -> Result<Registry, NasError> {
-        build_registry(env)
+        let (registry, handle) = build_registry_with_handle(env)?;
+        if let Ok(mut slot) = self.doctor_handle.lock() {
+            *slot = Some(handle);
+        }
+        Ok(registry)
     }
 
-    fn registry_shared(&self, _registry: &Arc<Registry>) {
-        // WIRE: L-03: if let Some(h) = self.doctor_handle.lock()...take() {
-        //     let _ = h.set(Arc::clone(_registry));
-        // }
+    fn registry_shared(&self, registry: &Arc<Registry>) {
+        let handle = self.doctor_handle.lock().ok().and_then(|mut s| s.take());
+        if let Some(h) = handle {
+            let _ = h.set(Arc::clone(registry));
+        }
     }
 
     fn backend(&self, state_dir: &Path, profile: &str) -> Result<Arc<dyn Backend>, NasError> {
@@ -110,8 +120,9 @@ mod tests {
     }
 
     #[test]
-    fn registry_has_the_ops() {
+    fn registry_has_the_ops_and_doctor() {
         let r = build_registry(None).expect("registry");
+        assert!(r.get("doctor.run").is_some_and(|c| c.is_executable()));
         for id in ["system.info", "share.list", "share.create"] {
             assert!(r.get(id).is_some_and(|c| c.is_executable()), "{id}");
             assert!(BACKEND_INFO.supported.contains(&id));

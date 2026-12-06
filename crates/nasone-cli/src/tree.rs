@@ -249,6 +249,15 @@ fn node_command<'a>(name: &str, node: &Node<'a>, top: bool) -> Command {
     for (child, n) in &node.children {
         cmd = cmd.subcommand(node_command(child, n, false));
     }
+    // `nas doctor --category x` is `nas doctor run --category x`: the group
+    // also accepts the flags of its `run` leaf.
+    if !required && let Some(run) = node.children.get("run").and_then(|n| n.leaf) {
+        for arg in capability_command("run", run).get_arguments() {
+            if !arg.is_positional() {
+                cmd = cmd.arg(arg.clone());
+            }
+        }
+    }
     cmd
 }
 
