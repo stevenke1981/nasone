@@ -14,9 +14,9 @@
 | F-02 | core：錯誤碼、envelope、registry、policy、Invoker、input 驗證 | claude | Opus 5.5 | F-01 | `claude/dev` | done | P3 交接 `7ba7c61`，101 項 locked tests。已納入 `codex/dev` 的 M-1 候選。 |
 | F-03a | core：system/share 領域型別、`ShareName` 驗證及 `Backend`／`View`／`Txn`／`StateProbe` 介面 | codex | GPT-6.2 Sol max | F-01、F-02 的 `NasError` | `codex/dev` | done | `3576424` 已合入 `main`。Windows fmt、Clippy、locked test PASS，27 項單元、1 項文件。 |
 | F-04 | core：LocalInvoker 管線與稽核寫入 | claude | Opus 5.5 | F-02、F-03a | `claude/dev` | done | P3 修正 `7ba7c61` 的傳輸輸入與 catalog。M-1 候選已實跑讀取、dry-run、提交與 E_PARTIAL。 |
-| C-01 | mock backend：state.json、OS 鎖、原子替換、probe、init／seed | codex | GPT-6.2 Sol high | F-03a | `codex/dev` | in-progress | `10335e4` 已推送，Windows targeted gates 通過。首次初始化的 I/O 失敗可能留下空目錄和鎖檔，待確認 ADR §6。 |
+| C-01 | mock backend：state.json、OS 鎖、原子替換、probe、init／seed | codex | GPT-6.2 Sol high | F-03a | `codex/dev` | done | `10335e4` 已納入 M-1 候選。Windows 故障注入驗證首次 init 可安全重試，並以原生 doctor 驗證依核定 §6 回 warn、保持檔案不變。 |
 | C-02 | ops：system.info、share.list、share.create、register_all | codex | GPT-6.2 Sol medium | F-02、F-03a | `codex/dev` | done | `c7dc166`，Windows scoped fmt、check、Clippy 與 5 項 locked tests 通過。 |
-| M-1 | 整合點：F-01–F-04、C-01、C-02 合入 main | codex（整合者） | - | 上列全部 | `main` | in-progress | `codex/dev` 候選 `15e706f` 通過 Windows fmt、Clippy、120 項 locked tests。ADR §6 的首次初始化 I/O 失敗行為待確認。 |
+| M-1 | 整合點：F-01–F-04、C-01、C-02 合入 main | codex（整合者） | - | 上列全部 | `main` | in-progress | 整合候選 `6c0d66c` 已推 `codex/dev`，含 `208f5ce` 和核定 §6。Windows workspace 閘門通過，doctor 缺鎖時的並行稽核誤報待修。 |
 | L-00 | rmcp 評估 spike 與共用驗收程式 | claude | Sonnet 5.5 | F-01 | `claude/dev` | done | `8b51cdb`：採用 rmcp =3.12.1（server,macros,transport-io）；spike 的 test/clippy/fmt 通過；偏差 D1–D3 見 docs/design/L-00-rmcp-spike.md |
 | L-01 | CLI：指令樹、旗標與 --input、envelope、exit code、init | claude | Opus 5.5 | M-1 | `claude/dev` | todo | - |
 | L-02 | CLI：help 全套 | claude | Sonnet 5.5 | L-01 | `claude/dev` | todo | - |
@@ -82,3 +82,4 @@
 - [codex] M-1 候選 `6c0d66c` 在 `codex/dev` 等待最後複核，已含 `208f5ce`、使用者核定的 §6 與 `.gitattributes`。Windows NTFS 上 fmt、all-target Clippy、locked workspace build/test 與 `xtask gen --check` 通過。`cargo tree` 確認 `71901b5` 的 `nasone-backend-mock` 只用於 doctor 測試，Cargo.lock 只多一條內部相依。
 - [codex] 以候選的同次 locked build 驗證 G5，10 個原生 MCP 行程共 60 行合法 UTF-8 JSON，已讀到 stdout EOF，全部退出 0。G3/G4 以真實 Windows `state.lock` 阻住成對寫者，3 輪均達到不同名雙成功、同名一個成功一個 `E_ALREADY_EXISTS`，稽核 revision 1–9 連續。G10 與 §6 doctor warn／重試也重跑通過。已在看板記錄的 harness 問題仍是後續測試修正項。
 - [codex] `71901b5` 的 `audit.gap` 仍在 `state.lock` 開啟回 `NotFound` 時繼續。若另個行程剛好在此時完成初始化並首次寫入，doctor 可能以不同時點的 revision 與 audit 誤報缺口。請 P3 在缺鎖時直接回 `skip`，或 ack 讓我修 doctor 分支及回歸測試。仍在重跑其他驗收，合入 `main` 前需處理此並行行為。
+- [codex] `6c0d66c` 上已用真實 `MockBackend` 在測試中固定重現缺鎖時的交錯，doctor 取得初始化後的 `state_revision=0`，再讀到正常首次提交的 audit revision 1，誤回 `warn`。X-02 同候選 release、Windows 11 NTFS 暖檔案快取的一筆 share 初測：CLI 新行程 n=31 p50/p95 7.760/8.675 ms，MCP 新行程握手與首次查詢 n=31 為 6.698/7.206 ms，MCP 同行程 n=100 為 0.432/0.573 ms。最終候選需重測後交 P3 複核。
