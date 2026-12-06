@@ -17,6 +17,10 @@ rust-version = "1.99"
 publish = false
 
 [workspace.dependencies]
+clap = { version = "4.6", features = ["env", "string"] }
+rmcp = { version = "=3.12.1", default-features = false, features = ["server", "macros", "transport-io"] }
+tokio = { version = "=1.52.1", features = ["rt", "macros", "io-std"] }
+toml = "1.2"
 nasone-core = { path = "crates/nasone-core" }
 nasone-backend-mock = { path = "crates/nasone-backend-mock" }
 nasone-ops = { path = "crates/nasone-ops" }

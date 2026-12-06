@@ -10,6 +10,7 @@ name = "nas"
 path = "src/main.rs"
 
 [dependencies]
+clap.workspace = true
 nasone-core.workspace = true
 nasone-ops.workspace = true
 nasone-doctor.workspace = true

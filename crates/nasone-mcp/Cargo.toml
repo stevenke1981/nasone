@@ -10,6 +10,8 @@ name = "nas-mcp"
 path = "src/main.rs"
 
 [dependencies]
+rmcp.workspace = true
+tokio.workspace = true
 nasone-core.workspace = true
 nasone-ops.workspace = true
 nasone-doctor.workspace = true
