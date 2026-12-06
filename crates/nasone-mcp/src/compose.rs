@@ -4,8 +4,7 @@
 //! - Backend: the file-backed mock (`nasone-backend-mock`, C-01).
 //! - Capabilities: `system.info`, `share.list`, `share.create`
 //!   (`nasone_ops::register_all`, C-02).
-//! - `doctor.run` (L-03) is still to be wired; see the `WIRE: L-03` note in
-//!   [`build_registry`].
+//! - `doctor.run` (L-03, `nasone-doctor`), read-only.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -22,17 +21,23 @@ pub fn open_backend(state_dir: &Path, profile: &str) -> Result<Arc<dyn Backend>,
 }
 
 /// Builds the registry of every capability this process serves.
-pub fn build_registry() -> Result<Registry, RegistryError> {
+///
+/// Returns the registry together with the doctor's registry handle; call
+/// [`share_registry`] once the registry is wrapped in an `Arc` so that
+/// doctor's `registry.selfcheck` can inspect it.
+pub fn build_registry(
+    state_dir: &Path,
+    config_error: Option<NasError>,
+) -> Result<(Registry, nasone_doctor::RegistryHandle), RegistryError> {
     let mut registry = Registry::new();
     nasone_ops::register_all(&mut registry)?;
-    // WIRE: L-03 — once `nasone-doctor` lands (origin/claude/doctor):
-    //   nasone_doctor::register(
-    //       &mut registry,
-    //       DoctorEnv::new(state_dir).with_config_error(invoker.config_error().cloned()),
-    //   )?;
-    // then set the env's registry handle once the `Arc<Registry>` exists.
-    // `main` builds the registry before the invoker, so pass
-    // `resolved.config_error.clone()` (the same value the invoker reports)
-    // and thread `state_dir` into this function.
-    Ok(registry)
+    let env = nasone_doctor::DoctorEnv::new(state_dir).with_config_error(config_error);
+    let handle = Arc::clone(&env.registry);
+    nasone_doctor::register(&mut registry, env)?;
+    Ok((registry, handle))
+}
+
+/// Hands the finished registry to doctor (ignored if already set).
+pub fn share_registry(handle: &nasone_doctor::RegistryHandle, registry: &Arc<Registry>) {
+    let _ = handle.set(Arc::clone(registry));
 }

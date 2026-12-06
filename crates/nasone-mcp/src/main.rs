@@ -54,8 +54,12 @@ fn main() -> ExitCode {
             e.message
         );
     }
-    let registry = match compose::build_registry() {
-        Ok(r) => Arc::new(r),
+    let registry = match compose::build_registry(&state_dir, resolved.config_error.clone()) {
+        Ok((r, doctor_handle)) => {
+            let r = Arc::new(r);
+            compose::share_registry(&doctor_handle, &r);
+            r
+        }
         Err(e) => {
             eprintln!("nas-mcp: internal error: registry check failed: {e}");
             return ExitCode::FAILURE;

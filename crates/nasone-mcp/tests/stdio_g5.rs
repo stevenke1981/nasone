@@ -117,7 +117,12 @@ fn g5_protocol_and_tool_calls_over_stdio() {
     names.sort_unstable();
     assert_eq!(
         names,
-        ["nas_share_create", "nas_share_list", "nas_system_info"]
+        [
+            "nas_doctor_run",
+            "nas_share_create",
+            "nas_share_list",
+            "nas_system_info"
+        ]
     );
     for t in &tools {
         assert!(t["outputSchema"].is_object(), "{t}");
@@ -131,6 +136,20 @@ fn g5_protocol_and_tool_calls_over_stdio() {
 
     let env = envelope(&p.call_tool("nas_share_list", json!({})));
     assert_eq!(env["data"]["shares"], json!([]), "{env}");
+
+    // doctor.run is read-only and reports the simulated backend as a warning.
+    let env = envelope(&p.call_tool("nas_doctor_run", json!({})));
+    assert_eq!(env["ok"], json!(true), "{env}");
+    assert_eq!(env["capability"], json!("doctor.run"), "{env}");
+    assert_eq!(env["data"]["summary"]["fail"], json!(0), "{env}");
+    assert!(
+        env["data"]["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .any(|c| c["id"] == json!("backend.mode") && c["status"] == json!("warn")),
+        "{env}"
+    );
 
     let env = envelope(&p.call_tool(
         "nas_share_create",
