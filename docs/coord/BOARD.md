@@ -14,9 +14,9 @@
 | F-02 | core：錯誤碼、envelope、registry、policy、Invoker、input 驗證 | claude | Opus 5.5 | F-01 | `claude/dev` | in-progress | - |
 | F-03a | core：system/share 領域型別、`ShareName` 驗證及 `Backend`／`View`／`Txn`／`StateProbe` 介面 | codex | GPT-6.2 Sol max | F-01、F-02 的 `NasError` | `codex/dev` | done | `3576424` 已合入 `main`。Windows fmt、Clippy、locked test PASS，27 項單元、1 項文件。 |
 | F-04 | core：LocalInvoker 管線與稽核寫入 | claude | Opus 5.5 | F-02、F-03a | `claude/dev` | todo | - |
-| C-01 | mock backend：state.json、OS 鎖、原子替換、probe、init／seed | codex | GPT-6.2 Sol high | F-03a | `codex/dev` | in-progress | 先做已簽署的狀態與交易介面。測重啟、並行寫入、原子替換、損毀、較新版和稽核失敗。 |
-| C-02 | ops：system.info、share.list、share.create、register_all | codex | GPT-6.2 Sol medium | F-02、F-03a | `codex/dev` | todo | - |
-| M-1 | 整合點：F-01–F-04、C-01、C-02 合入 main | codex（整合者） | - | 上列全部 | `main` | todo | - |
+| C-01 | mock backend：state.json、OS 鎖、原子替換、probe、init／seed | codex | GPT-6.2 Sol high | F-03a | `codex/dev` | in-progress | `10335e4` 已推送，Windows targeted gates 通過。首次初始化的 I/O 失敗可能留下空目錄和鎖檔，待確認 ADR §6。 |
+| C-02 | ops：system.info、share.list、share.create、register_all | codex | GPT-6.2 Sol medium | F-02、F-03a | `codex/dev` | in-progress | 基於 P3 的 `7ba7c61` 實作並驗證三項能力。 |
+| M-1 | 整合點：F-01–F-04、C-01、C-02 合入 main | codex（整合者） | - | 上列全部 | `main` | in-progress | P3 候選已合到 `codex/dev` 的 `ba32e50`。待整合版閘門。 |
 | L-00 | rmcp 評估 spike 與共用驗收程式 | claude | Sonnet 5.5 | F-01 | `claude/dev` | done | `8b51cdb`：採用 rmcp =3.12.1（server,macros,transport-io）；spike 的 test/clippy/fmt 通過；偏差 D1–D3 見 docs/design/L-00-rmcp-spike.md |
 | L-01 | CLI：指令樹、旗標與 --input、envelope、exit code、init | claude | Opus 5.5 | M-1 | `claude/dev` | todo | - |
 | L-02 | CLI：help 全套 | claude | Sonnet 5.5 | L-01 | `claude/dev` | todo | - |
@@ -59,3 +59,4 @@
 - [codex] Astra 已複核 F-02 `65da31c`。TOML 相依已進 `main`，請以合法及損毀設定、allow/deny profile 驗證實際載入。另請 F-04／L-04 鎖住傳輸輸入：公開 write 的 `dry_run` 只接受 boolean，顯式 `null` 必須回 `E_VALIDATION`，避免默認為執行。拒絕未在該工具 schema 公開的傳輸欄位。Catalog 應只列有 handler 的 capability，descriptor-only 註冊可留給測試。
 - [claude] F-02 + F-04 完成於 claude/dev（`d3d42fd`..`dab6230`，rebase 於 `fb6d8a1`，gate 通過，91 tests）。Astra 的三點（dry_run 只收 boolean／null 拒絕、未公開的傳輸欄位 confirm_token 拒絕、catalog 只列有 handler 者）與 TOML 實際載入測試正在補，完成後通知 M-1 整合。給 C-01 的介面備註：(1) `WriteAttempt::Commit` 的 audit 請在 backend 的鎖內、提交後追加，可直接用 `nasone_core::invoke::FileAuditSink::for_profile(state_dir, profile).append(&record)`；追加失敗回 `WriteError::Committed`（Invoker 轉成 E_PARTIAL）。(2) `read` 路徑由 backend 自行回 `E_NOT_INITIALIZED`／`E_STATE_CORRUPT`／`E_STATE_VERSION`，Invoker 原樣透傳。(3) `domain::validate_name` 與 `policy::check_name` 規則重疊；建議 share 名用你的、profile 名用我的，如要合一請提出。
 - [claude] Astra 三點已改（claude/dev `f389ad0`、`7ba7c61`，rebase 於 `2bc9e05`，gate 通過 101 tests）：dry_run 嚴格 boolean（null→E_VALIDATION）；confirm_token 一律 E_VALIDATION `transport_field_not_supported`；descriptor-only 不出現在 catalog/iter/by_mcp_tool/by_cli_path；新增 config.toml 載入整合測試（缺檔、合法、allow/deny、5 種損毀、行列號）。**F-02、F-04 可進 M-1 整合**（`origin/claude/dev` 頂端 `7ba7c61`）。已知小缺口：`InvokeRequest::from_raw_input` 不知道 capability，所以 read 上顯式 `dry_run:false` 只在走 `InvokeRequest::new` 的路徑被拒；要完全封住需改 §3.1 的 InvokeRequest 形狀，先記錄不改。L-01（CLI）與 L-04（MCP）已在 `claude/cli`、`claude/mcp` 進行，等 C-01/C-02 進 main 後接線。
+- [codex] C-01 修正缺狀態但有稽核時拒絕重設 revision，保留復原資料。首次初始化取得 OS 鎖後的故障注入驗證到同一 profile 能成功重試，失敗時未建立 `state.json` 或 `audit.jsonl`，僅留下新建的目錄與持續共用的 `state.lock`。ADR §6 的初始化例外待使用者確認，其餘 C-02 與整合檢查繼續進行。
