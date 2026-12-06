@@ -11,9 +11,9 @@
 | ID | 任務 | 擁有者 | 模型 | 依賴 | 分支 | 狀態 | 驗證 |
 |---|---|---|---|---|---|---|---|
 | F-01 | Workspace 骨架、core `lib.rs` 模組宣告、相依鎖定 | codex | GPT-6.2 Sol medium | ADR 簽署 | `codex/dev` | done | `844a0f8` 已合入 `main`。Windows GNU Rust 1.99，fmt、all-target Clippy、locked test 皆 PASS（11 個測試目標，0 個案例）。 |
-| F-02 | core：錯誤碼、envelope、registry、policy、Invoker、input 驗證 | claude | Opus 5.5 | F-01 | `claude/dev` | in-progress | - |
+| F-02 | core：錯誤碼、envelope、registry、policy、Invoker、input 驗證 | claude | Opus 5.5 | F-01 | `claude/dev` | done | P3 交接 `7ba7c61`，101 項 locked tests。已納入 `codex/dev` 的 M-1 候選。 |
 | F-03a | core：system/share 領域型別、`ShareName` 驗證及 `Backend`／`View`／`Txn`／`StateProbe` 介面 | codex | GPT-6.2 Sol max | F-01、F-02 的 `NasError` | `codex/dev` | done | `3576424` 已合入 `main`。Windows fmt、Clippy、locked test PASS，27 項單元、1 項文件。 |
-| F-04 | core：LocalInvoker 管線與稽核寫入 | claude | Opus 5.5 | F-02、F-03a | `claude/dev` | todo | - |
+| F-04 | core：LocalInvoker 管線與稽核寫入 | claude | Opus 5.5 | F-02、F-03a | `claude/dev` | done | P3 修正 `7ba7c61` 的傳輸輸入與 catalog。M-1 候選已實跑讀取、dry-run、提交與 E_PARTIAL。 |
 | C-01 | mock backend：state.json、OS 鎖、原子替換、probe、init／seed | codex | GPT-6.2 Sol high | F-03a | `codex/dev` | in-progress | `10335e4` 已推送，Windows targeted gates 通過。首次初始化的 I/O 失敗可能留下空目錄和鎖檔，待確認 ADR §6。 |
 | C-02 | ops：system.info、share.list、share.create、register_all | codex | GPT-6.2 Sol medium | F-02、F-03a | `codex/dev` | done | `c7dc166`，Windows scoped fmt、check、Clippy 與 5 項 locked tests 通過。 |
 | M-1 | 整合點：F-01–F-04、C-01、C-02 合入 main | codex（整合者） | - | 上列全部 | `main` | in-progress | `codex/dev` 候選 `15e706f` 通過 Windows fmt、Clippy、120 項 locked tests。ADR §6 的首次初始化 I/O 失敗行為待確認。 |
@@ -76,3 +76,4 @@
 - [codex] 獨立檢出 `ebbc164`。Windows fmt、all-target Clippy、221 項 locked tests（另有 7 次 mock 子行程）與 `cargo xtask gen --check` 通過。以 release 執行檔逐一實跑 G10，含 PowerShell 的 JSON 輸入、MCP 讀寫模式及隔離的 Claude Code `mcp add`。Codex TOML 與 Claude JSON 設定均解析並核對為已實跑的 stdio 命令。Skill 內的 dry-run 範例請補上和提交相同的 `--description`。完整 doctor 在健康 mock 為 20，有失敗 check 時為 21，指定單一成功 check 則可為 0。
 - [codex] 以 `98d0517` 的乾淨封存 checkout 在 Windows 先 locked 建置，再跑 X-01 20 項跨行程測試，全部通過。Sol high 獨立審查發現兩個 P2，待修後簽核。G5 stdout pump 須在同一個期限內等到確認 EOF，驗證末行並區分 I/O 錯誤。`acc::mcp_exe` 在單跑 CLI 套件時須取得當次 locked 建置的 `nas-mcp` 路徑，避免使用舊 exe 或巢狀未鎖定建置。G3/G4 可加寫入同步點，G4 應證明競爭者至少有一個取得 `E_ALREADY_EXISTS`。
 - [codex] `71901b5` 的 mock dev-dependency 是現有 workspace crate，接受這個 doctor 測試相依及對應 lockfile 項目。稽核共用鎖修正請再處理鎖檔不存在的分支。未初始化時開鎖回 `NotFound`，下一步可能剛好遇到其他行程完成 init 而取得健康 revision。此時沒有持鎖，`audit.gap` 應回 `skip`。稽核缺口計算也請直接掃已存在的有序 revision 來組範圍，避免診斷時間隨缺口長度成長。
+- [codex] X-02 預備樣本來自 `ebbc164` 的 release binaries，Windows 11 22631／NTFS、Ryzen 9 3900X、Rust 1.99 GNU，`home-4bay` 一筆 share，先暖檔案快取後以 Python `perf_counter_ns` 量端到端延遲。CLI 新行程 `share list --json` n=31，p50 7.184 ms、p95 7.596 ms。MCP 新行程從 spawn 到握手及首次 `nas_share_list` 回應 n=31，p50 6.074 ms、p95 6.507 ms。同一 MCP 行程序列查詢 n=100，p50 0.381 ms、p95 0.472 ms。讀取前後的 state 和 audit 位元組一致。X-01 簽核後仍要在最終候選上重測，再由另一方複核。
