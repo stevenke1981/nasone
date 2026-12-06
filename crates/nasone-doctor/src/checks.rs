@@ -344,7 +344,7 @@ impl Check for AuditGap {
         // append. The try-lock never blocks, so it cannot deadlock a writer.
         let guard = match File::open(&lock_path) {
             Ok(file) => match file.try_lock_shared() {
-                Ok(()) => Some(file),
+                Ok(()) => file,
                 Err(std::fs::TryLockError::WouldBlock) => {
                     return skip("write in progress").evidence(json!({
                         "reason": "write in progress",
@@ -356,7 +356,15 @@ impl Check for AuditGap {
                         .evidence(json!({ "file": path_str(&lock_path), "error": e.to_string() }));
                 }
             },
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            // No lock file means no consistent snapshot is possible: another
+            // process may be initialising and committing right now, so reading
+            // the state and the audit log separately could report a false gap.
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return skip("No state.lock to snapshot the audit log").evidence(json!({
+                    "reason": "no lock file",
+                    "file": path_str(&lock_path),
+                }));
+            }
             Err(e) => {
                 return skip("Cannot open state.lock to snapshot the audit log")
                     .evidence(json!({ "file": path_str(&lock_path), "error": e.to_string() }));

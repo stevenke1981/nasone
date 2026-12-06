@@ -797,3 +797,21 @@ fn mixed_case_profile_uses_the_same_directory_as_the_mock() {
         assert_eq!(gap.evidence["state_revision"], 1);
     }
 }
+
+/// Regression (codex review of `71901b5`): without `state.lock` there is no
+/// consistent snapshot, because another process may be initialising and
+/// committing between the probe and the audit read. Skip instead of guessing.
+#[test]
+fn audit_gap_skips_when_state_lock_is_missing() {
+    let tmp = TempDir::new();
+    let backend = MockBackend::new(tmp.path(), "default").unwrap();
+    backend.init("home-4bay").unwrap();
+    commit_share(&backend, "media");
+    let lock = profile_dir(tmp.path(), "default").join("state.lock");
+    fs::remove_file(&lock).unwrap();
+    let r = run_all(&backend, tmp.path(), None, None);
+    let c = find(&r, "audit.gap");
+    assert_eq!(c.status, CheckStatus::Skip, "{c:#?}");
+    assert_eq!(c.evidence["reason"], "no lock file");
+    assert!(!lock.exists(), "doctor must not recreate state.lock");
+}
