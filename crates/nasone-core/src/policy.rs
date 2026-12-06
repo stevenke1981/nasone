@@ -175,23 +175,32 @@ impl ProfilesConfig {
     }
 }
 
-/// Parses the text of `config.toml`.
+/// Parses and validates the text of `config.toml`.
 ///
-/// TODO(F-02, needs the `toml` crate): the workspace has no TOML parser yet
-/// (shared-change request to codex). Until it lands every present config file
-/// is reported as `E_CONFIG`, which makes the caller fall back to the
-/// read-only profile as specified for unparsable configs. The intended body is
-/// `toml::from_str::<ProfilesConfig>(text)` followed by
-/// [`ProfilesConfig::validate`], mapping the TOML error (with its line/column)
-/// into `E_CONFIG` details.
+/// Errors are `E_CONFIG`; for syntax and schema errors `details` carries the
+/// 1-based `line` and `column` when the parser reports a location (used by
+/// the `config.parse` doctor check).
 pub fn parse_profiles_toml(text: &str) -> Result<ProfilesConfig, NasError> {
-    let _ = text;
-    Err(
-        NasError::config("config.toml parsing is not available in this build")
+    let config: ProfilesConfig = toml::from_str(text).map_err(|e| {
+        let mut err = NasError::config(format!("{CONFIG_FILE}: {}", e.message().trim()))
             .with_detail("file", CONFIG_FILE)
-            .with_detail("reason", "toml_unavailable")
-            .with_hint("remove config.toml to use the built-in default profile"),
-    )
+            .with_detail("reason", "parse_error");
+        if let Some(span) = e.span() {
+            let (line, column) = line_column(text, span.start);
+            err = err.with_detail("line", line).with_detail("column", column);
+        }
+        err
+    })?;
+    config.validate()?;
+    Ok(config)
+}
+
+/// 1-based line and column (in characters) of byte offset `pos` in `text`.
+fn line_column(text: &str, pos: usize) -> (usize, usize) {
+    let before = text.get(..pos).unwrap_or(text);
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    (line, column)
 }
 
 /// Path of `config.toml` under `state_dir`.
@@ -781,9 +790,66 @@ mod tests {
     }
 
     #[test]
-    fn config_parse_is_pending_toml() {
-        let e = parse_profiles_toml("[profiles.default]\n").expect_err("pending");
+    fn config_parse_toml() {
+        let text = concat!(
+            "# profiles\n",
+            "[profiles.default]\n",
+            "max_risk = \"read\"\n",
+            "\n",
+            "[profiles.ops]\n",
+            "allow = [\"share.*\"]\n",
+            "deny = [\"share.create\"]\n",
+        );
+        let cfg = parse_profiles_toml(text).expect("valid");
+        assert_eq!(cfg.profiles["default"].max_risk, Some(Risk::Read));
+        assert_eq!(
+            cfg.profiles["ops"].deny,
+            Some(vec!["share.create".to_owned()])
+        );
+        let r = resolve_profile("ops", Ok(Some(cfg))).expect("ops");
+        assert_eq!(r.profile.max_risk, Risk::Write);
+        assert!(!r.profile.permits("share.create"));
+        assert!(r.profile.permits("share.list"));
+
+        assert_eq!(parse_profiles_toml(""), Ok(ProfilesConfig::default()));
+
+        let e =
+            parse_profiles_toml("[profiles.default]\nmax_risk = \"root\"\n").expect_err("bad risk");
         assert_eq!(e.code, ErrorCode::Config);
+        assert_eq!(e.details["reason"], serde_json::json!("parse_error"));
+        assert_eq!(e.details["line"], serde_json::json!(2));
+
+        let e = parse_profiles_toml("[profiles.default\n").expect_err("syntax");
+        assert_eq!(e.code, ErrorCode::Config);
+        assert_eq!(e.details["line"], serde_json::json!(1));
+
+        for (bad, why) in [
+            ("[profiles.default]\nmax_rsk = \"read\"\n", "unknown key"),
+            ("[other]\nx = 1\n", "unknown table"),
+            ("[profiles.CON]\n", "device name"),
+            ("[profiles.ops]\nallow = [\"Share/*\"]\n", "bad glob"),
+        ] {
+            let e = parse_profiles_toml(bad).expect_err(why);
+            assert_eq!(e.code, ErrorCode::Config, "{why}");
+        }
+    }
+
+    #[test]
+    fn load_config_reads_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "nasone-policy-cfg-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(config_path(&dir), "[profiles.ro]\nmax_risk = \"read\"\n").expect("write");
+        let cfg = load_profiles_config(&dir).expect("load").expect("some");
+        assert!(cfg.profiles.contains_key("ro"));
+        std::fs::write(config_path(&dir), "not toml [").expect("write");
+        let r = resolve_profile("default", load_profiles_config(&dir)).expect("fallback");
+        assert_eq!(r.profile.max_risk, Risk::Read);
+        assert_eq!(r.config_error.map(|e| e.code), Some(ErrorCode::Config));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]
