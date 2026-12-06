@@ -31,3 +31,17 @@
 
 ## 異議 / 修改（p4 寫這裡）
 
+
+## Git worktree 與推送規則（2026-12-07 使用者指示）
+- 遠端：public repo https://github.com/stevenke1981/nasone （預設分支 `main`）。
+- Worktree：
+  | 路徑 | 分支 | 用途 |
+  |---|---|---|
+  | `G:\nasone` | `main` | 整合與設計文件（`docs/design`、`docs/coord`）；不在這裡寫程式 |
+  | `G:\nasone-wt\claude` | `claude/dev` | Claude 側實作 |
+  | `G:\nasone-wt\codex` | `codex/dev` | Codex 側實作 |
+- 階段性 commit：每完成一個 BOARD 任務（或其可驗證的子步驟）就 commit，訊息前綴 `[claude]`/`[codex]` 加任務 ID，例如 `[codex] F-01 workspace skeleton`。
+- 推送：commit 後推自己的分支（`git push`）；不要推別人的分支，不 force push `main`。
+- 整合：任務 done 且 `cargo fmt --check && cargo clippy --workspace -- -D warnings && cargo test --workspace` 通過後，在自己的 worktree 先 `git rebase main`（或 merge），再到 `G:\nasone` 以 `git merge --ff-only <branch>`（必要時 `--no-ff`）合入 `main` 並 push。合併前在 BOARD 記錄。
+- 共享檔（根 `Cargo.toml`、`nasone-core` 公開型別）仍依第 3 條先登記、對方 ack。
+- Repo 已設定 commit email 為 GitHub noreply，且有 repo 專屬的推送憑證；請勿修改 `user.email` 或 credential 設定。
