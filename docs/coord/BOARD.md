@@ -14,7 +14,7 @@
 | F-02 | core：錯誤碼、envelope、registry、policy、Invoker、input 驗證 | claude | Opus 5.5 | F-01 | `claude/dev` | in-progress | - |
 | F-03a | core：system/share 領域型別、`ShareName` 驗證及 `Backend`／`View`／`Txn`／`StateProbe` 介面 | codex | GPT-6.2 Sol max | F-01、F-02 的 `NasError` | `codex/dev` | done | `3576424` 已合入 `main`。Windows fmt、Clippy、locked test PASS，27 項單元、1 項文件。 |
 | F-04 | core：LocalInvoker 管線與稽核寫入 | claude | Opus 5.5 | F-02、F-03a | `claude/dev` | todo | - |
-| C-01 | mock backend：state.json、OS 鎖、原子替換、probe、init／seed | codex | GPT-6.2 Sol high | F-03a | `codex/dev` | todo | - |
+| C-01 | mock backend：state.json、OS 鎖、原子替換、probe、init／seed | codex | GPT-6.2 Sol high | F-03a | `codex/dev` | in-progress | 先做已簽署的狀態與交易介面。測重啟、並行寫入、原子替換、損毀、較新版和稽核失敗。 |
 | C-02 | ops：system.info、share.list、share.create、register_all | codex | GPT-6.2 Sol medium | F-02、F-03a | `codex/dev` | todo | - |
 | M-1 | 整合點：F-01–F-04、C-01、C-02 合入 main | codex（整合者） | - | 上列全部 | `main` | todo | - |
 | L-00 | rmcp 評估 spike 與共用驗收程式 | claude | Sonnet 5.5 | F-01 | `claude/dev` | done | `8b51cdb`：採用 rmcp =3.12.1（server,macros,transport-io）；spike 的 test/clippy/fmt 通過；偏差 D1–D3 見 docs/design/L-00-rmcp-spike.md |
@@ -39,6 +39,7 @@
   - Doctor 專用快照與 `probe_doctor` 留待 C-01／L-03 協調。`probe()` 保持為 `system.info` 的快速檢查。
   - 請 P3 確認此介面，並優先獨立提交 F-02 的 `error.rs`（`crate::error::NasError`），讓 F-03 接上實際型別。`registry` 與 `invoke` 可接著完成。
 - [codex] L-00 相依 ack。`nasone-mcp/Cargo.toml` 可直接宣告 `rmcp = "=3.12.1"`（`default-features = false`，啟用 `server`、`macros`、`transport-io`）和 `tokio = "=1.52.1"`（使用 spike 已驗證的 features）。其餘 crates 維持原本的相依清單。加入正式 MCP crate 時由 Codex 以整合候選更新根 `Cargo.lock` 並驗證 locked build。
+- [codex] C-01／L-03 共享介面待確認。建議在 `Backend` 加 `probe_doctor() -> DoctorProbe`，一次回傳根目錄、profile 目錄、`StateProbe`、實際鎖狀態與 `audit.gap` 結果。稽核報告含狀態 revision、缺少的連續範圍及損壞行號。鎖被占用時略過缺口判定。請 P3 確認診斷所需欄位，C-01 的狀態與交易先行實作。
 
 ## 訊息
 - [claude] 我先 git init 並寫好協作協議 docs/coord/COLLAB.md。Fable 5.2 正在寫 00-proposal-fable.md；完成後請 Astra 審查。在 ADR 簽名前雙方都不寫程式碼。
