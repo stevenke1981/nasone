@@ -23,8 +23,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use clap::ArgMatches;
 use clap::error::{ContextKind, ErrorKind};
+use clap::{ArgMatches, Command};
 use nasone_core::envelope::{Envelope, Meta};
 use nasone_core::error::NasError;
 use nasone_core::invoke::{Actor, ActorKind, InvokeRequest, Invoker, LocalInvoker, Via};
@@ -53,11 +53,12 @@ pub struct Runtime<'a> {
 pub fn main_entry() -> i32 {
     let env = |k: &str| std::env::var_os(k);
     let mut stdin = std::io::stdin();
+    let production = Production::default();
     let mut rt = Runtime {
         env: &env,
         stdout_is_terminal: std::io::stdout().is_terminal(),
         stdin: &mut stdin,
-        compose: &Production,
+        compose: &production,
     };
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
@@ -233,14 +234,14 @@ impl<'r, 'a> Session<'r, 'a> {
     }
 
     fn dispatch(&mut self, args: &[OsString], err: &mut dyn Write) -> Output {
-        let (registry, registry_error) = match self.rt.compose.registry() {
+        let (registry, registry_error) = match self.rt.compose.registry(None) {
             Ok(r) => (r, None),
             Err(e) => (Registry::new(), Some(e)),
         };
         let mut cmd = tree::build_command(&registry);
         let matches = match cmd.try_get_matches_from_mut(args) {
             Ok(m) => m,
-            Err(e) => return self.clap_error(&e, registry_error),
+            Err(e) => return self.clap_error(&e, registry_error, &cmd, args, &registry),
         };
         let mut path = Vec::new();
         let mut leaf = &matches;
@@ -288,7 +289,16 @@ impl<'r, 'a> Session<'r, 'a> {
                     .unwrap_or_default();
                 builtin::init(self, &seed, err)
             }
-            (tree::CMD_DOCTOR, 1) => builtin::doctor(self),
+            // `nas doctor` alone runs `doctor.run` once L-03 registers it.
+            // WIRE: L-03 maps its summary to exit codes 20/21.
+            (tree::CMD_DOCTOR, 1) => {
+                let run = [tree::CMD_DOCTOR.to_owned(), "run".to_owned()];
+                if registry.by_cli_path(&run).is_some() {
+                    self.invoke(registry, &run, leaf, err)
+                } else {
+                    builtin::doctor(self)
+                }
+            }
             _ => match registry.by_cli_path(&path) {
                 Some(_) => self.invoke(registry, &path, leaf, err),
                 None => self.failure(
@@ -301,11 +311,45 @@ impl<'r, 'a> Session<'r, 'a> {
         }
     }
 
-    fn clap_error(&self, e: &clap::Error, registry_error: Option<NasError>) -> Output {
+    fn clap_error(
+        &self,
+        e: &clap::Error,
+        registry_error: Option<NasError>,
+        cmd: &Command,
+        args: &[OsString],
+        registry: &Registry,
+    ) -> Output {
         if let (Some(re), ErrorKind::InvalidSubcommand) = (registry_error, e.kind()) {
             return self.failure("cli.usage", re);
         }
         let rendered = e.render().to_string();
+        // An unknown flag on a known capability is an unknown input field
+        // (ADR-001 G7), like an unknown key in MCP input.
+        if e.kind() == ErrorKind::UnknownArgument
+            && let Some(clap::error::ContextValue::String(flag)) = e.get(ContextKind::InvalidArg)
+            && flag.starts_with('-')
+            && let Some(cap) = registry.by_cli_path(&command_path(cmd, args))
+        {
+            let allowed: Vec<String> = cap.fields().iter().flat_map(|f| f.flags()).collect();
+            let flag_name = flag.split('=').next().unwrap_or(flag).to_owned();
+            let mut nas = NasError::validation(format!("unknown flag `{flag_name}`"))
+                .with_detail("capability", cap.id())
+                .with_detail("field", flag_name.as_str())
+                .with_detail("reason", "unknown_field")
+                .with_hint(format!("see `nas help {}`", cap.cli_path().join(" ")));
+            if let Some(s) = suggest(&flag_name, &allowed) {
+                nas = nas.with_detail("suggestion", s);
+            }
+            nas = nas.with_detail("allowed", allowed);
+            return if self.json_mode {
+                self.failure(cap.id(), nas)
+            } else {
+                Output::Stderr {
+                    text: rendered,
+                    code: nas.exit_code(),
+                }
+            };
+        }
         // A value outside a field's possible values is an input error (as it
         // is for MCP); a missing value is a usage error.
         let bad_value = matches!(
@@ -372,14 +416,79 @@ impl<'r, 'a> Session<'r, 'a> {
             Ok(b) => b,
             Err(e) => return self.failure(id, e),
         };
+        // Rebuild with runtime context (the doctor needs the state dir and
+        // config error); the tree registry only carried specs.
+        drop(registry);
+        let env = compose::RegistryEnv {
+            state_dir: state_dir.clone(),
+            config_error: resolved.config_error.clone(),
+        };
+        let registry = match self.rt.compose.registry(Some(&env)) {
+            Ok(r) => Arc::new(r),
+            Err(e) => return self.failure(id, e),
+        };
+        self.rt.compose.registry_shared(&registry);
         // The raw input goes to the invoker unchanged (not through
         // `InvokeRequest::from_raw_input`), so transport fields inside
         // `--input` get exactly the checks MCP input gets, including a
         // `dry_run` key on read capabilities.
         let req = InvokeRequest::new(id, raw, self.actor()).with_dry_run(self.globals.dry_run);
-        let invoker = LocalInvoker::new(Arc::new(registry), backend, resolved);
+        let invoker = LocalInvoker::new(registry, backend, resolved);
         Output::Envelope(Box::new(invoker.invoke(req)))
     }
+}
+
+/// Subcommand path named by `args` (stops at the first leaf command).
+fn command_path(cmd: &Command, args: &[OsString]) -> Vec<String> {
+    const VALUE_GLOBALS: [&str; 3] = ["--profile", "--state-dir", "--input"];
+    let mut path = Vec::new();
+    let mut current = cmd;
+    let mut skip = false;
+    for arg in args.iter().skip(1) {
+        if skip {
+            skip = false;
+            continue;
+        }
+        let a = arg.to_string_lossy();
+        if a == "--" || current.get_subcommands().next().is_none() {
+            break;
+        }
+        if a.starts_with('-') {
+            skip = VALUE_GLOBALS.contains(&a.as_ref());
+            continue;
+        }
+        match current.find_subcommand(a.as_ref()) {
+            Some(sub) => {
+                path.push(a.into_owned());
+                current = sub;
+            }
+            None => break,
+        }
+    }
+    path
+}
+
+/// Closest allowed flag within edit distance 2, if any.
+fn suggest(flag: &str, allowed: &[String]) -> Option<String> {
+    fn distance(a: &str, b: &str) -> usize {
+        let b: Vec<char> = b.chars().collect();
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.chars().enumerate() {
+            let mut cur = vec![i + 1];
+            for (j, cb) in b.iter().enumerate() {
+                let sub = prev[j] + usize::from(ca != *cb);
+                cur.push(sub.min(prev[j + 1] + 1).min(cur[j] + 1));
+            }
+            prev = cur;
+        }
+        prev[b.len()]
+    }
+    allowed
+        .iter()
+        .map(|a| (distance(flag, a), a))
+        .filter(|(d, _)| *d <= 2)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, a)| a.clone())
 }
 
 fn first_line(rendered: &str) -> String {

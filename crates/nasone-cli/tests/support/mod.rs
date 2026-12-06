@@ -282,7 +282,10 @@ impl Compose for TestCompose {
             supported: SUPPORTED,
         }
     }
-    fn registry(&self) -> Result<Registry, NasError> {
+    fn registry(
+        &self,
+        _env: Option<&nasone_cli::compose::RegistryEnv>,
+    ) -> Result<Registry, NasError> {
         match &self.registry_error {
             Some(e) => Err(e.clone()),
             None => Ok(test_registry()),

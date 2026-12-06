@@ -32,10 +32,13 @@ fn unknown_flag_is_e_usage_envelope() {
     let h = Harness::new("usage");
     for args in [
         &["--bogus"][..],
-        &["share", "list", "--bogus"],
+        &["share", "--bogus"],
         &["nope"],
+        &["share", "nope"],
         &["share"],
         &["share", "create", "--volume"],
+        &["share", "list", "extra"],
+        &["init", "--seed", "empty", "--bogus"],
     ] {
         let o = h.run(args);
         assert_eq!(o.code, 2, "{args:?}");
@@ -44,6 +47,60 @@ fn unknown_flag_is_e_usage_envelope() {
         assert_eq!(o.code_str(), "E_USAGE", "{args:?}");
         assert!(o.stderr.is_empty(), "clap must not print: {}", o.stderr);
     }
+}
+
+#[test]
+fn unknown_field_flag_on_a_capability_is_validation() {
+    let h = Harness::new("unknown-field");
+    for (args, flag, cap) in [
+        (
+            &["share", "create", "m", "--volum", "x"][..],
+            "--volum",
+            "share.create",
+        ),
+        (&["share", "list", "--bogus"], "--bogus", "share.list"),
+        (
+            &[
+                "--profile",
+                "default",
+                "--state-dir",
+                "share",
+                "share",
+                "create",
+                "--volum=x",
+            ],
+            "--volum",
+            "share.create",
+        ),
+        (
+            &["share", "create", "--json", "--force"],
+            "--force",
+            "share.create",
+        ),
+    ] {
+        let o = h.run(args);
+        assert_eq!(
+            (o.code, o.code_str().as_str()),
+            (2, "E_VALIDATION"),
+            "{args:?}"
+        );
+        let v = o.json();
+        assert_eq!(v["capability"], cap, "{args:?}");
+        assert_eq!(v["error"]["details"]["reason"], "unknown_field");
+        assert_eq!(v["error"]["details"]["field"], flag);
+        assert!(v["error"]["message"].as_str().unwrap().contains(flag));
+        assert!(o.stderr.is_empty());
+    }
+    let o = h.run(&["share", "create", "m", "--volum", "x"]);
+    let v = o.json();
+    assert_eq!(v["error"]["details"]["suggestion"], "--volume");
+    assert!(
+        v["error"]["details"]["allowed"]
+            .as_array()
+            .unwrap()
+            .contains(&nasone_cli::Json::from("--volume"))
+    );
+    assert!(!h.state_dir.exists());
 }
 
 #[test]
