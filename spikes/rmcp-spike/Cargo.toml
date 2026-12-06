@@ -1,0 +1,15 @@
+# L-00 spike: standalone crate, intentionally NOT part of the main workspace.
+[workspace]
+
+[package]
+name = "rmcp-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rmcp = { version = "=3.12.1", default-features = false, features = ["server", "macros", "transport-io"] }
+tokio = { version = "=1.52.1", features = ["rt-multi-thread", "macros", "io-std"] }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.145"
+schemars = "=1.0.4"
