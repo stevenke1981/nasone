@@ -350,16 +350,19 @@ fn help_and_doctor_survive_broken_config_and_state() {
     std::fs::create_dir_all(&h.state_dir).unwrap();
     std::fs::write(h.state_dir.join("config.toml"), "this is [not toml").unwrap();
     let before = h.snapshot();
-    for (args, cap) in [
-        (&["help"][..], "cli.help"),
-        (&["help", "--json"], "cli.help"),
-        (&["doctor"], "cli.doctor"),
-        (&["doctor", "--json"], "cli.doctor"),
+    for args in [
+        &["help"][..],
+        &["help", "--json"],
+        &["help", "share.create"],
     ] {
         let o = h.run(args);
-        let v = o.json();
-        assert_eq!(v["capability"], cap);
-        // placeholders until L-02/L-03
+        assert_eq!(o.json()["capability"], "cli.help");
+        assert_eq!(o.code, 0, "{args:?}");
+    }
+    // the test composition registers no `doctor.run`
+    for args in [&["doctor"][..], &["doctor", "--json"]] {
+        let o = h.run(args);
+        assert_eq!(o.json()["capability"], "cli.doctor");
         assert_eq!((o.code, o.code_str().as_str()), (8, "E_UNSUPPORTED"));
     }
     // reads fall back to the read-only profile, writes are E_CONFIG
@@ -410,7 +413,7 @@ fn registry_failure_keeps_builtins_working() {
     let mut h = Harness::new("regerr");
     h.registry_error = Some(NasError::internal("registry broke"));
     assert_eq!(h.run(&["version"]).code, 0);
-    assert_eq!(h.run(&["doctor"]).code_str(), "E_UNSUPPORTED");
+    assert_eq!(h.run(&["doctor"]).code_str(), "E_INTERNAL");
     let o = h.run(&["share", "list"]);
     assert_eq!((o.code, o.code_str().as_str()), (1, "E_INTERNAL"));
 }

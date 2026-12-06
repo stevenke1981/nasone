@@ -157,3 +157,142 @@ fn corrupt_state_is_reported_and_left_untouched() {
     assert_eq!(r.code, 4, "{}", r.env);
     assert_eq!(std::fs::read(&file).expect("read"), garbage);
 }
+
+fn summary(r: &Run) -> (i64, i64, i64, i64) {
+    let s = &r.env["data"]["summary"];
+    let n = |k: &str| s[k].as_i64().expect(k);
+    (n("ok"), n("warn"), n("fail"), n("skip"))
+}
+
+#[test]
+fn doctor_exit_codes_and_forms() {
+    let t = Tmp::new("doctor");
+    let s = t.state();
+
+    // uninitialised: warnings only (nothing to fail), nothing created
+    let r = nas(&s, &["doctor"]);
+    assert_eq!(r.code, 20, "{}", r.env);
+    assert_eq!(r.env["capability"], "doctor.run");
+    assert_eq!(r.env["ok"], true);
+    assert!(summary(&r).1 > 0 && summary(&r).2 == 0);
+    assert!(!s.exists(), "doctor creates nothing");
+
+    // healthy init: the simulated backend still warns on backend.mode
+    assert_eq!(nas(&s, &["init", "--seed", "home-4bay"]).code, 0);
+    let r = nas(&s, &["doctor"]);
+    assert_eq!(r.code, 20, "{}", r.env);
+    let warns: Vec<&str> = r.env["data"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["status"] == "warn")
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(warns, ["backend.mode"]);
+    let again = nas(&s, &["doctor", "run"]);
+    assert_eq!(again.code, 20);
+    assert_eq!(again.env["data"]["summary"], r.env["data"]["summary"]);
+
+    // filters: --category and --check, on both spellings
+    for args in [
+        &["doctor", "--category", "state"][..],
+        &["doctor", "run", "--category", "state"],
+    ] {
+        let r = nas(&s, args);
+        assert_eq!(r.code, 0, "{args:?}: {}", r.env);
+        let cats: Vec<&str> = r.env["data"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["category"].as_str().unwrap())
+            .collect();
+        assert!(
+            !cats.is_empty() && cats.iter().all(|c| *c == "state"),
+            "{cats:?}"
+        );
+    }
+    let r = nas(&s, &["doctor", "--check", "backend.mode"]);
+    assert_eq!(r.code, 20);
+    assert_eq!(r.env["data"]["checks"].as_array().unwrap().len(), 1);
+    let r = nas(
+        &s,
+        &["doctor", "--check", "state.file", "--category", "state"],
+    );
+    assert_eq!((r.code, summary(&r)), (0, (1, 0, 0, 0)), "{}", r.env);
+
+    // a failed envelope keeps its normal exit code
+    let r = nas(&s, &["doctor", "--check", "no.such"]);
+    assert_eq!((r.code, err_code(&r)), (2, "E_VALIDATION"), "{}", r.env);
+    assert_eq!(r.env["ok"], false);
+}
+
+#[test]
+fn doctor_reports_corrupt_state_and_changes_nothing() {
+    let t = Tmp::new("doctor-corrupt");
+    let s = t.state();
+    assert_eq!(nas(&s, &["init", "--seed", "empty"]).code, 0);
+    let file = s.join("profiles").join("default").join("state.json");
+    let garbage = b"{ not json".to_vec();
+    std::fs::write(&file, &garbage).expect("corrupt");
+    let r = nas(&s, &["doctor"]);
+    assert_eq!(r.code, 21, "{}", r.env);
+    assert_eq!(r.env["ok"], true);
+    assert!(summary(&r).2 >= 1);
+    let failing: Vec<&str> = r.env["data"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["status"] == "fail")
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert!(failing.contains(&"state.file"), "{failing:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), garbage);
+}
+
+#[test]
+fn doctor_survives_broken_config() {
+    let t = Tmp::new("doctor-config");
+    let s = t.state();
+    std::fs::create_dir_all(&s).unwrap();
+    std::fs::write(s.join("config.toml"), "not [toml").unwrap();
+    let r = nas(&s, &["doctor"]);
+    assert_eq!(r.code, 21, "{}", r.env);
+    let cfg = r.env["data"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "config.parse")
+        .unwrap();
+    assert_eq!(cfg["status"], "fail");
+}
+
+#[test]
+fn help_through_the_binary() {
+    let t = Tmp::new("help");
+    let s = t.state();
+    let r = nas(&s, &["help"]);
+    assert_eq!(r.code, 0);
+    assert_eq!(r.env["capability"], "cli.help");
+    let ids: Vec<&str> = r.env["data"]["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        ids.contains(&"doctor.run") && ids.contains(&"share.create"),
+        "{ids:?}"
+    );
+    let r = nas(&s, &["doctor", "--help"]);
+    assert_eq!(r.env["data"]["view"], "group");
+    let r = nas(&s, &["help", "doctor", "run"]);
+    let flags: Vec<&str> = r.env["data"]["capability"]["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["flags"][0].as_str().unwrap())
+        .collect();
+    assert_eq!(flags, ["--category", "--check"]);
+    assert_eq!(nas(&s, &["help", "nope"]).code, 3);
+    assert!(!s.exists(), "help creates nothing");
+}

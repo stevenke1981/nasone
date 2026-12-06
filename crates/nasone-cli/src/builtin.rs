@@ -1,12 +1,8 @@
-//! Built-in commands: `init`, `version`, and the `help` (L-02) and `doctor`
-//! (L-03) hook points.
-//!
-//! `help` and `doctor` must work with broken configuration or state (ADR-001
-//! G6): they never resolve the profile or open the backend here.
+//! Built-in commands: `init`, `version` and the `doctor` fallback. (`help`
+//! lives in [`crate::help`].)
 
 use std::io::Write;
 
-use clap::Command;
 use nasone_core::envelope::API_VERSION;
 use nasone_core::error::NasError;
 use nasone_core::registry::Risk;
@@ -18,9 +14,7 @@ use crate::{Output, Session};
 pub const CAP_INIT: &str = "cli.init";
 /// Envelope capability of `nas version`.
 pub const CAP_VERSION: &str = "cli.version";
-/// Envelope capability of `nas help`.
-pub const CAP_HELP: &str = "cli.help";
-/// Envelope capability of `nas doctor` until L-03 routes it to `doctor.run`.
+/// Envelope capability of `nas doctor` when `doctor.run` is not registered.
 pub const CAP_DOCTOR: &str = "cli.doctor";
 
 /// `nas version` / `nas --version`.
@@ -33,35 +27,16 @@ pub(crate) fn version(s: &Session<'_, '_>) -> Output {
     s.success(CAP_VERSION, data, None)
 }
 
-fn not_yet(what: &str, task: &str) -> NasError {
-    NasError::unsupported(format!("`nas {what}` is not implemented yet"))
-        .with_detail("task", task)
-        .with_hint(format!("`nas {what}` lands with task {task}"))
-}
-
-/// `nas help [topic...]` and `--help`. HOOK: L-02 replaces this with the
-/// catalog-based help. In human mode it prints clap's help for the topic.
-pub(crate) fn help(s: &Session<'_, '_>, cmd: &Command, topic: &[String]) -> Output {
-    if s.json_mode {
-        return s.failure(CAP_HELP, not_yet("help", "L-02"));
-    }
-    let mut target = cmd.clone();
-    for word in topic {
-        match target.find_subcommand(word) {
-            Some(sub) => target = sub.clone(),
-            None => break,
-        }
-    }
-    Output::Text {
-        stdout: target.render_long_help().to_string(),
-        code: 0,
-    }
-}
-
-/// `nas doctor` (without a subcommand). HOOK: L-03 routes this to the
-/// `doctor.run` capability with exit codes 20/21.
-pub(crate) fn doctor(s: &Session<'_, '_>) -> Output {
-    s.failure(CAP_DOCTOR, not_yet("doctor", "L-03"))
+/// `nas doctor` when no `doctor.run` capability is registered (the registry
+/// failed to build); the registry error is reported by the caller.
+pub(crate) fn doctor(s: &Session<'_, '_>, registry_error: Option<NasError>) -> Output {
+    s.failure(
+        CAP_DOCTOR,
+        registry_error.unwrap_or_else(|| {
+            NasError::unsupported("`doctor.run` is not registered")
+                .with_hint("this is a bug; the capability registry is incomplete")
+        }),
+    )
 }
 
 /// `nas init --seed <seed>`: the only path that creates state.

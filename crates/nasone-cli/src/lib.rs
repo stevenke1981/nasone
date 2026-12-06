@@ -15,6 +15,7 @@ pub mod output;
 pub mod tree;
 
 mod builtin;
+mod help;
 pub mod input;
 
 use std::ffi::OsString;
@@ -77,6 +78,10 @@ where
     let json_mode = wants_json(&args) || !rt.stdout_is_terminal;
     let mut session = Session::new(rt, json_mode);
     let result = session.dispatch(&args, err);
+    let (result, exit_override) = match result {
+        Output::Exit(env, code) => (Output::Envelope(env), Some(code)),
+        other => (other, None),
+    };
     match result {
         Output::Envelope(env) => {
             let written = if json_mode {
@@ -88,8 +93,9 @@ where
                 let _ = writeln!(err, "nas: cannot write output: {e}");
                 return NasError::internal("output failed").exit_code();
             }
-            env.exit_code()
+            exit_override.unwrap_or_else(|| env.exit_code())
         }
+        Output::Exit(..) => unreachable!("normalized above"),
         Output::Text { stdout, code } => {
             let _ = out.write_all(stdout.as_bytes());
             code
@@ -109,8 +115,19 @@ fn wants_json(args: &[OsString]) -> bool {
         .any(|a| a == "--json")
 }
 
+/// `--help` or `-h` anywhere before a `--` terminator.
+fn wants_help(args: &[OsString]) -> bool {
+    args.iter()
+        .skip(1)
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--help" || a == "-h")
+}
+
 pub(crate) enum Output {
     Envelope(Box<Envelope>),
+    /// Envelope whose exit code is not the envelope's own (`nas doctor`
+    /// exits 20/21 on a successful report).
+    Exit(Box<Envelope>, i32),
     /// Human-mode text on stdout (help text).
     Text {
         stdout: String,
@@ -241,6 +258,12 @@ impl<'r, 'a> Session<'r, 'a> {
         let mut cmd = tree::build_command(&registry);
         let matches = match cmd.try_get_matches_from_mut(args) {
             Ok(m) => m,
+            // `--help` wins over any other parse error (a group without its
+            // subcommand, a missing required flag).
+            Err(_) if wants_help(args) => {
+                let path = command_path(&cmd, args);
+                return help::help(self, &cmd, &registry, &path);
+            }
             Err(e) => return self.clap_error(&e, registry_error, &cmd, args, &registry),
         };
         let mut path = Vec::new();
@@ -254,7 +277,7 @@ impl<'r, 'a> Session<'r, 'a> {
             self.profile_name = p;
         }
         if self.globals.help {
-            return builtin::help(self, &cmd, &path);
+            return help::help(self, &cmd, &registry, &path);
         }
         let Some(first) = path.first().map(String::as_str) else {
             if self.globals.version {
@@ -278,7 +301,7 @@ impl<'r, 'a> Session<'r, 'a> {
                     .flatten()
                     .map(|v| v.cloned().collect())
                     .unwrap_or_default();
-                builtin::help(self, &cmd, &topic)
+                help::help(self, &cmd, &registry, &topic)
             }
             (tree::CMD_INIT, _) => {
                 let seed = leaf
@@ -289,14 +312,13 @@ impl<'r, 'a> Session<'r, 'a> {
                     .unwrap_or_default();
                 builtin::init(self, &seed, err)
             }
-            // `nas doctor` alone runs `doctor.run` once L-03 registers it.
-            // WIRE: L-03 maps its summary to exit codes 20/21.
+            // `nas doctor` alone is `nas doctor run`.
             (tree::CMD_DOCTOR, 1) => {
                 let run = [tree::CMD_DOCTOR.to_owned(), "run".to_owned()];
                 if registry.by_cli_path(&run).is_some() {
                     self.invoke(registry, &run, leaf, err)
                 } else {
-                    builtin::doctor(self)
+                    builtin::doctor(self, registry_error)
                 }
             }
             _ => match registry.by_cli_path(&path) {
@@ -434,7 +456,20 @@ impl<'r, 'a> Session<'r, 'a> {
         // `dry_run` key on read capabilities.
         let req = InvokeRequest::new(id, raw, self.actor()).with_dry_run(self.globals.dry_run);
         let invoker = LocalInvoker::new(registry, backend, resolved);
-        Output::Envelope(Box::new(invoker.invoke(req)))
+        let envelope = invoker.invoke(req);
+        // A successful doctor report exits 0/20/21 (ADR-001 §3.3); a failed
+        // envelope keeps its normal exit code.
+        if id == nasone_doctor::DOCTOR_RUN_ID
+            && envelope.ok
+            && !envelope.dry_run
+            && let Some(code) = envelope
+                .data
+                .as_ref()
+                .and_then(nasone_doctor::DoctorReport::exit_code_from_data)
+        {
+            return Output::Exit(Box::new(envelope), code);
+        }
+        Output::Envelope(Box::new(envelope))
     }
 }
 
