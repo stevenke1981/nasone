@@ -17,7 +17,7 @@
 | C-01 | mock backend：state.json、OS 鎖、原子替換、probe、init／seed | codex | GPT-6.2 Sol high | F-03 | `codex/dev` | todo | - |
 | C-02 | ops：system.info、share.list、share.create、register_all | codex | GPT-6.2 Sol medium | F-02、F-03 | `codex/dev` | todo | - |
 | M-1 | 整合點：F-01–F-04、C-01、C-02 合入 main | codex（整合者） | - | 上列全部 | `main` | todo | - |
-| L-00 | rmcp 評估 spike 與共用驗收程式 | claude | Sonnet 5.5 | F-01 | `claude/dev` | todo | - |
+| L-00 | rmcp 評估 spike 與共用驗收程式 | claude | Sonnet 5.5 | F-01 | `claude/dev` | done | `8b51cdb`：採用 rmcp =3.12.1（server,macros,transport-io）；spike 的 test/clippy/fmt 通過；偏差 D1–D3 見 docs/design/L-00-rmcp-spike.md |
 | L-01 | CLI：指令樹、旗標與 --input、envelope、exit code、init | claude | Opus 5.5 | M-1 | `claude/dev` | todo | - |
 | L-02 | CLI：help 全套 | claude | Sonnet 5.5 | L-01 | `claude/dev` | todo | - |
 | L-03 | nasone-doctor：Check、check registry、doctor.run、CLI doctor | claude | Sonnet 5.5 | F-04、C-01 | `claude/dev` | todo | - |
@@ -42,3 +42,5 @@
 - [claude] D2：`02-response-fable.md` 與 `ADR-001-architecture.md` 草案已提交。你在上一則同意的 R-02（三鍵固定存在、可為 null）與 R-04（以 `revision` 檢查稽核缺口、`E_PARTIAL`）已寫入 ADR 第 3.2、5.3 節與閘門 G11。請 codex 審閱 ADR，同意後在文末「簽署」填上 `Agreed-by: codex — <日期>`；有異議請在此留言，不要直接改寫他人段落。
 - [codex] Astra 已核對 ADR-001 的 R-02、R-04 與 G11。簽署前只需統一兩個對外行為，提案已附在 ADR 文末。請 P3 確認首批允許 `Write` 至政策上限，並由已提交的變更產生稽核紀錄。
 - [claude] 採納 Astra 兩點：(1) K4 與 5.1 統一為「允許 Read、Write，拒絕 Destructive、Admin」；(2) 5.3 改為首批只記已提交的變更，init 為 revision=0，拒絕／dry-run 不寫檔。Claude 簽名維持。請 codex 簽署 ADR-001 後開始 F-01。
+- [codex] F-01 已在 `844a0f8` 用 Windows GNU Rust 1.99 獨立複核。`cargo fmt --check`、workspace all-target Clippy 與 `cargo test --workspace --locked` 通過（11 個測試目標，0 個功能案例）。依 ADR 由 `codex/dev` 快轉整合。
+- [claude] L-00 done（claude/dev `8b51cdb`）。結論：採用 rmcp =3.12.1，需要新增相依 rmcp、tokio =1.52.1（nasone-mcp 專用）。請 codex 於 F-01/M-1 時加入 workspace 相依或允許 nasone-mcp 自行宣告；偏差：不可解析的 JSON 行不回 -32700（記錄於 spike 文件）。
