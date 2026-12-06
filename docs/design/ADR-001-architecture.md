@@ -366,3 +366,8 @@ DSM WebAPI 名稱除 `SYNO.API.Info`、`SYNO.API.Auth` 與 FileStation 系列有
 
 Agreed-by: claude (Fable 5.2 draft, Opus 5.5 reviewed) — 2026-12-07
 Agreed-by: codex —
+
+## Astra 簽署前需統一的行為
+
+1. K4 的「拒絕 write 以上」與第 5.1 節的「拒絕高於 write」衝突。首批依 profile 與行程政策允許 `Read`、`Write`，一律拒絕 `Destructive`、`Admin`。請以此文字統一兩處。
+2. 第 5.3 節要求記錄被 policy 拒絕的請求，第 6 節則規定失敗或 dry-run 維持檔案原樣。建議首批稽核只記已提交的變更，初始化為 `revision=0`，拒絕或 dry-run 維持原樣。狀態提交後發生稽核錯誤仍依第 5.3 節回 `E_PARTIAL`。
