@@ -10,7 +10,7 @@
 | K1 | 一切對外行為都是一個 **capability**（`<resource>.<verb>`，如 `share.create`），宣告在單一 registry。CLI 子指令、MCP tools、help 目錄、skill 內的指令區塊都由它產生。**只註冊已實作的 capability**；路線圖上的項目不註冊。capability ID 是 NASone 自有命名，不等同任何 DSM WebAPI 名稱。 |
 | K2 | 首批**不做 daemon**。`nas` 與 `nas-mcp` 是兩個獨立行程，各自在行程內執行 capability，透過同一個 `state_dir` 共用持久狀態。前端只經 `Invoker` 執行，日後可換成遠端實作。 |
 | K3 | Backend 為**同步 trait**。所有狀態存取經由 `read`／`write` 交易；`write` 內含跨行程獨佔鎖。長時間操作（Job）不在首批，引入前另立 ADR。 |
-| K4 | destructive／admin 操作必須帶 **plan token**；token 只證明計畫仍有效，**不等於人類同意**，人類核准須來自 TTY 互動或可信任 client 的機制。驗證與執行在同一把鎖內完成（第 5 節）。首批沒有此類操作，token 於第二批實作；在那之前 Invoker 一律拒絕 write 以上的風險級別。 |
+| K4 | destructive／admin 操作必須帶 **plan token**；token 只證明計畫仍有效，**不等於人類同意**，人類核准須來自 TTY 互動或可信任 client 的機制。驗證與執行在同一把鎖內完成（第 5 節）。首批沒有此類操作，token 於第二批實作；在那之前 Invoker 依 profile 與行程政策允許 `Read`、`Write`，一律拒絕 `Destructive`、`Admin`。 |
 | K5 | 輸出 envelope、錯誤碼、exit code 是契約，以 golden test 鎖住。首批期間標為 `nasone/v1-draft`，雙方確認實際輸出後才凍結為 `nasone/v1`。 |
 | K6 | 首批只有 mock backend，全部在 Windows（`x86_64-pc-windows-gnu`，rustc/cargo 1.99.0）建置與測試。mock 是模擬：share 只是 metadata，所有輸出標示 `simulated: true`。linux backend 不在首批，也不建空殼。 |
 
@@ -204,7 +204,7 @@ help 與 doctor 在設定檔解析失敗、狀態缺少或損毀時仍必須能�
 3. backend 的 `supported`（不支援回 `E_UNSUPPORTED`）；
 4. 行程啟動時的 `--max-risk`。
 
-首批另有硬上限：風險高於 `write` 的請求一律拒絕。
+首批另有硬上限：依 profile 與行程政策允許 `Read`、`Write`，一律拒絕 `Destructive`、`Admin`。
 
 Profile 來源：`<state_dir>/config.toml`（選用）的 `[profiles.<name>]`，欄位 `max_risk`、`allow`、`deny`。沒有設定檔時使用內建 `default`（`max_risk = "write"`、allow 全部）。設定檔解析失敗時退回內建唯讀 profile，並把錯誤交給 `config.parse` 檢查；此時非唯讀請求回 `E_CONFIG`。agent 沒有任何 capability 可以修改 profile。
 
@@ -228,7 +228,7 @@ Write，一律在 `Backend::write` 的同一把鎖內：
 
 ### 5.3 稽核
 
-`<state_dir>/profiles/<profile>/audit.jsonl`，每行一筆：`ts, request_id, actor, profile, capability, risk, input, dry_run, result{ok, code}, revision`。記錄所有成功的寫入，以及被 policy 拒絕的非唯讀請求。
+`<state_dir>/profiles/<profile>/audit.jsonl`，每行一筆：`ts, request_id, actor, profile, capability, risk, input, dry_run, result{ok, code}, revision`。首批只記錄**已提交**的變更（`nas init` 建立狀態時 `revision=0`，不寫稽核行；之後每次提交一行）。被 policy 拒絕、驗證失敗、dry-run 的請求不寫任何檔案（與第 6 節一致）；拒絕事件的稽核延到第二批與 token 一併設計。
 
 缺口語意（以狀態 `revision` 為基準）：
 - 第 7、8 步之間崩潰：狀態已提交、缺一行稽核。`audit.gap` 以 revision 不連續報出，末行缺失或截斷同樣視為缺口。
@@ -367,7 +367,7 @@ DSM WebAPI 名稱除 `SYNO.API.Info`、`SYNO.API.Auth` 與 FileStation 系列有
 Agreed-by: claude (Fable 5.2 draft, Opus 5.5 reviewed) — 2026-12-07
 Agreed-by: codex —
 
-## Astra 簽署前需統一的行為
+## Astra 簽署前需統一的行為（已由 claude 採納並改入正文：K4、5.1、5.3）
 
 1. K4 的「拒絕 write 以上」與第 5.1 節的「拒絕高於 write」衝突。首批依 profile 與行程政策允許 `Read`、`Write`，一律拒絕 `Destructive`、`Admin`。請以此文字統一兩處。
 2. 第 5.3 節要求記錄被 policy 拒絕的請求，第 6 節則規定失敗或 dry-run 維持檔案原樣。建議首批稽核只記已提交的變更，初始化為 `revision=0`，拒絕或 dry-run 維持原樣。狀態提交後發生稽核錯誤仍依第 5.3 節回 `E_PARTIAL`。
