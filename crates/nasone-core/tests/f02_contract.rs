@@ -1,13 +1,13 @@
 //! End-to-end check of the F-02 public API: registry → input validation →
 //! policy → envelope, as a front end would use it.
 
+use nasone_core::backend::BackendInfo;
 use nasone_core::envelope::{Envelope, Meta};
 use nasone_core::error::ErrorCode;
 use nasone_core::invoke::{Actor, ActorKind, InvokeRequest, Via};
 use nasone_core::policy::{PolicyRequest, Profile, evaluate};
 use nasone_core::registry::{
-    BackendSupport, CapabilityDescriptor, CapabilityKind, CapabilitySpec, Example, Registry, Risk,
-    Stability,
+    CapabilityDescriptor, CapabilityKind, CapabilitySpec, Example, Registry, Risk, Stability,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -75,14 +75,14 @@ fn front_end_flow() {
     let cap = reg.get(&req.capability).expect("cap");
     cap.validate_input(&req.input).expect("valid");
 
-    let supported = vec!["share.create".to_owned()];
+    let supported: &[&str] = &["share.create"];
     let profile = Profile::builtin_default();
     let decision = evaluate(&PolicyRequest {
         capability: cap.id(),
         risk: cap.spec().risk,
         profile: &profile,
         config_degraded: false,
-        backend_supported: &supported,
+        backend_supported: supported,
         process_max_risk: Risk::Read,
     });
     let err = decision
@@ -99,10 +99,10 @@ fn front_end_flow() {
         .expect_err("missing volume");
     assert_eq!(bad.code, ErrorCode::Validation);
 
-    let catalog = reg.catalog(&BackendSupport {
-        kind: "mock".into(),
+    let catalog = reg.catalog(&BackendInfo {
+        kind: "mock",
         simulated: true,
-        supported,
+        supported: &["share.create"],
     });
     let v = serde_json::to_value(&catalog).expect("catalog json");
     assert_eq!(v["capabilities"][0]["mcp_tool"], json!("nas_share_create"));

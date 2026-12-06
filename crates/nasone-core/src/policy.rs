@@ -292,7 +292,7 @@ pub struct PolicyRequest<'a> {
     /// Whether the profile is the read-only fallback of a broken config.
     pub config_degraded: bool,
     /// Capability ids supported by the backend.
-    pub backend_supported: &'a [String],
+    pub backend_supported: &'a [&'a str],
     /// Process-wide `--max-risk`.
     pub process_max_risk: Risk,
 }
@@ -402,7 +402,7 @@ pub fn evaluate(req: &PolicyRequest<'_>) -> PolicyDecision {
             ),
         );
     }
-    if !req.backend_supported.iter().any(|s| s == id) {
+    if !req.backend_supported.contains(&id) {
         return deny(
             req,
             ErrorCode::Unsupported,
@@ -622,9 +622,7 @@ mod tests {
         assert!(validate_glob("share/x").is_err());
     }
 
-    fn supported() -> Vec<String> {
-        vec!["share.list".into(), "share.create".into()]
-    }
+    const SUPPORTED: &[&str] = &["share.list", "share.create"];
 
     fn decide(
         id: &str,
@@ -633,13 +631,12 @@ mod tests {
         degraded: bool,
         process: Risk,
     ) -> Result<(), NasError> {
-        let s = supported();
         evaluate(&PolicyRequest {
             capability: id,
             risk,
             profile,
             config_degraded: degraded,
-            backend_supported: &s,
+            backend_supported: SUPPORTED,
             process_max_risk: process,
         })
         .into_result()

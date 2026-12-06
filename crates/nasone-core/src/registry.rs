@@ -1,15 +1,15 @@
 //! Capability registry, registration checks, shared input validation and the
 //! catalog (ADR-001 §3.1, §4.1, §4.2).
 //!
-//! The typed capability traits (`ProbeCapability`, `ReadCapability`,
-//! `WriteCapability`) and `register_probe/read/write` depend on
-//! `crate::backend::{View, Txn}` and `Ctx` and land together with F-03/F-04.
-//! Until then capabilities are registered through their type-erased
-//! [`CapabilityDescriptor`], which carries everything the checks, input
-//! validation and catalog need.
+//! Capabilities implement one of [`ProbeCapability`], [`ReadCapability`] or
+//! [`WriteCapability`] and are registered with `register_probe/read/write`.
+//! Registration erases the types into a [`CapabilityDescriptor`] (schemas,
+//! validator; used by every check, input validation and the catalog) plus an
+//! executable [`Handler`] used by `LocalInvoker`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
@@ -17,8 +17,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::envelope::{API_VERSION, envelope_schema};
+use crate::backend::{BackendInfo, Txn, View};
+use crate::envelope::{API_VERSION, Plan, envelope_schema};
 use crate::error::{ErrorCode, ErrorInfo, NasError, error_table};
+use crate::invoke::Ctx;
 
 // ---------------------------------------------------------------------------
 // Risk, stability, spec
@@ -678,6 +680,146 @@ fn validate_against(
 }
 
 // ---------------------------------------------------------------------------
+// Typed capabilities and their type-erased handlers
+// ---------------------------------------------------------------------------
+
+/// A capability that needs no readable state (e.g. `system.info`).
+pub trait ProbeCapability: Send + Sync + 'static {
+    /// Flat input; use `#[serde(deny_unknown_fields)]`.
+    type Input: DeserializeOwned + JsonSchema;
+    /// Output placed in `data`.
+    type Output: Serialize + JsonSchema;
+    /// Static spec.
+    const SPEC: CapabilitySpec;
+    /// Runs the probe.
+    fn run(&self, cx: &Ctx<'_>, input: Self::Input) -> Result<Self::Output, NasError>;
+}
+
+/// A capability that reads state inside `Backend::read`.
+pub trait ReadCapability: Send + Sync + 'static {
+    /// Flat input; use `#[serde(deny_unknown_fields)]`.
+    type Input: DeserializeOwned + JsonSchema;
+    /// Output placed in `data`.
+    type Output: Serialize + JsonSchema;
+    /// Static spec (risk must be `read`).
+    const SPEC: CapabilitySpec;
+    /// Reads from the loaded view.
+    fn read(
+        &self,
+        cx: &Ctx<'_>,
+        view: &dyn View,
+        input: Self::Input,
+    ) -> Result<Self::Output, NasError>;
+}
+
+/// A capability that changes state; it always has a plan.
+pub trait WriteCapability: Send + Sync + 'static {
+    /// Flat input; use `#[serde(deny_unknown_fields)]`.
+    type Input: DeserializeOwned + JsonSchema;
+    /// Output placed in `data`.
+    type Output: Serialize + JsonSchema;
+    /// Static spec (risk above `read`).
+    const SPEC: CapabilitySpec;
+    /// Plans against the freshly loaded state (under the write lock). Domain
+    /// errors such as `E_ALREADY_EXISTS` are reported here.
+    fn plan(&self, cx: &Ctx<'_>, view: &dyn View, input: &Self::Input) -> Result<Plan, NasError>;
+    /// Stages the change in `txn`; runs right after a successful `plan` in the
+    /// same lock.
+    fn apply(
+        &self,
+        cx: &Ctx<'_>,
+        txn: &mut dyn Txn,
+        input: Self::Input,
+    ) -> Result<Self::Output, NasError>;
+}
+
+/// Type-erased probe.
+pub trait ErasedProbe: Send + Sync {
+    /// Decodes `input`, runs, encodes the output.
+    fn run(&self, cx: &Ctx<'_>, input: &Value) -> Result<Value, NasError>;
+}
+
+/// Type-erased read.
+pub trait ErasedRead: Send + Sync {
+    /// Decodes `input`, reads, encodes the output.
+    fn read(&self, cx: &Ctx<'_>, view: &dyn View, input: &Value) -> Result<Value, NasError>;
+}
+
+/// Type-erased write.
+pub trait ErasedWrite: Send + Sync {
+    /// Decodes `input` and plans.
+    fn plan(&self, cx: &Ctx<'_>, view: &dyn View, input: &Value) -> Result<Plan, NasError>;
+    /// Decodes `input`, applies, encodes the output.
+    fn apply(&self, cx: &Ctx<'_>, txn: &mut dyn Txn, input: &Value) -> Result<Value, NasError>;
+}
+
+/// Executable form of a registered capability.
+#[derive(Clone)]
+pub enum Handler {
+    /// Probe.
+    Probe(Arc<dyn ErasedProbe>),
+    /// Read.
+    Read(Arc<dyn ErasedRead>),
+    /// Write.
+    Write(Arc<dyn ErasedWrite>),
+}
+
+impl fmt::Debug for Handler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Handler::Probe(_) => "Handler::Probe",
+            Handler::Read(_) => "Handler::Read",
+            Handler::Write(_) => "Handler::Write",
+        })
+    }
+}
+
+fn decode<I: DeserializeOwned>(id: &str, input: &Value) -> Result<I, NasError> {
+    I::deserialize(input)
+        .map_err(|e| validation_error(id, format!("invalid input: {e}"), "invalid_value"))
+}
+
+fn encode<O: Serialize>(id: &str, output: &O) -> Result<Value, NasError> {
+    serde_json::to_value(output).map_err(|e| {
+        NasError::internal(format!("cannot serialize output of `{id}`: {e}"))
+            .with_detail("capability", id)
+    })
+}
+
+struct ProbeAdapter<C>(C);
+struct ReadAdapter<C>(C);
+struct WriteAdapter<C>(C);
+
+impl<C: ProbeCapability> ErasedProbe for ProbeAdapter<C> {
+    fn run(&self, cx: &Ctx<'_>, input: &Value) -> Result<Value, NasError> {
+        let id = C::SPEC.id;
+        let out = self.0.run(cx, decode(id, input)?)?;
+        encode(id, &out)
+    }
+}
+
+impl<C: ReadCapability> ErasedRead for ReadAdapter<C> {
+    fn read(&self, cx: &Ctx<'_>, view: &dyn View, input: &Value) -> Result<Value, NasError> {
+        let id = C::SPEC.id;
+        let out = self.0.read(cx, view, decode(id, input)?)?;
+        encode(id, &out)
+    }
+}
+
+impl<C: WriteCapability> ErasedWrite for WriteAdapter<C> {
+    fn plan(&self, cx: &Ctx<'_>, view: &dyn View, input: &Value) -> Result<Plan, NasError> {
+        let typed: C::Input = decode(C::SPEC.id, input)?;
+        self.0.plan(cx, view, &typed)
+    }
+
+    fn apply(&self, cx: &Ctx<'_>, txn: &mut dyn Txn, input: &Value) -> Result<Value, NasError> {
+        let id = C::SPEC.id;
+        let out = self.0.apply(cx, txn, decode(id, input)?)?;
+        encode(id, &out)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Descriptors and registry
 // ---------------------------------------------------------------------------
 
@@ -722,6 +864,7 @@ pub struct RegisteredCapability {
     fields: Vec<InputField>,
     cli_path: Vec<String>,
     mcp_tool: String,
+    handler: Option<Handler>,
 }
 
 impl RegisteredCapability {
@@ -779,6 +922,11 @@ impl RegisteredCapability {
     /// MCP `outputSchema`: the flat envelope with this capability's `data`.
     pub fn mcp_output_schema(&self) -> Value {
         envelope_schema(self.descriptor.output_schema.clone())
+    }
+
+    /// Executable handler; `None` for catalog-only descriptors.
+    pub fn handler(&self) -> Option<&Handler> {
+        self.handler.as_ref()
     }
 
     /// Validates input whose transport fields were already stripped.
@@ -1090,14 +1238,44 @@ impl Registry {
             fields,
             cli_path: path,
             mcp_tool: tool,
+            handler: None,
         })
     }
 
-    /// Checks and registers a type-erased capability.
+    /// Checks and registers a descriptor without an executable handler
+    /// (catalog-only; invoking it yields `E_INTERNAL`). Prefer
+    /// `register_probe/read/write`.
     pub fn register_descriptor(&mut self, d: CapabilityDescriptor) -> Result<(), RegistryError> {
-        let entry = self.check(&d)?;
+        self.insert(d, None)
+    }
+
+    fn insert(
+        &mut self,
+        d: CapabilityDescriptor,
+        handler: Option<Handler>,
+    ) -> Result<(), RegistryError> {
+        let mut entry = self.check(&d)?;
+        entry.handler = handler;
         self.entries.insert(d.spec.id, entry);
         Ok(())
+    }
+
+    /// Registers a probe capability after all registration checks.
+    pub fn register_probe<C: ProbeCapability>(&mut self, c: C) -> Result<(), RegistryError> {
+        let d = CapabilityDescriptor::new::<C::Input, C::Output>(C::SPEC, CapabilityKind::Probe);
+        self.insert(d, Some(Handler::Probe(Arc::new(ProbeAdapter(c)))))
+    }
+
+    /// Registers a read capability after all registration checks.
+    pub fn register_read<C: ReadCapability>(&mut self, c: C) -> Result<(), RegistryError> {
+        let d = CapabilityDescriptor::new::<C::Input, C::Output>(C::SPEC, CapabilityKind::Read);
+        self.insert(d, Some(Handler::Read(Arc::new(ReadAdapter(c)))))
+    }
+
+    /// Registers a write capability after all registration checks.
+    pub fn register_write<C: WriteCapability>(&mut self, c: C) -> Result<(), RegistryError> {
+        let d = CapabilityDescriptor::new::<C::Input, C::Output>(C::SPEC, CapabilityKind::Write);
+        self.insert(d, Some(Handler::Write(Arc::new(WriteAdapter(c)))))
     }
 
     /// Looks up a capability by id.
@@ -1152,7 +1330,7 @@ impl Registry {
     }
 
     /// Builds the catalog for the given backend (ADR-001 §4 help).
-    pub fn catalog(&self, backend: &BackendSupport) -> Catalog {
+    pub fn catalog(&self, backend: &BackendInfo) -> Catalog {
         let capabilities = self
             .entries
             .values()
@@ -1160,8 +1338,8 @@ impl Registry {
                 let spec = e.spec();
                 let mut availability = BTreeMap::new();
                 availability.insert(
-                    backend.kind.clone(),
-                    backend.supported.iter().any(|s| s == spec.id),
+                    backend.kind.to_owned(),
+                    backend.supported.contains(&spec.id),
                 );
                 CatalogCapability {
                     id: spec.id.to_owned(),
@@ -1193,7 +1371,7 @@ impl Registry {
         Catalog {
             api_version: API_VERSION.to_owned(),
             backend: CatalogBackend {
-                kind: backend.kind.clone(),
+                kind: backend.kind.to_owned(),
                 simulated: backend.simulated,
             },
             capabilities,
@@ -1206,18 +1384,6 @@ impl Registry {
 // ---------------------------------------------------------------------------
 // Catalog
 // ---------------------------------------------------------------------------
-
-/// Backend facts the catalog needs. Mirrors `BackendInfo` (F-03); a
-/// `From<&BackendInfo>` conversion will be added when it lands.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BackendSupport {
-    /// Backend kind, e.g. `"mock"`.
-    pub kind: String,
-    /// Whether the backend is simulated.
-    pub simulated: bool,
-    /// Capability ids the backend supports.
-    pub supported: Vec<String>,
-}
 
 /// Backend summary in the catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1914,10 +2080,10 @@ mod tests {
     #[test]
     fn catalog_contents() {
         let r = registry();
-        let cat = r.catalog(&BackendSupport {
-            kind: "mock".into(),
+        let cat = r.catalog(&BackendInfo {
+            kind: "mock",
             simulated: true,
-            supported: vec!["share.list".into()],
+            supported: &["share.list"],
         });
         assert_eq!(cat.api_version, API_VERSION);
         assert_eq!(cat.capabilities.len(), 2);
@@ -1936,6 +2102,80 @@ mod tests {
         assert_eq!(v["global_flags"][3]["env"], json!("NASONE_PROFILE"));
         assert_eq!(v["errors"][4]["code"], json!("E_NOT_FOUND"));
         assert_eq!(v["errors"][4]["exit_code"], json!(3));
+    }
+
+    struct TProbe;
+    impl ProbeCapability for TProbe {
+        type Input = NoInput;
+        type Output = Out;
+        const SPEC: CapabilitySpec = spec("system.info", Risk::Read, EX_EMPTY);
+        fn run(&self, _: &Ctx<'_>, _: NoInput) -> Result<Out, NasError> {
+            Ok(Out { name: "x".into() })
+        }
+    }
+
+    struct TRead;
+    impl ReadCapability for TRead {
+        type Input = NoInput;
+        type Output = Out;
+        const SPEC: CapabilitySpec = spec("share.list", Risk::Read, EX_EMPTY);
+        fn read(&self, _: &Ctx<'_>, _: &dyn View, _: NoInput) -> Result<Out, NasError> {
+            Ok(Out { name: "x".into() })
+        }
+    }
+
+    struct TWrite;
+    impl WriteCapability for TWrite {
+        type Input = CreateInput;
+        type Output = Out;
+        const SPEC: CapabilitySpec = spec("share.create", Risk::Write, EX_CREATE);
+        fn plan(&self, _: &Ctx<'_>, _: &dyn View, _: &CreateInput) -> Result<Plan, NasError> {
+            Err(NasError::internal("unused"))
+        }
+        fn apply(&self, _: &Ctx<'_>, _: &mut dyn Txn, _: CreateInput) -> Result<Out, NasError> {
+            Err(NasError::internal("unused"))
+        }
+    }
+
+    struct ReadAsWrite;
+    impl ReadCapability for ReadAsWrite {
+        type Input = NoInput;
+        type Output = Out;
+        const SPEC: CapabilitySpec = spec("share.bad", Risk::Write, EX_EMPTY);
+        fn read(&self, _: &Ctx<'_>, _: &dyn View, _: NoInput) -> Result<Out, NasError> {
+            Err(NasError::internal("unused"))
+        }
+    }
+
+    #[test]
+    fn typed_registration() {
+        let mut r = Registry::new();
+        assert_eq!(r.register_probe(TProbe), Ok(()));
+        assert_eq!(r.register_read(TRead), Ok(()));
+        assert_eq!(r.register_write(TWrite), Ok(()));
+        assert!(matches!(
+            r.get("system.info").and_then(|c| c.handler()),
+            Some(Handler::Probe(_))
+        ));
+        assert!(matches!(
+            r.get("share.list").and_then(|c| c.handler()),
+            Some(Handler::Read(_))
+        ));
+        let w = r.get("share.create").expect("write");
+        assert_eq!(w.kind(), CapabilityKind::Write);
+        assert!(matches!(w.handler(), Some(Handler::Write(_))));
+        assert_eq!(format!("{:?}", w.handler()), "Some(Handler::Write)");
+        assert!(matches!(
+            r.register_read(ReadAsWrite),
+            Err(RegistryError::KindRiskMismatch { .. })
+        ));
+        assert!(matches!(
+            r.register_probe(TProbe),
+            Err(RegistryError::DuplicateId { .. })
+        ));
+        let mut d = Registry::new();
+        assert_eq!(d.register_descriptor(list("share.list")), Ok(()));
+        assert!(d.get("share.list").and_then(|c| c.handler()).is_none());
     }
 
     #[test]

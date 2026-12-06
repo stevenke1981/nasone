@@ -1,8 +1,7 @@
 //! Invocation contract shared by front ends (ADR-001 §3.1): [`Actor`],
 //! [`InvokeRequest`], the [`Invoker`] trait and the [`Clock`] abstraction.
 //!
-//! `Ctx` and `LocalInvoker` (the policy/lock pipeline) are F-04 and need
-//! `crate::backend::Backend` from F-03.
+//! [`Ctx`] is what capabilities receive.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,8 +9,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::backend::Backend;
 use crate::envelope::Envelope;
 use crate::error::NasError;
+use crate::policy::Profile;
 use crate::registry::strip_transport_fields;
 
 /// Who is acting.
@@ -107,6 +108,24 @@ impl InvokeRequest {
         self.dry_run = dry_run;
         self
     }
+}
+
+/// Context passed to every capability call.
+///
+/// Inside `ReadCapability::read` and `WriteCapability::{plan, apply}` the
+/// backend lock or view is already held: use the supplied view/transaction
+/// and never call back into `backend`.
+pub struct Ctx<'a> {
+    /// Backend of this process.
+    pub backend: &'a dyn Backend,
+    /// Effective profile.
+    pub profile: &'a Profile,
+    /// Caller.
+    pub actor: Actor,
+    /// Request id of this call (also in the envelope and audit line).
+    pub request_id: String,
+    /// Clock.
+    pub clock: &'a dyn Clock,
 }
 
 /// Runs capabilities and always answers with an envelope. Front ends only go
