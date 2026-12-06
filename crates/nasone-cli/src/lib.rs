@@ -15,7 +15,7 @@ pub mod output;
 pub mod tree;
 
 mod builtin;
-mod input;
+pub mod input;
 
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Write};
@@ -306,7 +306,13 @@ impl<'r, 'a> Session<'r, 'a> {
             return self.failure("cli.usage", re);
         }
         let rendered = e.render().to_string();
-        let mut nas = if e.kind() == ErrorKind::InvalidValue {
+        // A value outside a field's possible values is an input error (as it
+        // is for MCP); a missing value is a usage error.
+        let bad_value = matches!(
+            e.get(ContextKind::InvalidValue),
+            Some(clap::error::ContextValue::String(v)) if !v.is_empty()
+        );
+        let mut nas = if e.kind() == ErrorKind::InvalidValue && bad_value {
             NasError::validation(first_line(&rendered)).with_detail("reason", "invalid_value")
         } else {
             NasError::usage(first_line(&rendered))
