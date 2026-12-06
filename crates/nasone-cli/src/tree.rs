@@ -1,0 +1,297 @@
+//! Registry → clap command tree (ADR-001 §4.1).
+//!
+//! Capability id segments become nested subcommands (`share.create` →
+//! `nas share create`). Each input field becomes a long flag (kebab-case);
+//! optional booleans get `--x` / `--no-x`; arrays are repeatable; fields named
+//! in `spec.positional` are also accepted positionally; enums list their
+//! possible values.
+//!
+//! clap never prints anything itself: help and version flags are plain
+//! switches handled by the runner, and every parse error is turned into an
+//! envelope by the caller.
+
+use std::collections::BTreeMap;
+
+use clap::builder::PossibleValuesParser;
+use clap::{Arg, ArgAction, ColorChoice, Command};
+use nasone_core::registry::{FieldKind, InputField, RegisteredCapability, Registry};
+
+/// Built-in `init` command name.
+pub const CMD_INIT: &str = "init";
+/// Built-in `version` command name.
+pub const CMD_VERSION: &str = "version";
+/// Built-in `help` command name (L-02).
+pub const CMD_HELP: &str = "help";
+/// Built-in `doctor` command name (L-03); also the `doctor.*` group.
+pub const CMD_DOCTOR: &str = "doctor";
+
+/// Seeds accepted by `nas init --seed`.
+pub const SEEDS: [&str; 2] = ["empty", "home-4bay"];
+
+/// Global arg ids.
+pub mod global {
+    /// `--json`
+    pub const JSON: &str = "json";
+    /// `--dry-run`
+    pub const DRY_RUN: &str = "dry_run";
+    /// `--yes`
+    pub const YES: &str = "yes";
+    /// `--profile`
+    pub const PROFILE: &str = "profile";
+    /// `--state-dir`
+    pub const STATE_DIR: &str = "state_dir";
+    /// `--input`
+    pub const INPUT: &str = "input";
+    /// `--help`
+    pub const HELP: &str = "help";
+    /// `--version`
+    pub const VERSION: &str = "version";
+}
+
+/// Arg id of `init --seed`.
+pub const ARG_SEED: &str = "seed";
+/// Arg id of the `help` topic words.
+pub const ARG_TOPIC: &str = "topic";
+
+/// Arg id of a field flag (`--x`).
+pub fn field_arg_id(field: &str) -> String {
+    format!("field:{field}")
+}
+
+/// Arg id of a negated boolean flag (`--no-x`).
+pub fn negated_arg_id(field: &str) -> String {
+    format!("no-field:{field}")
+}
+
+/// Arg id of a positional field.
+pub fn positional_arg_id(field: &str) -> String {
+    format!("pos:{field}")
+}
+
+fn kebab(name: &str) -> String {
+    name.replace('_', "-")
+}
+
+fn base(cmd: Command) -> Command {
+    cmd.disable_help_flag(true)
+        .disable_version_flag(true)
+        .disable_help_subcommand(true)
+        .args_override_self(true)
+        .color(ColorChoice::Never)
+}
+
+fn switch(id: &'static str, long: &'static str, help: &'static str) -> Arg {
+    Arg::new(id)
+        .long(long)
+        .action(ArgAction::SetTrue)
+        .global(true)
+        .help(help)
+}
+
+fn option(id: &'static str, long: &'static str, value: &'static str, help: &'static str) -> Arg {
+    Arg::new(id)
+        .long(long)
+        .value_name(value)
+        .action(ArgAction::Set)
+        .num_args(1)
+        .global(true)
+        .help(help)
+}
+
+/// Global flags (ADR-001 §4.1). Environment fallbacks are applied by the
+/// runner, not by clap, so tests can inject the environment.
+fn global_args() -> Vec<Arg> {
+    vec![
+        switch(
+            global::JSON,
+            "json",
+            "Print exactly one JSON envelope on stdout (default when stdout is not a TTY)",
+        ),
+        switch(
+            global::DRY_RUN,
+            "dry-run",
+            "Plan a write without changing anything; returns the plan",
+        ),
+        switch(
+            global::YES,
+            "yes",
+            "Accepted but has no effect in the first batch",
+        ),
+        option(
+            global::PROFILE,
+            "profile",
+            "NAME",
+            "Policy profile to use [env: NASONE_PROFILE]",
+        ),
+        option(
+            global::STATE_DIR,
+            "state-dir",
+            "PATH",
+            "Root directory for configuration and state [env: NASONE_STATE_DIR]",
+        ),
+        option(
+            global::INPUT,
+            "input",
+            "@FILE|-|JSON",
+            "Whole input as JSON; mutually exclusive with field flags",
+        )
+        .allow_hyphen_values(true),
+        switch(global::HELP, "help", "Show help").short('h'),
+        switch(global::VERSION, "version", "Show version"),
+    ]
+}
+
+fn value_name(field: &InputField) -> String {
+    match &field.kind {
+        FieldKind::Integer => "INT".to_owned(),
+        FieldKind::Number => "NUMBER".to_owned(),
+        FieldKind::Boolean => "BOOL".to_owned(),
+        _ => field.name.to_uppercase(),
+    }
+}
+
+fn with_values(arg: Arg, field: &InputField) -> Arg {
+    let arg = arg.value_name(value_name(field)).num_args(1);
+    match &field.kind {
+        FieldKind::Enum(values) => arg.value_parser(PossibleValuesParser::new(values.clone())),
+        FieldKind::Boolean => arg.value_parser(PossibleValuesParser::new(["true", "false"])),
+        FieldKind::Integer | FieldKind::Number => arg.allow_negative_numbers(true),
+        FieldKind::String => arg,
+    }
+}
+
+fn field_help(field: &InputField) -> String {
+    let mut help = field.description.clone().unwrap_or_default();
+    let mut tags = Vec::new();
+    if field.required {
+        tags.push("required");
+    }
+    if field.array {
+        tags.push("repeatable");
+    }
+    if !tags.is_empty() {
+        if !help.is_empty() {
+            help.push(' ');
+        }
+        help.push_str(&format!("[{}]", tags.join(", ")));
+    }
+    help
+}
+
+/// The leaf command of one capability, named `name` (its last path segment).
+pub fn capability_command(name: &str, cap: &RegisteredCapability) -> Command {
+    let spec = cap.spec();
+    let mut cmd = base(Command::new(name.to_owned()))
+        .about(spec.summary)
+        .long_about(spec.description);
+    for (index, pos) in spec.positional.iter().enumerate() {
+        let Some(field) = cap.fields().iter().find(|f| f.name == *pos) else {
+            continue;
+        };
+        let mut arg = with_values(
+            Arg::new(positional_arg_id(&field.name))
+                .index(index + 1)
+                .action(ArgAction::Append),
+            field,
+        )
+        .help(field_help(field));
+        if field.array {
+            arg = arg.num_args(1..);
+        }
+        cmd = cmd.arg(arg);
+    }
+    for field in cap.fields() {
+        let long = kebab(&field.name);
+        if field.kind == FieldKind::Boolean && !field.array {
+            cmd = cmd
+                .arg(
+                    Arg::new(field_arg_id(&field.name))
+                        .long(long.clone())
+                        .action(ArgAction::Count)
+                        .help(field_help(field)),
+                )
+                .arg(
+                    Arg::new(negated_arg_id(&field.name))
+                        .long(format!("no-{long}"))
+                        .action(ArgAction::Count)
+                        .help(format!("Set `{}` to false", field.name)),
+                );
+        } else {
+            cmd = cmd.arg(
+                with_values(
+                    Arg::new(field_arg_id(&field.name))
+                        .long(long)
+                        .action(ArgAction::Append),
+                    field,
+                )
+                .help(field_help(field)),
+            );
+        }
+    }
+    cmd
+}
+
+#[derive(Default)]
+struct Node<'a> {
+    leaf: Option<&'a RegisteredCapability>,
+    children: BTreeMap<String, Node<'a>>,
+}
+
+fn node_command<'a>(name: &str, node: &Node<'a>, top: bool) -> Command {
+    if let Some(cap) = node.leaf {
+        return capability_command(name, cap);
+    }
+    // `nas doctor` alone is the doctor hook (L-03); other groups need a leaf.
+    let required = !(top && name == CMD_DOCTOR);
+    let mut cmd = base(Command::new(name.to_owned()))
+        .about(format!("{name} commands"))
+        .subcommand_required(required);
+    for (child, n) in &node.children {
+        cmd = cmd.subcommand(node_command(child, n, false));
+    }
+    cmd
+}
+
+/// The full `nas` command tree for `registry`, plus the built-in commands.
+pub fn build_command(registry: &Registry) -> Command {
+    let mut root = Node::default();
+    for cap in registry.iter() {
+        let mut node = &mut root;
+        for seg in cap.cli_path() {
+            node = node.children.entry(seg.clone()).or_default();
+        }
+        node.leaf = Some(cap);
+    }
+    let mut cmd = base(Command::new("nas"))
+        .about("NASone: an agent-first NAS control plane")
+        .args(global_args())
+        .subcommand(
+            base(Command::new(CMD_INIT))
+                .about(
+                    "Create the initial state for a profile (the only command that creates files)",
+                )
+                .arg(
+                    Arg::new(ARG_SEED)
+                        .long("seed")
+                        .value_name("SEED")
+                        .num_args(1)
+                        .required(true)
+                        .value_parser(PossibleValuesParser::new(SEEDS))
+                        .help("Initial content"),
+                ),
+        )
+        .subcommand(base(Command::new(CMD_VERSION)).about("Show the version"))
+        .subcommand(
+            base(Command::new(CMD_HELP))
+                .about("Show help for commands and capabilities")
+                .arg(Arg::new(ARG_TOPIC).num_args(0..).action(ArgAction::Append)),
+        );
+    if !root.children.contains_key(CMD_DOCTOR) {
+        cmd = cmd
+            .subcommand(base(Command::new(CMD_DOCTOR)).about("Diagnose configuration and state"));
+    }
+    for (name, node) in &root.children {
+        cmd = cmd.subcommand(node_command(name, node, true));
+    }
+    cmd
+}
