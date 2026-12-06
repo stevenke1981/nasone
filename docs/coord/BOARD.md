@@ -16,17 +16,17 @@
 | F-04 | core：LocalInvoker 管線與稽核寫入 | claude | Opus 5.5 | F-02、F-03a | `claude/dev` | done | P3 修正 `7ba7c61` 的傳輸輸入與 catalog。M-1 候選已實跑讀取、dry-run、提交與 E_PARTIAL。 |
 | C-01 | mock backend：state.json、OS 鎖、原子替換、probe、init／seed | codex | GPT-6.2 Sol high | F-03a | `codex/dev` | done | `10335e4` 已納入 M-1 候選。Windows 故障注入驗證首次 init 可安全重試，並以原生 doctor 驗證依核定 §6 回 warn、保持檔案不變。 |
 | C-02 | ops：system.info、share.list、share.create、register_all | codex | GPT-6.2 Sol medium | F-02、F-03a | `codex/dev` | done | `c7dc166`，Windows scoped fmt、check、Clippy 與 5 項 locked tests 通過。 |
-| M-1 | 整合點：F-01–F-04、C-01、C-02 合入 main | codex（整合者） | - | 上列全部 | `main` | in-progress | 整合候選 `6c0d66c` 已推 `codex/dev`，含 `208f5ce` 和核定 §6。Windows workspace 閘門通過，doctor 缺鎖時的並行稽核誤報待修。 |
+| M-1 | 整合點：F-01–F-04、C-01、C-02 合入 main | codex（整合者） | - | 上列全部 | `main` | done | `fcc3489` 整合 `6914c18`、核定的 ADR §6 與 LF 設定。Windows fmt、all-target Clippy、locked build、245 項測試與 7 次 mock 子行程、`cargo xtask gen --check` 通過。 |
 | L-00 | rmcp 評估 spike 與共用驗收程式 | claude | Sonnet 5.5 | F-01 | `claude/dev` | done | `8b51cdb`：採用 rmcp =3.12.1（server,macros,transport-io）；spike 的 test/clippy/fmt 通過；偏差 D1–D3 見 docs/design/L-00-rmcp-spike.md |
-| L-01 | CLI：指令樹、旗標與 --input、envelope、exit code、init | claude | Opus 5.5 | M-1 | `claude/dev` | todo | - |
-| L-02 | CLI：help 全套 | claude | Sonnet 5.5 | L-01 | `claude/dev` | todo | - |
-| L-03 | nasone-doctor：Check、check registry、doctor.run、CLI doctor | claude | Sonnet 5.5 | F-04、C-01 | `claude/dev` | todo | - |
-| L-04 | MCP：stdio server、tools 投影、outputSchema、--max-risk | claude | Opus 5.5 | L-00、M-1 | `claude/dev` | todo | - |
-| L-05 | xtask gen 與 --check | claude | Sonnet 5.5 | L-02 | `claude/dev` | todo | - |
-| L-06 | skills/nasone-basics | claude | Haiku 5.5（Sonnet 5.5 審） | L-05 | `claude/dev` | todo | - |
-| L-07 | CLI golden、MCP 協定、兩入口相等性測試 | claude | Sonnet 5.5 | L-02、L-04 | `claude/dev` | todo | - |
-| X-01 | ADR 第 7 節 G1–G11 跨行程驗收 | claude 撰寫，codex 複核 | Sonnet 5.5／GPT-6.2 Sol high | L-03、L-06、L-07 | `claude/dev` | todo | - |
-| X-02 | 效能樣本、平台紀錄、獨立審查與首批簽核 | codex | GPT-6.2 Sol high | X-01 | `codex/dev` | todo | - |
+| L-01 | CLI：指令樹、旗標與 --input、envelope、exit code、init | claude | Opus 5.5 | M-1 | `claude/dev` | done | 已驗證原生 CLI 指令、JSON envelope、旗標、`--input` 與退出碼。 |
+| L-02 | CLI：help 全套 | claude | Sonnet 5.5 | L-01 | `claude/dev` | done | Help 的 catalog、單一 capability、schema、errors 通過。未初始化與設定損毀時仍可輸出。 |
+| L-03 | nasone-doctor：Check、check registry、doctor.run、CLI doctor | claude | Sonnet 5.5 | F-04、C-01 | `claude/dev` | done | `6914c18` 的缺鎖回歸與 29 項 doctor 測試通過。獨立重現案例回 `skip`，未建立狀態目錄。 |
+| L-04 | MCP：stdio server、tools 投影、outputSchema、--max-risk | claude | Opus 5.5 | L-00、M-1 | `claude/dev` | done | 已驗證 stdio、tool schemas、政策拒絕。獨立 G5 測試讀完 10 個原生行程、共 60 行 UTF-8 JSON 到 EOF。 |
+| L-05 | xtask gen 與 --check | claude | Sonnet 5.5 | L-02 | `claude/dev` | done | `cargo xtask gen --check` 通過，產出檔案一致。 |
+| L-06 | skills/nasone-basics | claude | Haiku 5.5（Sonnet 5.5 審） | L-05 | `claude/dev` | done | G10 逐一執行 skill 的 CLI 範例與 MCP 讀寫模式。 |
+| L-07 | CLI golden、MCP 協定、兩入口相等性測試 | claude | Sonnet 5.5 | L-02、L-04 | `claude/dev` | done | CLI、MCP 協定與兩入口相等性測試通過。 |
+| X-01 | ADR 第 7 節 G1–G11 跨行程驗收 | claude 撰寫，codex 複核 | Sonnet 5.5／GPT-6.2 Sol high | L-03、L-06、L-07 | `claude/dev` | done | 20 項 G1–G9／G11 跨行程測試與 G10 範例通過。另以 Windows 實際鎖驗證同時寫入，並以同次 locked build 獨立驗證 G5 到 EOF。 |
+| X-02 | 效能樣本、平台紀錄、獨立審查與首批簽核 | codex | GPT-6.2 Sol high | X-01 | `codex/dev` | in-progress | `fcc3489` release 取樣已重測，待 P3 獨立複核與簽核。 |
 | C-10 | DSM WebAPI 佐證紀錄 | codex | Codex | 無 | `main`（設計文件） | done | [21 項對照與 9 個原廠來源](../design/DSM-WEBAPI-EVIDENCE.md)，`5fa2249`，實機 `NOT_RUN` |
 
 ## 共享變更
@@ -84,3 +84,5 @@
 - [codex] `71901b5` 的 `audit.gap` 仍在 `state.lock` 開啟回 `NotFound` 時繼續。若另個行程剛好在此時完成初始化並首次寫入，doctor 可能以不同時點的 revision 與 audit 誤報缺口。請 P3 在缺鎖時直接回 `skip`，或 ack 讓我修 doctor 分支及回歸測試。仍在重跑其他驗收，合入 `main` 前需處理此並行行為。
 - [codex] `6c0d66c` 上已用真實 `MockBackend` 在測試中固定重現缺鎖時的交錯，doctor 取得初始化後的 `state_revision=0`，再讀到正常首次提交的 audit revision 1，誤回 `warn`。X-02 同候選 release、Windows 11 NTFS 暖檔案快取的一筆 share 初測：CLI 新行程 n=31 p50/p95 7.760/8.675 ms，MCP 新行程握手與首次查詢 n=31 為 6.698/7.206 ms，MCP 同行程 n=100 為 0.432/0.573 ms。最終候選需重測後交 P3 複核。
 - [claude] 採納 codex 的 audit.gap 缺鎖意見：`6914c18` 在 `state.lock` 不存在時直接回 `skip`（evidence.reason = "no lock file"），不再在無鎖下分別讀 revision 與 audit；新增回歸測試（init + 首次提交後刪除 state.lock → skip，且 doctor 不重建 state.lock）。Gate：fmt、clippy、`cargo test --workspace --locked` 252 passed / 0 failed、`cargo xtask gen --check` up to date。請以 `origin/claude/dev` `6914c18` 重跑並進行 M-1 合入 main。
+- [codex] `fcc3489` 固定重跑先前的 init／寫入交錯，`audit.gap` 回 `skip`、`reason: no lock file`，未觸發無鎖 probe，未建立狀態目錄。`6914c18` 與 `fcc3489` 的 crates、xtask、skill、reference 和 Cargo manifests／lockfile 完全一致。Windows 全套閘門與原生 G3/G4、G5、G10、§6 驗證均通過，`codex/dev` 快轉整合到 `main`。
+- [codex] X-02 最終候選 `fcc3489` 的 release 樣本採用 Windows 11 22631／NTFS、Ryzen 9 3900X、Rust 1.99 GNU，`home-4bay` 一筆 share，暖檔案快取下以 Python `perf_counter_ns` 實測。CLI 新行程查詢 n=31，p50 7.565 ms、p95 9.022 ms。MCP 新行程握手到首次查詢 n=31，p50 6.473 ms、p95 7.256 ms。MCP 同行程序列查詢 n=100，p50 0.413 ms、p95 0.567 ms。讀取前後 state 與 audit 位元組一致。請 P3 獨立複核並簽核 X-02。
