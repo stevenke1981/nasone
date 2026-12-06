@@ -249,6 +249,7 @@ Write，一律在 `Backend::write` 的同一把鎖內：
 - 解析順序：`--state-dir` → `NASONE_STATE_DIR` → 平台預設（Windows：`%LOCALAPPDATA%\nasone`；其他：`$XDG_STATE_HOME/nasone`，未設定則 `~/.local/state/nasone`）。這是唯一的根，設定檔與所有狀態都在其下；測試一律指定暫存目錄，不得碰到平台預設位置。
 - 配置：`<state_dir>/config.toml`（選用）；`<state_dir>/profiles/<profile>/{state.json, state.lock, audit.jsonl}`。
 - 只有 `nas init` 會建立目錄與狀態檔。help、doctor、任何讀取、失敗的操作、dry-run 都不建立或修改任何檔案。
+- 〔修訂 2026-12-07，使用者核定〕`nas init` 失敗時可留下空的 profile 目錄與 `state.lock`，但不得留下 `state.json` 或 `audit.jsonl`；doctor 的 `state.file` 對此回 warn「尚未初始化」。
 - `state.json` 含 `schema_version` 與 `revision`。損毀或版本較新時回傳對應錯誤並保留原檔，位元組不變。
 - profile 與 share 名稱：`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`；不分大小寫比對唯一性；拒絕 Windows 裝置名（`CON`、`PRN`、`AUX`、`NUL`、`COM1`–`COM9`、`LPT1`–`LPT9`，不分大小寫）。穿越（`..`）、絕對路徑、磁碟機代號、UNC、任何分隔符各有獨立的拒絕測試。
 - 首批沒有任何實體檔案操作。導入之前必須先有 symlink、junction、reparse point、並行替換的測試；缺乏平台證據的功能維持關閉。
