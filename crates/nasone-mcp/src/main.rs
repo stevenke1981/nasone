@@ -61,7 +61,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let backend = compose::open_backend(&state_dir, &resolved.profile.name);
+    let backend = match compose::open_backend(&state_dir, &resolved.profile.name) {
+        Ok(b) => b,
+        Err(e) => return fail(e),
+    };
     let invoker =
         LocalInvoker::new(Arc::clone(&registry), backend, resolved).with_max_risk(opts.max_risk);
     eprintln!(
