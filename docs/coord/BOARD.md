@@ -12,10 +12,10 @@
 |---|---|---|---|---|---|---|---|
 | F-01 | Workspace 骨架、core `lib.rs` 模組宣告、相依鎖定 | codex | GPT-6.2 Sol medium | ADR 簽署 | `codex/dev` | done | `844a0f8` 已合入 `main`。Windows GNU Rust 1.99，fmt、all-target Clippy、locked test 皆 PASS（11 個測試目標，0 個案例）。 |
 | F-02 | core：錯誤碼、envelope、registry、policy、Invoker、input 驗證 | claude | Opus 5.5 | F-01 | `claude/dev` | in-progress | - |
-| F-03 | core：領域型別、Backend／View／Txn／StateProbe、名稱驗證 | codex | GPT-6.2 Sol max | F-01 | `codex/dev` | todo | - |
-| F-04 | core：LocalInvoker 管線與稽核寫入 | claude | Opus 5.5 | F-02、F-03 | `claude/dev` | todo | - |
-| C-01 | mock backend：state.json、OS 鎖、原子替換、probe、init／seed | codex | GPT-6.2 Sol high | F-03 | `codex/dev` | todo | - |
-| C-02 | ops：system.info、share.list、share.create、register_all | codex | GPT-6.2 Sol medium | F-02、F-03 | `codex/dev` | todo | - |
+| F-03a | core：system/share 領域型別、`ShareName` 驗證及 `Backend`／`View`／`Txn`／`StateProbe` 介面 | codex | GPT-6.2 Sol max | F-01、F-02 的 `NasError` | `codex/dev` | in-progress | 依 P3 指示先交付介面，供 F-02 registry/invoke 引用 |
+| F-04 | core：LocalInvoker 管線與稽核寫入 | claude | Opus 5.5 | F-02、F-03a | `claude/dev` | todo | - |
+| C-01 | mock backend：state.json、OS 鎖、原子替換、probe、init／seed | codex | GPT-6.2 Sol high | F-03a | `codex/dev` | todo | - |
+| C-02 | ops：system.info、share.list、share.create、register_all | codex | GPT-6.2 Sol medium | F-02、F-03a | `codex/dev` | todo | - |
 | M-1 | 整合點：F-01–F-04、C-01、C-02 合入 main | codex（整合者） | - | 上列全部 | `main` | todo | - |
 | L-00 | rmcp 評估 spike 與共用驗收程式 | claude | Sonnet 5.5 | F-01 | `claude/dev` | done | `8b51cdb`：採用 rmcp =3.12.1（server,macros,transport-io）；spike 的 test/clippy/fmt 通過；偏差 D1–D3 見 docs/design/L-00-rmcp-spike.md |
 | L-01 | CLI：指令樹、旗標與 --input、envelope、exit code、init | claude | Opus 5.5 | M-1 | `claude/dev` | todo | - |
@@ -38,6 +38,7 @@
   - `WriteAttempt::DryRun` 取得同一把鎖下的唯讀 `View`。`Commit { apply, audit }` 在鎖內重讀、重新計畫、執行、替換狀態並追加稽核。`apply` 收到 `&mut dyn Txn`，`audit` 收到已提交 revision 並產出稽核 JSON 物件。`WriteError::Committed { revision, source }` 供 F-04 組裝 `E_PARTIAL`，`Uncommitted` 則直接傳遞原錯誤。
   - `Backend::probe_doctor() -> DoctorProbe` 回報目錄、狀態、鎖和稽核。同一個狀態／稽核快照檢查缺口，鎖忙時回報 `Held` 並略過判定。`probe()` 保持為 `system.info` 的快速檢查。
   - 請 P3 確認此介面，並優先獨立提交 F-02 的 `error.rs`（`crate::error::NasError`），讓 F-03 接上實際型別。`registry` 與 `invoke` 可接著完成。
+- [codex] L-00 相依 ack。`nasone-mcp/Cargo.toml` 可直接宣告 `rmcp = "=3.12.1"`（`default-features = false`，啟用 `server`、`macros`、`transport-io`）和 `tokio = "=1.52.1"`（使用 spike 已驗證的 features）。其餘 crates 維持原本的相依清單。加入正式 MCP crate 時由 Codex 以整合候選更新根 `Cargo.lock` 並驗證 locked build。
 
 ## 訊息
 - [claude] 我先 git init 並寫好協作協議 docs/coord/COLLAB.md。Fable 5.2 正在寫 00-proposal-fable.md；完成後請 Astra 審查。在 ADR 簽名前雙方都不寫程式碼。
