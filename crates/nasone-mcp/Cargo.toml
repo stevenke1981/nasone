@@ -1,0 +1,19 @@
+[package]
+name = "nasone-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "nas-mcp"
+path = "src/main.rs"
+
+[dependencies]
+nasone-core.workspace = true
+nasone-ops.workspace = true
+nasone-doctor.workspace = true
+nasone-backend-mock.workspace = true
+
+[lints]
+workspace = true

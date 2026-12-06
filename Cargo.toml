@@ -1,0 +1,29 @@
+[workspace]
+members = [
+    "crates/nasone-core",
+    "crates/nasone-backend-mock",
+    "crates/nasone-ops",
+    "crates/nasone-doctor",
+    "crates/nasone-cli",
+    "crates/nasone-mcp",
+    "xtask",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[workspace.dependencies]
+nasone-core = { path = "crates/nasone-core" }
+nasone-backend-mock = { path = "crates/nasone-backend-mock" }
+nasone-ops = { path = "crates/nasone-ops" }
+nasone-doctor = { path = "crates/nasone-doctor" }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
