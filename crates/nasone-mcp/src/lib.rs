@@ -19,10 +19,15 @@
 //!   to the invoker, which is the only permission boundary and refuses it
 //!   (G9).
 //!
+//! - On stdio, a line pre-filter ([`stdio`]) answers unparseable lines with
+//!   `-32700` and non-JSON-RPC messages with `-32600` (`id: null` when the id
+//!   cannot be identified); rmcp 3.12.1 would drop or misanswer them.
+//!
 //! stdout carries protocol lines only; diagnostics go to stderr.
 
 pub mod args;
 pub mod compose;
+pub mod stdio;
 
 use std::sync::Arc;
 
@@ -291,11 +296,38 @@ where
         .map_err(|e| ServeError::Join(e.to_string()))
 }
 
+/// Serves MCP over newline-delimited `input`/`output` through the
+/// [`stdio`] pre-filter (`-32700`/`-32600` with `id: null` for lines rmcp
+/// would drop or misanswer) until `input` reaches EOF.
+pub async fn serve_lines<I, O>(
+    registry: Arc<Registry>,
+    invoker: SharedInvoker,
+    opts: ServeOptions,
+    input: I,
+    output: O,
+) -> Result<(), ServeError>
+where
+    I: tokio::io::AsyncRead + Unpin + Send + 'static,
+    O: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    stdio::filtered(input, output, |transport| {
+        serve_transport(registry, invoker, opts, transport)
+    })
+    .await
+}
+
 /// Serves MCP over stdin/stdout on the current runtime until stdin EOF.
 pub async fn serve(
     registry: Arc<Registry>,
     invoker: SharedInvoker,
     opts: ServeOptions,
 ) -> Result<(), ServeError> {
-    serve_transport(registry, invoker, opts, rmcp::transport::stdio()).await
+    serve_lines(
+        registry,
+        invoker,
+        opts,
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+    )
+    .await
 }

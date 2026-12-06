@@ -90,7 +90,10 @@ fn main() -> ExitCode {
     let serve_opts = ServeOptions {
         max_risk: opts.max_risk,
     };
-    match runtime.block_on(serve(registry, Arc::new(invoker), serve_opts)) {
+    let result = runtime.block_on(serve(registry, Arc::new(invoker), serve_opts));
+    // Do not wait on a blocking stdin read if the service ended before EOF.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    match result {
         Ok(()) => {
             eprintln!("nas-mcp: stdin closed, exiting");
             ExitCode::SUCCESS

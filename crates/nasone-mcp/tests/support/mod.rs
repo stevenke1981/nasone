@@ -1,4 +1,4 @@
-//! In-process test fixtures for `nasone_mcp::serve_transport`: an in-memory
+//! In-process test fixtures for `nasone_mcp::serve_lines` (filter + rmcp): an in-memory
 //! backend, a test registry (probe, read, write, a destructive write and a
 //! gated slow probe) and a raw JSON-RPC client over a `tokio::io::duplex`.
 //!
@@ -21,7 +21,7 @@ use nasone_core::registry::{
     CapabilitySpec, Example, NoInput, ProbeCapability, ReadCapability, Registry, Risk, Stability,
     WriteCapability,
 };
-use nasone_mcp::{ServeError, ServeOptions, serve_transport};
+use nasone_mcp::{ServeError, ServeOptions, serve_lines};
 use rmcp::schemars::JsonSchema;
 use rmcp::serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -393,11 +393,13 @@ pub async fn start(max_risk: Risk) -> Client {
     )
     .with_max_risk(max_risk);
     let (client_side, server_side) = tokio::io::duplex(1 << 20);
-    let server = tokio::spawn(serve_transport(
+    let (server_in, server_out) = tokio::io::split(server_side);
+    let server = tokio::spawn(serve_lines(
         registry,
         Arc::new(invoker),
         ServeOptions { max_risk },
-        server_side,
+        server_in,
+        server_out,
     ));
     let (r, w) = tokio::io::split(client_side);
     let mut client = Client {

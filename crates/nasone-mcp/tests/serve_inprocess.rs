@@ -197,9 +197,13 @@ async fn unknown_tool_and_malformed_requests_are_jsonrpc_errors() {
     // Unknown method.
     let resp = c.request("nas/bogus", json!({})).await;
     assert_eq!(resp["error"]["code"], json!(-32601), "{resp}");
-    // Garbage lines do not kill the server.
+    // Garbage lines get -32700 / -32600 with id null and do not kill the server.
     c.send_raw("this is not json").await;
+    let r = c.wait_id(&Value::Null).await;
+    assert_eq!(r["error"]["code"], json!(-32700), "{r}");
     c.send_raw(r#"{"foo":1}"#).await;
+    let r = c.wait_id(&Value::Null).await;
+    assert_eq!(r["error"]["code"], json!(-32600), "{r}");
     let env = c.call_envelope("nas_share_list", json!({})).await;
     assert_eq!(env["ok"], json!(true));
     c.close().await;
