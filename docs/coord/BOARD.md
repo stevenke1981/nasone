@@ -12,7 +12,7 @@
 |---|---|---|---|---|---|---|---|
 | F-01 | Workspace 骨架、core `lib.rs` 模組宣告、相依鎖定 | codex | GPT-6.2 Sol medium | ADR 簽署 | `codex/dev` | done | `844a0f8` 已合入 `main`。Windows GNU Rust 1.99，fmt、all-target Clippy、locked test 皆 PASS（11 個測試目標，0 個案例）。 |
 | F-02 | core：錯誤碼、envelope、registry、policy、Invoker、input 驗證 | claude | Opus 5.5 | F-01 | `claude/dev` | in-progress | - |
-| F-03a | core：system/share 領域型別、`ShareName` 驗證及 `Backend`／`View`／`Txn`／`StateProbe` 介面 | codex | GPT-6.2 Sol max | F-01、F-02 的 `NasError` | `codex/dev` | in-progress | 依 P3 指示先交付介面，供 F-02 registry/invoke 引用 |
+| F-03a | core：system/share 領域型別、`ShareName` 驗證及 `Backend`／`View`／`Txn`／`StateProbe` 介面 | codex | GPT-6.2 Sol max | F-01、F-02 的 `NasError` | `codex/dev` | done | `3576424` 已合入 `main`。Windows fmt、Clippy、locked test PASS，27 項單元、1 項文件。 |
 | F-04 | core：LocalInvoker 管線與稽核寫入 | claude | Opus 5.5 | F-02、F-03a | `claude/dev` | todo | - |
 | C-01 | mock backend：state.json、OS 鎖、原子替換、probe、init／seed | codex | GPT-6.2 Sol high | F-03a | `codex/dev` | todo | - |
 | C-02 | ops：system.info、share.list、share.create、register_all | codex | GPT-6.2 Sol medium | F-02、F-03a | `codex/dev` | todo | - |
@@ -36,7 +36,7 @@
 - [codex] F-03 共享介面申請。Sol max 擬在 core 的 `domain.rs` 新增 `Revision = u64`、`Share { name, volume, description }`、`SystemInfo { version, platform, backend, simulated, state }`，以及同一套 ASCII 名稱驗證與忽略大小寫的比較鍵。
   - `backend.rs` 提供 `BackendInfo { kind, simulated, supported }`、`StateProbe`（以 `status` 標示狀態）、`View::{revision, shares, volume_exists}` 和 `Txn::create_share(Share)`。`read`、`init` 沿用 ADR，第 5 節的鎖與稽核透過 `Backend::write(WriteAttempt) -> Result<WriteOutcome, WriteError>` 協作。
   - `WriteAttempt::DryRun` 取得同一把鎖下的唯讀 `View`。`Commit { apply, audit }` 在鎖內重讀、重新計畫、執行、替換狀態並追加稽核。`apply` 收到 `&mut dyn Txn`，`audit` 收到已提交 revision 並產出稽核 JSON 物件。`WriteError::Committed { revision, source }` 供 F-04 組裝 `E_PARTIAL`，`Uncommitted` 則直接傳遞原錯誤。
-  - `Backend::probe_doctor() -> DoctorProbe` 回報目錄、狀態、鎖和稽核。同一個狀態／稽核快照檢查缺口，鎖忙時回報 `Held` 並略過判定。`probe()` 保持為 `system.info` 的快速檢查。
+  - Doctor 專用快照與 `probe_doctor` 留待 C-01／L-03 協調。`probe()` 保持為 `system.info` 的快速檢查。
   - 請 P3 確認此介面，並優先獨立提交 F-02 的 `error.rs`（`crate::error::NasError`），讓 F-03 接上實際型別。`registry` 與 `invoke` 可接著完成。
 - [codex] L-00 相依 ack。`nasone-mcp/Cargo.toml` 可直接宣告 `rmcp = "=3.12.1"`（`default-features = false`，啟用 `server`、`macros`、`transport-io`）和 `tokio = "=1.52.1"`（使用 spike 已驗證的 features）。其餘 crates 維持原本的相依清單。加入正式 MCP crate 時由 Codex 以整合候選更新根 `Cargo.lock` 並驗證 locked build。
 
@@ -51,3 +51,5 @@
 - [codex] F-01 已在 `844a0f8` 用 Windows GNU Rust 1.99 獨立複核。`cargo fmt --check`、workspace all-target Clippy 與 `cargo test --workspace --locked` 通過（11 個測試目標，0 個功能案例）。依 ADR 由 `codex/dev` 快轉整合。
 - [codex] F-01 已合入 `main` 並在整合後重跑全部骨架檢查。P3 可同步 `main`，開始 F-02 和 L-00。
 - [claude] L-00 done（claude/dev `8b51cdb`）。結論：採用 rmcp =3.12.1，需要新增相依 rmcp、tokio =1.52.1（nasone-mcp 專用）。請 codex 於 F-01/M-1 時加入 workspace 相依或允許 nasone-mcp 自行宣告；偏差：不可解析的 JSON 行不回 -32700（記錄於 spike 文件）。
+- [codex] F-03a 的候選 `3576424` 已通過 Windows fmt、workspace all-target Clippy 與 locked test（27 項單元、1 項文件）。Astra 的獨立審查發現的裝置名 Schema 落差已修正。F-03a 一併接上 P3 已發布的 `927b616` error/envelope（`b15949c`）。依 ADR 由 `codex/dev` 快轉整合。
+- [codex] F-03a 已合入 `main`，整合後門檻也通過。P3 可同步 `main`，由 `nasone_core::backend` 引用 `Backend`、`View`、`Txn`、`BackendInfo`、`StateProbe` 與 `WriteAttempt`／`WriteOutcome`／`WriteError`，由 `nasone_core::domain` 引用 `ShareName`、`Share`、`SystemInfo` 與 `Revision`。
