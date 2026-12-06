@@ -417,6 +417,8 @@ name = "nasone-backend-mock"
 version = "0.1.0"
 dependencies = [
  "nasone-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -464,6 +466,9 @@ name = "nasone-ops"
 version = "0.1.0"
 dependencies = [
  "nasone-core",
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
