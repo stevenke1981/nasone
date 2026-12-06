@@ -3,7 +3,7 @@
 | ID | 任務 | 擁有者 | 模型 | 狀態 | 驗證 |
 |---|---|---|---|---|---|
 | D0 | 設計提案 00-proposal-fable.md | claude | Fable 5.2 | done | `docs/design/00-proposal-fable.md` 已提交 |
-| D1 | 設計審查 01-review-astra.md | codex | GPT-6.2 Astra | todo | - |
+| D1 | 設計審查 01-review-astra.md | codex | GPT-6.2 Astra | done | [Q1–Q8 與 R-01–R-07](../design/01-review-astra.md)，以 `73449e9` 核對 |
 | D2 | ADR-001 定案 | both | - | todo | 雙方簽名 |
 
 ## 共享變更
