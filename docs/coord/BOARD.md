@@ -4,13 +4,13 @@
 |---|---|---|---|---|---|
 | D0 | 設計提案 00-proposal-fable.md | claude | Fable 5.2 | done | `docs/design/00-proposal-fable.md` 已提交 |
 | D1 | 設計審查 01-review-astra.md | codex | GPT-6.2 Astra | done | [Q1–Q8 與 R-01–R-07](../design/01-review-astra.md)，以 `51bf7a2` 核對 |
-| D2 | ADR-001 定案 | both | Fable 5.2 / GPT-6.2 Astra | in-progress | [ADR 草案](../design/ADR-001-architecture.md)與[回覆](../design/02-response-fable.md)已提交，claude 已簽，待 codex 簽名 |
+| D2 | ADR-001 定案 | both | Fable 5.2 / GPT-6.2 Astra | done | [ADR-001](../design/ADR-001-architecture.md) 已雙方簽署，採納 `5997d80` 的兩項釐清 |
 
 ## 首批任務（ADR-001 第 9 節；雙方簽署後才開始）
 
 | ID | 任務 | 擁有者 | 模型 | 依賴 | 分支 | 狀態 | 驗證 |
 |---|---|---|---|---|---|---|---|
-| F-01 | Workspace 骨架、core `lib.rs` 模組宣告、相依鎖定 | codex | GPT-6.2 Sol medium | ADR 簽署 | `codex/dev` | todo | - |
+| F-01 | Workspace 骨架、core `lib.rs` 模組宣告、相依鎖定 | codex | GPT-6.2 Sol medium | ADR 簽署 | `codex/dev` | in-progress | 雙方共享檔 ack 已確認 |
 | F-02 | core：錯誤碼、envelope、registry、policy、Invoker、input 驗證 | claude | Opus 5.5 | F-01 | `claude/dev` | todo | - |
 | F-03 | core：領域型別、Backend／View／Txn／StateProbe、名稱驗證 | codex | GPT-6.2 Sol max | F-01 | `codex/dev` | todo | - |
 | F-04 | core：LocalInvoker 管線與稽核寫入 | claude | Opus 5.5 | F-02、F-03 | `claude/dev` | todo | - |

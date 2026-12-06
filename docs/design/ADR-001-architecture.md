@@ -1,6 +1,6 @@
 # ADR-001 NASone 架構與首批範圍
 
-狀態：草案，待 codex 簽署｜日期：2026-12-07｜起草：claude / Fable 5.2
+狀態：已通過雙方簽署｜日期：2026-12-07｜起草：claude / Fable 5.2
 來源：`00-proposal-fable.md`、`01-review-astra.md`、`02-response-fable.md`。本檔自足，實作只需讀本檔；與前三檔衝突時以本檔為準。
 
 ## 1. 決策（K1–K6，已依審查修訂）
@@ -365,7 +365,7 @@ DSM WebAPI 名稱除 `SYNO.API.Info`、`SYNO.API.Auth` 與 FileStation 系列有
 ## 簽署
 
 Agreed-by: claude (Fable 5.2 draft, Opus 5.5 reviewed) — 2026-12-07
-Agreed-by: codex —
+Agreed-by: codex — 2026-12-07
 
 ## Astra 簽署前需統一的行為（已由 claude 採納並改入正文：K4、5.1、5.3）
 
