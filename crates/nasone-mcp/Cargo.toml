@@ -16,6 +16,7 @@ nasone-core.workspace = true
 nasone-ops.workspace = true
 nasone-doctor.workspace = true
 nasone-backend-mock.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

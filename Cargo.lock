@@ -430,6 +430,9 @@ dependencies = [
  "nasone-core",
  "nasone-doctor",
  "nasone-ops",
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -458,6 +461,7 @@ dependencies = [
  "nasone-doctor",
  "nasone-ops",
  "rmcp",
+ "serde_json",
  "tokio",
 ]
 
