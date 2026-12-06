@@ -11,5 +11,8 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+nasone-backend-mock.workspace = true
+
 [lints]
 workspace = true

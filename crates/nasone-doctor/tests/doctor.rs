@@ -699,3 +699,101 @@ fn doctor_creates_no_files_in_any_state() {
         assert!(listing(empty.path()).is_empty());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Real mock backend: snapshot consistency and profile keys
+// ---------------------------------------------------------------------------
+
+use nasone_backend_mock::MockBackend;
+use nasone_core::domain::{Share, ShareName};
+
+fn commit_share(backend: &MockBackend, name: &str) {
+    let share = Share {
+        name: ShareName::new(name).unwrap(),
+        volume: "volume1".into(),
+        description: None,
+    };
+    let mut share = Some(share);
+    backend
+        .write(WriteAttempt::Commit {
+            apply: &mut |txn| txn.create_share(share.take().unwrap()),
+            audit: &mut |_| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                Ok(serde_json::Map::new())
+            },
+        })
+        .unwrap();
+}
+
+#[test]
+fn concurrent_writer_never_causes_a_false_audit_gap() {
+    let tmp = TempDir::new();
+    let backend = Arc::new(MockBackend::new(tmp.path(), "default").unwrap());
+    backend.init("home-4bay").unwrap();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (backend, done) = (backend.clone(), done.clone());
+        std::thread::spawn(move || {
+            for i in 0..60 {
+                commit_share(&backend, &format!("s{i}"));
+            }
+            done.store(true, Ordering::SeqCst);
+        })
+    };
+    let (mut iterations, mut oks) = (0, 0);
+    while iterations < 20 || !done.load(Ordering::SeqCst) {
+        let cx = DoctorCtx::new(backend.as_ref(), tmp.path(), "default");
+        let filter = DoctorFilter {
+            category: None,
+            check: Some("audit.gap".into()),
+        };
+        let r = run_checks(&cx, &default_checks(), &filter).unwrap();
+        let c = &r.checks[0];
+        assert_ne!(c.status, CheckStatus::Warn, "false gap: {c:#?}");
+        if c.status == CheckStatus::Ok {
+            oks += 1;
+        }
+        iterations += 1;
+    }
+    writer.join().unwrap();
+    assert!(oks > 0, "doctor never obtained a snapshot");
+    // Quiescent: all 60 audit lines match revision 60.
+    let cx = DoctorCtx::new(backend.as_ref(), tmp.path(), "default");
+    let r = run_checks(&cx, &default_checks(), &DoctorFilter::default()).unwrap();
+    assert_eq!(status(&r, "audit.gap"), CheckStatus::Ok);
+    assert_eq!(find(&r, "audit.gap").evidence["state_revision"], 60);
+}
+
+#[test]
+fn audit_gap_skips_with_reason_while_exclusive_lock_is_held() {
+    let tmp = TempDir::new();
+    let backend = MockBackend::new(tmp.path(), "default").unwrap();
+    backend.init("empty").unwrap();
+    let lock = profile_dir(tmp.path(), "default").join("state.lock");
+    let holder = File::options().read(true).write(true).open(&lock).unwrap();
+    holder.lock().unwrap();
+    let r = run_all(&backend, tmp.path(), None, None);
+    let c = find(&r, "audit.gap");
+    assert_eq!(c.status, CheckStatus::Skip);
+    assert_eq!(c.evidence["reason"], "write in progress");
+}
+
+#[test]
+fn mixed_case_profile_uses_the_same_directory_as_the_mock() {
+    let tmp = TempDir::new();
+    let backend = MockBackend::new(tmp.path(), "Default").unwrap();
+    backend.init("home-4bay").unwrap();
+    commit_share(&backend, "media");
+    let lower = profile_dir(tmp.path(), "default");
+    assert!(lower.join("state.json").is_file());
+    for name in ["Default", "DEFAULT", "default"] {
+        let cx = DoctorCtx::new(&backend, tmp.path(), name);
+        assert_eq!(cx.profile_dir(), lower, "{name}");
+        let r = run_checks(&cx, &default_checks(), &DoctorFilter::default()).unwrap();
+        assert_eq!(status(&r, "state.dir"), CheckStatus::Ok, "{name}");
+        assert_eq!(status(&r, "state.lock"), CheckStatus::Ok, "{name}");
+        let gap = find(&r, "audit.gap");
+        assert_eq!(gap.status, CheckStatus::Ok, "{name}: {gap:#?}");
+        assert_eq!(gap.evidence["state_revision"], 1);
+    }
+}

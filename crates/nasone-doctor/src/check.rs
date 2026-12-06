@@ -2,6 +2,7 @@ use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 
 use nasone_core::backend::{Backend, StateProbe};
+use nasone_core::domain::name_key;
 use nasone_core::error::{NasError, doctor_exit_code};
 use nasone_core::policy::{config_path, profile_dir};
 use nasone_core::registry::Registry;
@@ -135,7 +136,9 @@ impl<'a> DoctorCtx<'a> {
         config_path(self.state_dir)
     }
     pub fn profile_dir(&self) -> PathBuf {
-        profile_dir(self.state_dir, self.profile)
+        // Same key rule as the backends: ASCII-lowercased profile name.
+        let key = name_key(self.profile).unwrap_or_else(|_| self.profile.to_owned());
+        profile_dir(self.state_dir, &key)
     }
 
     /// `Backend::probe`, taken once per run.

@@ -338,13 +338,34 @@ impl Check for AuditGap {
     }
     fn run(&self, cx: &DoctorCtx<'_>) -> CheckResult {
         let skip = |why: &str| CheckResult::new(self.id(), self.category(), CheckStatus::Skip, why);
-        let StateProbe::Healthy { revision } = cx.probe() else {
+        let lock_path = cx.profile_dir().join("state.lock");
+        // Hold a shared OS lock so the revision and the audit file come from one
+        // snapshot: writers hold the exclusive lock from commit through the audit
+        // append. The try-lock never blocks, so it cannot deadlock a writer.
+        let guard = match File::open(&lock_path) {
+            Ok(file) => match file.try_lock_shared() {
+                Ok(()) => Some(file),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return skip("write in progress").evidence(json!({
+                        "reason": "write in progress",
+                        "file": path_str(&lock_path),
+                    }));
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return skip("Cannot lock state.lock to snapshot the audit log")
+                        .evidence(json!({ "file": path_str(&lock_path), "error": e.to_string() }));
+                }
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => {
+                return skip("Cannot open state.lock to snapshot the audit log")
+                    .evidence(json!({ "file": path_str(&lock_path), "error": e.to_string() }));
+            }
+        };
+        // Fresh probe under the lock; never the cached one.
+        let StateProbe::Healthy { revision } = cx.backend().probe() else {
             return skip("No healthy state to compare the audit log with");
         };
-        let revision = *revision;
-        if probe_lock(&cx.profile_dir().join("state.lock")) == LockProbe::Held {
-            return skip("State lock is held; a write may be in progress");
-        }
         let path = cx.profile_dir().join(AUDIT_FILE);
         let data = match fs::read(&path) {
             Ok(d) => d,
@@ -359,6 +380,7 @@ impl Check for AuditGap {
                 .evidence(json!({ "file": path_str(&path), "error": e.to_string() }));
             }
         };
+        drop(guard);
         let analysis = analyze(&data, revision);
         let mut evidence = analysis.evidence(revision);
         evidence["file"] = json!(path_str(&path));
