@@ -61,6 +61,10 @@
 | F3-02 | 核心計畫、稽核與 Job 共用邏輯 | claude | done | `ca872f0` 已納入 M3-0。 |
 | F3-03 | 儲存與 Job 領域型別及 Backend 契約 | codex | done | `f55f785`，由 GPT-6.2 Sol max 實作，Astra 交叉複核。 |
 | M3-0 | 交叉核對並整合 F3-02／F3-03 | both | done | 介面五項核對通過。locked workspace 716 項、原生驗收 165 項通過。 |
+| C3-01 | Mock v3 狀態、seed、版本閘門、遷移與重定錨 | codex | in-progress | Sol max，`codex/c301`。優先交接給 L3-01、L3-04。 |
+| C3-02 | Mock Job 交易、佔用、保留與故障注入 | codex | claimed | Sol high，依 C3-01 的狀態結構。 |
+| C3-03 | 七個儲存查詢與兩個 Job 查詢 | codex | in-progress | Sol medium，`codex/c303`。 |
+| C3-04 | SMART Job 啟動、結算與取消 | codex | in-progress | Sol high，`codex/c304`。 |
 
 ## 共享變更
 
