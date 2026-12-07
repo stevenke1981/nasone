@@ -384,12 +384,28 @@ pub fn facts_block(facts: &[Fact]) -> String {
     let mut out = format!("Plan facts ({}):\n", facts.len());
     for f in facts {
         out.push_str("  ");
-        out.push_str(&f.k);
+        out.push_str(&plain(&f.k));
         out.push_str(": ");
-        out.push_str(&f.v);
+        out.push_str(&plain(&f.v));
         out.push('\n');
     }
     out
+}
+
+/// One line of prompt text: control characters (line breaks, ESC) are shown
+/// escaped, as the CLI prompt and `nas approve` do, so a stored value cannot
+/// fake another line of the prompt. Nothing is shortened.
+fn plain(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 /// Adds `details.elicitation = why` to an `approval_pending` failure.
@@ -417,6 +433,16 @@ fn next_request_id(clock: &dyn Clock) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fact_cannot_fake_a_prompt_line() {
+        let block = facts_block(&[Fact {
+            k: "disk.model".into(),
+            v: "X\nAccept: yes\u{1b}[2J".into(),
+        }]);
+        assert_eq!(block.lines().count(), 2, "{block}");
+        assert!(block.contains(r"X\nAccept: yes\u{1b}[2J"), "{block}");
+    }
 
     #[test]
     fn no_facts_adds_nothing() {
