@@ -13,7 +13,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::*;
-use crate::files::{read_token_key, test_support::Fixture};
+use crate::files::{key::read_token_key, test_support::Fixture};
 
 fn set_test_dacl(path: &Path, dacl: *const ACL, flags: u32, directory: bool) {
     let file = File::options()

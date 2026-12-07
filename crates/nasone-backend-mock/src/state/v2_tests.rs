@@ -11,7 +11,7 @@ fn native_v2_seed_reserves_exact_built_in_identities() {
     let fixture = Fixture::new("seed");
     let path = fixture.path().join("state.json");
     let home = StateV2::seed("home-4bay", Map::new()).unwrap();
-    persist_state(&path, &home).unwrap();
+    persist_state(&path, &home, Default::default()).unwrap();
     let loaded = ProfileState::load(&path)
         .map_err(LoadError::into_error)
         .unwrap();
