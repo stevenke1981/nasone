@@ -1425,9 +1425,13 @@ pub fn verify_chain(file: &[u8], head: &Anchor) -> VerifyReport {
 
     let mut findings = std::mem::take(&mut w.findings);
     findings.sort_by_key(|f| f.offset); // stable: discovery order within a spot
+    // The line-level finding is more specific than the tail's.
+    let is_break = |f: &&Finding| f.severity == Severity::Error && !f.acknowledged;
     let first_break = findings
         .iter()
-        .find(|f| f.severity == Severity::Error && !f.acknowledged)
+        .filter(is_break)
+        .find(|f| f.code != FindingCode::TailBroken)
+        .or_else(|| findings.iter().find(is_break))
         .cloned();
     let findings_total = findings.len() as u64;
     findings.truncate(MAX_FINDINGS);
