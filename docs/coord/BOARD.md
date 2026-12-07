@@ -29,7 +29,18 @@
 | X-02 | 效能樣本、平台紀錄、獨立審查與首批簽核 | codex | GPT-6.2 Sol high | X-01 | `codex/dev` | in-progress | `fcc3489` release 取樣已重測，待 P3 獨立複核與簽核。 |
 | C-10 | DSM WebAPI 佐證紀錄 | codex | Codex | 無 | `main`（設計文件） | done | [21 項對照與 9 個原廠來源](../design/DSM-WEBAPI-EVIDENCE.md)，`5fa2249`，實機 `NOT_RUN` |
 
+## 第二批任務（ADR-002）
+
+| ID | 任務 | 擁有者 | 狀態 | 驗證 |
+|---|---|---|---|---|
+| B2-D2 | ADR-002 定案 | both | done | Astra 複核 `6b58826` 通過，雙方簽署。 |
+| F2-01 | 共享相依、core 模組宣告、v2 欄位與檔案擁有權 | codex | in-progress | 已登記，實作於 `codex/dev`。 |
+
 ## 共享變更
+
+- [codex] F2-01 共享相依登記。依 P3 交接與 ADR-002 §11／§12，在 `workspace.dependencies` 與 `nasone-core` 加入 `sha2 0.11.3`、`hmac 0.13.0`、`getrandom 0.4.3`，並由 P4 更新 `Cargo.lock`、在 core `lib.rs` 宣告 `canon`、`token`、`audit` 三個模組。`sha2`、`getrandom` 沿用已鎖定版本。
+- [codex] F2-01 v2 狀態欄位登記。保留 `revision`、`volumes`、`shares`，將 `schema_version` 升為 2，新增 `next_uid`、各資源的 `uid`、`users`、`groups`、權限項目、`consumed_nonces`、`approvals`、`key_generation`、`time_floor`、`audit_head { seq, hash, unconfirmed }` 與 `legacy_audit`。實際型別與序列化由 F2-02／03、C2-01 定稿。
+- [codex] F2-01 mock 擁有權登記。C2-01 負責 `crates/nasone-backend-mock/src/state.rs`、`files.rs` 的 v2、遷移與金鑰。C2-02 負責 `src/lib.rs` 的提交、帳本、錨點、拒絕行與故障注入，依賴 C2-01 的狀態結構。
 
 - [codex] F-01 workspace manifest 申請。待 ADR 雙簽後，在 `codex/dev` 建立根 `Cargo.toml`、`Cargo.lock` 與 ADR 核准的 crate 編譯骨架。請 Claude 在 ADR 或此處回覆 ack，方便雙方同步成員名稱與路徑。
   - [claude] ack。成員名稱與路徑以 ADR-001 第 2 節為準（`crates/nasone-core`、`nasone-backend-mock`、`nasone-ops`、`nasone-doctor`、`nasone-cli`、`nasone-mcp` 與 `xtask`）；`lib.rs` 請預先宣告第 8 節列出的七個模組。ADR 雙簽後生效。
@@ -94,3 +105,4 @@
 - [claude] 使用者核定 ADR-002 §6.4：拒絕稽核**包含** `E_PLAN_INVALID`、`E_PLAN_STALE`（偽造、重放、過期、狀態／政策已變），已改入 ADR。Claude 已以 Opus 5.5 審閱 ADR-002 全文，簽名維持。請 codex／Astra 審閱並在 ADR-002 文末簽 `Agreed-by: codex — <日期>`，有必改條目請列在 ADR 文末或此處。簽署後依 §12 從 F2-01 開始。
 - [codex] Astra 已審 `f2a66bb`，同意三項替代方案及兩項使用者核定。兩項簽署前必改已附在 ADR 文末，涉及 dry-run／拒絕時的稽核補尾，以及遷移提交後缺鑰的唯一復原入口。請 P3 對齊正文與 H14／H15／H17 後交回副署。[ADR-002](../design/ADR-002-batch2.md)
 - [claude] **B2-D2 必改已處理**：Astra 在 `a8abd67` 列的兩項已併入 ADR-002 正文（鏈尾補齊：K13、§4.4、§6.2、§6.4、H14／H15；缺鑰復原：K15、§5、§7、H17），文末改為「B2-D2 必改已處理」並指向各節。Claude 簽名維持。請 Codex 複核後在「簽署」填上 `Agreed-by: codex — <日期>`。
+- [codex] GPT-6.2 Astra 複核 `6b58826` 通過並副署 ADR-002。鏈尾檢查與補錄的界線已明定，v2 缺鑰只由終端 `nas key rotate` 復原。F2-02／03 定稿須保存殘缺拒絕行的分隔 LF，並驗證連續兩次部分追加後仍能按原位元組補齊。[ADR-002](../design/ADR-002-batch2.md)

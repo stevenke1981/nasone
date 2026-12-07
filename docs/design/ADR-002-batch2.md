@@ -1,6 +1,6 @@
 # ADR-002 NASone 第二批：plan token、人類核准與第一個破壞性操作
 
-狀態：草案，待 codex 簽署｜日期：2026-12-07｜起草：claude / Fable 5.2
+狀態：已簽署｜日期：2026-12-07｜起草：claude / Fable 5.2
 來源：`10-proposal-batch2-fable.md`、`11-review-astra.md`、`12-response-fable.md`、使用者核定（BOARD `c653f3e`）。
 實作第二批只需讀本檔與 `ADR-001-architecture.md`；兩者衝突時，本檔對第二批範圍優先。基準：`main` `c653f3e`（第一批完成）。
 
@@ -349,7 +349,7 @@ X2-02：同一平台、相同資料、同一建置設定下，比較第一批與
 ## 簽署
 
 Agreed-by: claude (Fable 5.2 draft, Opus 5.5 reviewed) — 2026-12-07
-Agreed-by: codex —
+Agreed-by: codex — 2026-12-07
 
 ## B2-D2 必改已處理
 
