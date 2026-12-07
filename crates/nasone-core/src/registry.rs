@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::backend::{BackendInfo, Txn, View};
+use crate::canon::{self, Basis};
 use crate::envelope::{API_VERSION, Plan, envelope_schema};
 use crate::error::{ErrorCode, ErrorInfo, NasError, error_table};
 use crate::invoke::Ctx;
@@ -119,8 +120,15 @@ pub struct CapabilitySpec {
     pub examples: &'static [Example],
     /// Input fields that may be given positionally on the CLI, in order.
     pub positional: &'static [&'static str],
-    /// Free-form tags.
+    /// Free-form tags. [`JOB_TAG`] marks a Job-starting capability.
     pub tags: &'static [&'static str],
+}
+
+impl CapabilitySpec {
+    /// Whether the spec carries [`JOB_TAG`] (ADR-003 K29).
+    pub fn starts_job(&self) -> bool {
+        self.tags.contains(&JOB_TAG)
+    }
 }
 
 /// Which capability trait a capability implements.
@@ -164,9 +172,17 @@ pub const SECRET_MARKER: &str = "x-nasone-secret";
 /// `reanchor`; see [`RESERVED_LEAVES`].)
 pub const RESERVED_COMMANDS: [&str; 6] = ["approve", "help", "init", "key", "migrate", "version"];
 
-/// CLI paths of built-in commands inside a capability group (ADR-002 §6.2);
-/// no capability may use them.
-pub const RESERVED_LEAVES: [&str; 2] = ["audit.repair", "audit.reanchor"];
+/// CLI paths of built-in commands inside a capability group (ADR-002 §6.2,
+/// ADR-003 §3: `nas job wait`); no capability may use them.
+pub const RESERVED_LEAVES: [&str; 3] = ["audit.repair", "audit.reanchor", "job.wait"];
+
+/// Tag of a capability whose committed call starts a Job (ADR-003 K29).
+/// Only write-kind capabilities may carry it, their `WriteCapability::STARTS_JOB`
+/// must be `true`, and their Output must be exactly `{ job }`.
+pub const JOB_TAG: &str = "job";
+
+/// The single Output member of a Job-starting capability (ADR-003 §6.3).
+pub const JOB_OUTPUT_FIELD: &str = "job";
 
 /// Maximum MCP tool-name length.
 pub const MCP_TOOL_MAX_LEN: usize = 64;
@@ -898,6 +914,34 @@ pub trait WriteCapability: Send + Sync + 'static {
         txn: &mut dyn Txn,
         input: Self::Input,
     ) -> Result<Self::Output, NasError>;
+
+    /// Job declaration (ADR-003 K29, §8): `true` when a committed call starts
+    /// a Job. Must agree with [`JOB_TAG`] in `SPEC.tags`, and the Output must
+    /// then be exactly `{ job }` (checked at registration).
+    const STARTS_JOB: bool = false;
+
+    /// Closed list of `summary.facts` keys (ADR-003 §7.1). Non-empty declares
+    /// a plan basis: only high-risk capabilities may, their
+    /// [`basis`](Self::basis) then supplies the fingerprint and facts, and
+    /// their `plan()` must leave `Plan::fingerprint` empty.
+    const FACT_KEYS: &'static [&'static str] = &[];
+
+    /// The plan basis `{ target, dependents, semantics }` on the same view
+    /// and input as [`plan`](Self::plan), called right after it succeeds and
+    /// only when [`FACT_KEYS`](Self::FACT_KEYS) is non-empty. Core seals it
+    /// ([`crate::canon::seal_basis`]); a capability never computes its own
+    /// fingerprint or facts.
+    fn basis(
+        &self,
+        _cx: &Ctx<'_>,
+        _view: &dyn View,
+        _input: &Self::Input,
+    ) -> Result<Basis, NasError> {
+        Err(NasError::internal(format!(
+            "`{}` declares no plan basis",
+            Self::SPEC.id
+        )))
+    }
 }
 
 /// Type-erased probe.
@@ -918,6 +962,8 @@ pub trait ErasedWrite: Send + Sync {
     fn plan(&self, cx: &Ctx<'_>, view: &dyn View, input: &Value) -> Result<Plan, NasError>;
     /// Decodes `input`, applies, encodes the output.
     fn apply(&self, cx: &Ctx<'_>, txn: &mut dyn Txn, input: &Value) -> Result<Value, NasError>;
+    /// Decodes `input` and builds the plan basis (ADR-003 §7.1).
+    fn basis(&self, cx: &Ctx<'_>, view: &dyn View, input: &Value) -> Result<Basis, NasError>;
 }
 
 /// Executable form of a registered capability.
@@ -991,6 +1037,11 @@ impl<C: WriteCapability> ErasedWrite for WriteAdapter<C> {
         let out = self.0.apply(cx, txn, decode(id, input)?)?;
         encode(id, &out)
     }
+
+    fn basis(&self, cx: &Ctx<'_>, view: &dyn View, input: &Value) -> Result<Basis, NasError> {
+        let typed: C::Input = decode(C::SPEC.id, input)?;
+        self.0.basis(cx, view, &typed)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1039,9 +1090,27 @@ pub struct RegisteredCapability {
     cli_path: Vec<String>,
     mcp_tool: String,
     handler: Option<Handler>,
+    fact_keys: &'static [&'static str],
 }
 
 impl RegisteredCapability {
+    /// Whether a committed call starts a Job ([`JOB_TAG`], ADR-003 K29).
+    pub fn starts_job(&self) -> bool {
+        self.spec().starts_job()
+    }
+
+    /// The closed `summary.facts` key list; empty when the capability
+    /// declares no plan basis.
+    pub fn fact_keys(&self) -> &'static [&'static str] {
+        self.fact_keys
+    }
+
+    /// Whether `plan()` is followed by a basis that core seals into the
+    /// fingerprint and `summary.facts` (ADR-003 §7.1).
+    pub fn declares_basis(&self) -> bool {
+        !self.fact_keys.is_empty()
+    }
+
     /// Static spec.
     pub fn spec(&self) -> &CapabilitySpec {
         &self.descriptor.spec
@@ -1289,6 +1358,23 @@ pub enum RegistryError {
         /// Reason.
         reason: String,
     },
+    /// The Job declaration is inconsistent (ADR-003 K29, §8): the
+    /// [`JOB_TAG`] on a non-write capability, `STARTS_JOB` disagreeing with
+    /// the tag, or an Output other than exactly `{ job }`.
+    JobDeclaration {
+        /// Capability id.
+        id: String,
+        /// Reason.
+        reason: String,
+    },
+    /// The plan-basis declaration is invalid (ADR-003 §7.1, §8): a basis on
+    /// a capability that is not high-risk, or a bad fact-key list.
+    BasisDeclaration {
+        /// Capability id.
+        id: String,
+        /// Reason.
+        reason: String,
+    },
 }
 
 impl fmt::Display for RegistryError {
@@ -1349,6 +1435,12 @@ impl fmt::Display for RegistryError {
             RegistryError::NoExamples { id } => write!(f, "`{id}`: at least one example required"),
             RegistryError::InvalidExample { id, title, reason } => {
                 write!(f, "`{id}`: example `{title}` is invalid: {reason}")
+            }
+            RegistryError::JobDeclaration { id, reason } => {
+                write!(f, "`{id}`: invalid Job declaration: {reason}")
+            }
+            RegistryError::BasisDeclaration { id, reason } => {
+                write!(f, "`{id}`: invalid plan basis declaration: {reason}")
             }
         }
     }
@@ -1481,6 +1573,10 @@ impl Registry {
         if let Some(pointer) = find_secret_marker(&d.output_schema, &mut Vec::new()) {
             return Err(RegistryError::SecretInOutput { id: sid(), pointer });
         }
+        if d.spec.starts_job() {
+            check_job_output(d)
+                .map_err(|reason| RegistryError::JobDeclaration { id: sid(), reason })?;
+        }
         let mut flags: BTreeMap<String, String> = GLOBAL_FLAGS
             .iter()
             .map(|g| (g.flag.to_owned(), "global".to_owned()))
@@ -1544,6 +1640,7 @@ impl Registry {
             cli_path: path,
             mcp_tool: tool,
             handler: None,
+            fact_keys: &[],
         })
     }
 
@@ -1581,10 +1678,54 @@ impl Registry {
         self.insert(d, Some(Handler::Read(Arc::new(ReadAdapter(c)))))
     }
 
-    /// Registers a write capability after all registration checks.
+    /// Registers a write capability after all registration checks, plus the
+    /// ADR-003 declarations: `STARTS_JOB` must agree with [`JOB_TAG`], and a
+    /// non-empty `FACT_KEYS` (a plan basis) needs a high-risk capability and
+    /// a valid closed key list.
     pub fn register_write<C: WriteCapability>(&mut self, c: C) -> Result<(), RegistryError> {
+        let id = C::SPEC.id;
+        if C::STARTS_JOB != C::SPEC.starts_job() {
+            return Err(RegistryError::JobDeclaration {
+                id: id.to_owned(),
+                reason: format!(
+                    "STARTS_JOB is {} but the `{JOB_TAG}` tag is {}",
+                    C::STARTS_JOB,
+                    if C::SPEC.starts_job() {
+                        "present"
+                    } else {
+                        "absent"
+                    }
+                ),
+            });
+        }
+        if !C::FACT_KEYS.is_empty() {
+            let basis_err = |reason: String| RegistryError::BasisDeclaration {
+                id: id.to_owned(),
+                reason,
+            };
+            if !C::SPEC.risk.is_high() {
+                return Err(basis_err(format!(
+                    "a plan basis needs a destructive or admin capability, not `{}`",
+                    C::SPEC.risk
+                )));
+            }
+            canon::check_fact_keys(C::FACT_KEYS).map_err(|e| basis_err(e.to_string()))?;
+        }
         let d = CapabilityDescriptor::new::<C::Input, C::Output>(C::SPEC, CapabilityKind::Write);
-        self.insert(d, Some(Handler::Write(Arc::new(WriteAdapter(c)))))
+        let mut entry = self.check(&d)?;
+        entry.handler = Some(Handler::Write(Arc::new(WriteAdapter(c))));
+        entry.fact_keys = C::FACT_KEYS;
+        self.entries.insert(id, entry);
+        Ok(())
+    }
+
+    /// The origin capability of a Job, by the id its record keeps (ADR-003
+    /// K25, §6.3 cancel step 2): registered, executable and Job-starting.
+    /// `None` means the cancel is refused with `job_origin_not_permitted`;
+    /// the policy intersection itself is [`crate::invoke::check_job_origin`].
+    pub fn job_origin(&self, id: &str) -> Option<&RegisteredCapability> {
+        self.get(id)
+            .filter(|c| c.is_executable() && c.kind() == CapabilityKind::Write && c.starts_job())
     }
 
     /// Looks up a capability by id.
@@ -1689,6 +1830,38 @@ impl Registry {
             errors: error_table(),
         }
     }
+}
+
+/// ADR-003 §8: a capability tagged [`JOB_TAG`] is write-kind and its Output
+/// is an object with exactly one property, `job`, which is required.
+fn check_job_output(d: &CapabilityDescriptor) -> Result<(), String> {
+    if d.kind != CapabilityKind::Write {
+        return Err(format!(
+            "the `{JOB_TAG}` tag needs a write capability, not {:?}",
+            d.kind
+        ));
+    }
+    let schema = &d.output_schema;
+    let props = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .ok_or("the Output must be an object `{ job }`")?;
+    let names: Vec<&str> = props.keys().map(String::as_str).collect();
+    if names != [JOB_OUTPUT_FIELD] {
+        return Err(format!(
+            "the Output must have exactly the property `{JOB_OUTPUT_FIELD}`, found {names:?}"
+        ));
+    }
+    let required = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .is_some_and(|r| r.iter().any(|v| v == JOB_OUTPUT_FIELD));
+    if !required {
+        return Err(format!(
+            "the Output property `{JOB_OUTPUT_FIELD}` must be required"
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2888,6 +3061,276 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "`a.b`: flag `--json` of field `json` collides with `global`"
+        );
+    }
+
+    // --- ADR-003: Job declaration, plan basis, reserved leaves ------------
+
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct DiskInput {
+        disk: String,
+    }
+
+    #[derive(Serialize, JsonSchema)]
+    struct JobRef {
+        id: u64,
+    }
+
+    #[derive(Serialize, JsonSchema)]
+    struct JobOut {
+        job: JobRef,
+    }
+
+    #[derive(Serialize, JsonSchema)]
+    struct JobAndMore {
+        job: JobRef,
+        extra: u32,
+    }
+
+    const EX_DISK: &[Example] = &[Example {
+        title: "test",
+        args: r#"{"disk":"disk1"}"#,
+        note: "",
+    }];
+    const EX_DISK_HIGH: &[Example] = &[Example {
+        title: "repair",
+        args: r#"{"disk":"disk1","dry_run":true}"#,
+        note: "",
+    }];
+
+    const fn job_spec(
+        id: &'static str,
+        risk: Risk,
+        tags: &'static [&'static str],
+    ) -> CapabilitySpec {
+        CapabilitySpec {
+            id,
+            summary: "s",
+            description: "d",
+            risk,
+            idempotent: false,
+            stability: Stability::Beta,
+            errors: &[],
+            examples: if risk.is_high() {
+                EX_DISK_HIGH
+            } else {
+                EX_DISK
+            },
+            positional: &[],
+            tags,
+        }
+    }
+
+    /// A write capability with configurable declarations.
+    macro_rules! test_write {
+        ($name:ident, $out:ty, $spec:expr, $starts:expr, $keys:expr) => {
+            struct $name;
+            impl WriteCapability for $name {
+                type Input = DiskInput;
+                type Output = $out;
+                const SPEC: CapabilitySpec = $spec;
+                const STARTS_JOB: bool = $starts;
+                const FACT_KEYS: &'static [&'static str] = $keys;
+                fn plan(&self, _: &Ctx<'_>, _: &dyn View, _: &DiskInput) -> Result<Plan, NasError> {
+                    Err(NasError::internal("unused"))
+                }
+                fn apply(
+                    &self,
+                    _: &Ctx<'_>,
+                    _: &mut dyn Txn,
+                    _: DiskInput,
+                ) -> Result<$out, NasError> {
+                    Err(NasError::internal("unused"))
+                }
+            }
+        };
+    }
+
+    test_write!(
+        SmartTest,
+        JobOut,
+        job_spec("storage.smart.test", Risk::Write, &["storage", "job"]),
+        true,
+        &[]
+    );
+    test_write!(
+        PoolRepair,
+        JobOut,
+        job_spec("storage.pool.repair", Risk::Destructive, &["job"]),
+        true,
+        &["target.name", "dependents.disks.id"]
+    );
+    test_write!(
+        UntaggedJob,
+        JobOut,
+        job_spec("storage.a.b", Risk::Write, &[]),
+        true,
+        &[]
+    );
+    test_write!(
+        TagWithoutConst,
+        JobOut,
+        job_spec("storage.c.d", Risk::Write, &["job"]),
+        false,
+        &[]
+    );
+    test_write!(
+        WideOutput,
+        JobAndMore,
+        job_spec("storage.e.f", Risk::Write, &["job"]),
+        true,
+        &[]
+    );
+    test_write!(
+        NoJobOutput,
+        Out,
+        job_spec("storage.g.h", Risk::Write, &["job"]),
+        true,
+        &[]
+    );
+    test_write!(
+        WriteBasis,
+        Out,
+        job_spec("storage.i.j", Risk::Write, &[]),
+        false,
+        &["target.name"]
+    );
+    test_write!(
+        BadKeys,
+        Out,
+        job_spec("storage.k.l", Risk::Destructive, &[]),
+        false,
+        &["name"]
+    );
+    test_write!(
+        JobWait,
+        Out,
+        job_spec("job.wait", Risk::Write, &[]),
+        false,
+        &[]
+    );
+    test_write!(
+        JobWaitSub,
+        Out,
+        job_spec("job.wait.all", Risk::Write, &[]),
+        false,
+        &[]
+    );
+    test_write!(
+        JobSettle,
+        Out,
+        job_spec("job.settle", Risk::Write, &[]),
+        false,
+        &[]
+    );
+
+    struct TaggedRead;
+    impl ReadCapability for TaggedRead {
+        type Input = NoInput;
+        type Output = JobOut;
+        const SPEC: CapabilitySpec = CapabilitySpec {
+            tags: &["job"],
+            ..spec("job.get", Risk::Read, EX_EMPTY)
+        };
+        fn read(&self, _: &Ctx<'_>, _: &dyn View, _: NoInput) -> Result<JobOut, NasError> {
+            Err(NasError::internal("unused"))
+        }
+    }
+
+    fn reason_of(r: Result<(), RegistryError>) -> String {
+        match r {
+            Err(RegistryError::JobDeclaration { reason, .. })
+            | Err(RegistryError::BasisDeclaration { reason, .. }) => reason,
+            other => panic!("expected a declaration error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn job_declarations_are_checked() {
+        let mut r = Registry::new();
+        assert_eq!(r.register_write(SmartTest), Ok(()));
+        assert_eq!(r.register_write(PoolRepair), Ok(()));
+        let c = r.get("storage.smart.test").expect("registered");
+        assert!(c.starts_job() && c.spec().starts_job() && !c.declares_basis());
+        let p = r.get("storage.pool.repair").expect("registered");
+        assert!(p.starts_job() && p.declares_basis());
+        assert_eq!(p.fact_keys(), &["target.name", "dependents.disks.id"]);
+        assert!(
+            !r.get("storage.smart.test")
+                .unwrap()
+                .fact_keys()
+                .iter()
+                .any(|_| true)
+        );
+
+        assert!(reason_of(r.register_write(UntaggedJob)).contains("tag is absent"));
+        assert!(reason_of(r.register_write(TagWithoutConst)).contains("tag is present"));
+        assert!(reason_of(r.register_write(WideOutput)).contains("exactly the property `job`"));
+        assert!(reason_of(r.register_write(NoJobOutput)).contains("exactly the property `job`"));
+        assert!(reason_of(r.register_read(TaggedRead)).contains("needs a write capability"));
+        assert!(reason_of(r.register_write(WriteBasis)).contains("destructive or admin"));
+        assert!(reason_of(r.register_write(BadKeys)).contains("`name`"));
+        // Failed registrations leave nothing behind.
+        for id in [
+            "storage.a.b",
+            "storage.c.d",
+            "storage.e.f",
+            "storage.g.h",
+            "job.get",
+        ] {
+            assert!(r.get(id).is_none(), "{id}");
+        }
+        // The descriptor path applies the same tag checks.
+        let d = CapabilityDescriptor::new::<DiskInput, Out>(
+            job_spec("storage.m.n", Risk::Write, &["job"]),
+            CapabilityKind::Write,
+        );
+        assert!(matches!(
+            r.register_descriptor(d),
+            Err(RegistryError::JobDeclaration { .. })
+        ));
+        // Existing capabilities do not start Jobs.
+        assert!(!registry().get("share.create").unwrap().starts_job());
+    }
+
+    #[test]
+    fn job_origin_lookup() {
+        let mut r = registry();
+        assert_eq!(r.register_write(SmartTest), Ok(()));
+        assert_eq!(r.register_write(JobSettle), Ok(()));
+        assert_eq!(
+            r.job_origin("storage.smart.test").map(|c| c.id()),
+            Some("storage.smart.test")
+        );
+        // Registered but not Job-starting, unknown, or descriptor-only.
+        assert!(r.job_origin("share.create").is_none());
+        assert!(r.job_origin("job.settle").is_none());
+        assert!(r.job_origin("storage.pool.repair").is_none());
+        let mut d = Registry::new();
+        let desc = CapabilityDescriptor::new::<DiskInput, JobOut>(
+            job_spec("storage.smart.test", Risk::Write, &["job"]),
+            CapabilityKind::Write,
+        );
+        assert_eq!(d.register_descriptor(desc), Ok(()));
+        assert!(d.job_origin("storage.smart.test").is_none());
+    }
+
+    #[test]
+    fn job_wait_is_a_reserved_leaf() {
+        let mut r = Registry::new();
+        for e in [r.register_write(JobWait), r.register_write(JobWaitSub)] {
+            assert!(
+                matches!(&e, Err(RegistryError::CliPathCollision { other, .. }) if other == "builtin:job wait"),
+                "{e:?}"
+            );
+        }
+        // The rest of the `job` group stays available.
+        assert_eq!(r.register_write(JobSettle), Ok(()));
+        assert_eq!(
+            RESERVED_LEAVES,
+            ["audit.repair", "audit.reanchor", "job.wait"]
         );
     }
 }

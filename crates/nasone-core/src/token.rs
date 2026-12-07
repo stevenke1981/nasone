@@ -8,8 +8,10 @@
 //!
 //! Verification is two-phase: [`parse`] only checks the syntax (allowed
 //! outside the lock), [`UnverifiedToken::verify`] checks the MAC in constant
-//! time and only then decodes the payload. No payload field is read before
-//! the signature verifies.
+//! time over the **raw** payload segment as received and only then decodes
+//! the payload. No payload field is read before the signature verifies, and
+//! the MAC is never checked against a re-serialized payload (ADR-003 §7.2):
+//! a token that omits `summary.facts` (batch 2) verifies exactly as issued.
 //!
 //! The ordered verdict of ADR-002 §4.4 (policy, key, binding, expiry,
 //! replay, fingerprint, approval) is run by the invoker; this module offers
@@ -23,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
-use crate::canon::{self, CanonError};
+use crate::canon::{self, CanonError, Fact};
 use crate::envelope::{DataLoss, ResourceRef};
 use crate::error::{ErrorCode, NasError, reason};
 use crate::invoke::Via;
@@ -146,6 +148,13 @@ pub struct TokenSummary {
     pub removes: Vec<ResourceRef>,
     /// Data-loss classification.
     pub data_loss: DataLoss,
+    /// Ordered facts derived by core from the plan basis
+    /// ([`crate::canon::seal_basis`], ADR-003 §7.1). Empty for capabilities
+    /// without a basis, and then **not encoded at all**, so their tokens are
+    /// byte-identical to batch-2 tokens (c1 drops only null, not an empty
+    /// array: compatibility comes from skipping the empty list).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub facts: Vec<Fact>,
 }
 
 /// Signed token payload (ADR-002 §4.2 table).
@@ -512,6 +521,7 @@ mod tests {
                 affected: vec![ResourceRef::new("share", "media")],
                 removes: vec![ResourceRef::new("permission", "media/users")],
                 data_loss: DataLoss::Certain,
+                facts: Vec::new(),
             },
         }
     }
@@ -868,5 +878,97 @@ mod tests {
         let tag = k.mac(TOKEN_DOMAIN, body.as_bytes()).expect("mac");
         let t = format!("nt1.{body}.{}", b64url_encode(&tag));
         assert_eq!(reason_of(verify(&k, &t)).1, "malformed");
+    }
+
+    /// A batch-2 token body, frozen: issued by the batch-2 code for
+    /// [`payload`] (no `facts` member at all).
+    fn batch2_body(k: &TokenKey) -> String {
+        let p = payload(k);
+        let doc = json!({
+            "kg": p.kg, "nonce": p.nonce, "cap": p.cap, "input_mac": p.input_mac,
+            "caller": { "via": "cli", "os_user": "steven" },
+            "profile": p.profile, "policy": p.policy, "fp": p.fp, "iat": p.iat, "exp": p.exp,
+            "summary": {
+                "affected": [{ "kind": "share", "id": "media" }],
+                "removes": [{ "kind": "permission", "id": "media/users" }],
+                "data_loss": "certain"
+            }
+        });
+        b64url_encode(&canon::to_canonical_bytes(&doc).expect("c1"))
+    }
+
+    #[test]
+    fn batch2_tokens_encode_and_verify_byte_identically() {
+        let k = key(1, 7);
+        let p = payload(&k);
+        assert!(p.summary.facts.is_empty());
+        let t = issue(&k, &p).expect("issue");
+        // Same bytes as a batch-2 issuer: no `facts` key in the payload.
+        let body = t.split('.').nth(1).expect("body");
+        assert_eq!(body, batch2_body(&k));
+        let raw = b64url_decode(body).expect("b64");
+        assert!(!String::from_utf8(raw).expect("utf8").contains("facts"));
+        // A batch-2 token (built independently of `TokenSummary`) verifies
+        // and decodes with empty facts; re-issuing gives the same string.
+        let tag = b64url_encode(
+            &k.mac(TOKEN_DOMAIN, batch2_body(&k).as_bytes())
+                .expect("mac"),
+        );
+        let old = format!("{TOKEN_PREFIX}.{}.{tag}", batch2_body(&k));
+        assert_eq!(old, t);
+        let decoded = verify(&k, &old).expect("verify");
+        assert_eq!(decoded, p);
+        assert_eq!(issue(&k, &decoded).expect("reissue"), old);
+        assert_eq!(token_digest(&old), token_digest(&t));
+    }
+
+    #[test]
+    fn facts_round_trip_in_order() {
+        let k = key(1, 7);
+        let mut p = payload(&k);
+        p.summary.facts = vec![
+            Fact::new("target.name", "pool1"),
+            Fact::new("dependents.disks.id", "disk2"),
+            Fact::new("dependents.disks.id", "disk1"),
+        ];
+        let t = issue(&k, &p).expect("issue");
+        let back = verify(&k, &t).expect("verify");
+        assert_eq!(back.summary.facts, p.summary.facts);
+        assert_ne!(t, issue(&k, &payload(&k)).expect("issue"));
+        // Unknown members inside a fact are malformed (after the MAC).
+        let mut doc = serde_json::to_value(&p).expect("json");
+        doc["summary"]["facts"][0]["x"] = json!(1);
+        let body = b64url_encode(&canon::to_canonical_bytes(&doc).expect("c1"));
+        let tag = b64url_encode(&k.mac(TOKEN_DOMAIN, body.as_bytes()).expect("mac"));
+        let forged = format!("{TOKEN_PREFIX}.{body}.{tag}");
+        assert_eq!(
+            reason_of(verify(&k, &forged)),
+            (ErrorCode::PlanInvalid, reason::MALFORMED.to_owned())
+        );
+    }
+
+    #[test]
+    fn mac_is_checked_on_the_raw_body_not_a_reserialization() {
+        let k = key(1, 7);
+        // A body that is valid JSON for the payload but not canonical (an
+        // explicit empty `facts` and other key order). Signed as-is, it
+        // verifies; its re-serialization differs, so a verifier that
+        // re-serialized before checking the MAC would refuse it.
+        let p = payload(&k);
+        let mut doc = serde_json::to_value(&p).expect("json");
+        doc["summary"]["facts"] = json!([]);
+        let text = serde_json::to_string(&doc).expect("text");
+        let body = b64url_encode(text.as_bytes());
+        let tag = b64url_encode(&k.mac(TOKEN_DOMAIN, body.as_bytes()).expect("mac"));
+        let t = format!("{TOKEN_PREFIX}.{body}.{tag}");
+        assert_eq!(verify(&k, &t).expect("verify"), p);
+        assert_ne!(issue(&k, &p).expect("issue"), t);
+        // Removing the explicit `facts` without re-signing breaks the MAC.
+        let stripped = b64url_encode(&canon::canonicalize(&p).expect("c1"));
+        let t2 = format!("{TOKEN_PREFIX}.{stripped}.{tag}");
+        assert_eq!(
+            reason_of(verify(&k, &t2)),
+            (ErrorCode::PlanInvalid, reason::SIGNATURE.to_owned())
+        );
     }
 }

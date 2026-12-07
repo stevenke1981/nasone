@@ -59,6 +59,9 @@ pub enum LineKind {
     Refusal,
     /// A new anchor after a break (`nas audit reanchor`).
     Reanchor,
+    /// A schema upgrade committed by `nas migrate` (ADR-003 §5.2): carries
+    /// `from` and `to` (`to = from + 1`), see [`MigrateLine`].
+    Migrate,
 }
 
 impl LineKind {
@@ -71,8 +74,146 @@ impl LineKind {
             LineKind::Rekey => "rekey",
             LineKind::Refusal => "refusal",
             LineKind::Reanchor => "reanchor",
+            LineKind::Migrate => "migrate",
         }
     }
+
+    /// Every kind, in declaration order.
+    pub const ALL: [LineKind; 7] = [
+        LineKind::ChainStart,
+        LineKind::Commit,
+        LineKind::Approval,
+        LineKind::Rekey,
+        LineKind::Refusal,
+        LineKind::Reanchor,
+        LineKind::Migrate,
+    ];
+}
+
+/// The event of a Job transition (ADR-003 §6.3), recorded on the
+/// transition's `commit` line as `job.event`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JobEvent {
+    /// The Job was started (`running`).
+    Started,
+    /// Settled with success.
+    Succeeded,
+    /// Settled with failure.
+    Failed,
+    /// Cancelled.
+    Cancelled,
+}
+
+impl JobEvent {
+    /// Every event.
+    pub const ALL: [JobEvent; 4] = [
+        JobEvent::Started,
+        JobEvent::Succeeded,
+        JobEvent::Failed,
+        JobEvent::Cancelled,
+    ];
+
+    /// Stable snake_case name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            JobEvent::Started => "started",
+            JobEvent::Succeeded => "succeeded",
+            JobEvent::Failed => "failed",
+            JobEvent::Cancelled => "cancelled",
+        }
+    }
+
+    /// Parses the snake_case name.
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|e| e.as_str() == s)
+    }
+}
+
+/// Audit member naming the Job of a transition (`job` on a `commit` line).
+pub const JOB_FIELD: &str = "job";
+
+/// The optional `job: { id, event }` member of a `commit` line (ADR-003
+/// §6.3, K29). One per transition: start, settle, cancel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuditJob {
+    /// Job id (from `next_uid`, never reused).
+    pub id: u64,
+    /// Transition.
+    pub event: JobEvent,
+}
+
+impl AuditJob {
+    /// Adds `job` to a `commit` record before it is sealed.
+    pub fn insert_into(&self, record: &mut Map<String, Value>) {
+        record.insert(
+            JOB_FIELD.to_owned(),
+            serde_json::json!({ "id": self.id, "event": self.event.as_str() }),
+        );
+    }
+
+    /// Reads and checks a line's `job` member: `None` when absent, an error
+    /// text when present but not exactly `{ id, event }`.
+    pub fn from_line(obj: &Map<String, Value>) -> Result<Option<Self>, String> {
+        let Some(v) = obj.get(JOB_FIELD) else {
+            return Ok(None);
+        };
+        serde_json::from_value::<AuditJob>(v.clone())
+            .map(Some)
+            .map_err(|_| {
+                "`job` must be { id: integer, event: started|succeeded|failed|cancelled }"
+                    .to_owned()
+            })
+    }
+}
+
+/// The fields of a `migrate` line (ADR-003 §5.2): the schema versions of
+/// one upgrade step, `to = from + 1`. The line also carries the usual `ts`,
+/// `request_id`, `actor`, `profile` and the committed `revision`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MigrateLine {
+    /// Schema version before the step.
+    pub from: u64,
+    /// Schema version after the step.
+    pub to: u64,
+}
+
+impl MigrateLine {
+    /// Adds `from` and `to` to a record before it is sealed with
+    /// [`LineKind::Migrate`].
+    pub fn insert_into(&self, record: &mut Map<String, Value>) {
+        record.insert("from".to_owned(), Value::from(self.from));
+        record.insert("to".to_owned(), Value::from(self.to));
+    }
+
+    /// Reads and checks the `from`/`to` of a `migrate` line.
+    pub fn from_line(obj: &Map<String, Value>) -> Result<Self, String> {
+        let get = |k: &str| obj.get(k).and_then(Value::as_u64);
+        match (get("from"), get("to")) {
+            (Some(from), Some(to)) if from.checked_add(1) == Some(to) => Ok(Self { from, to }),
+            _ => {
+                Err("a `migrate` line needs integer `from` and `to` with to = from + 1".to_owned())
+            }
+        }
+    }
+}
+
+/// Kind-specific checks of a chained line beyond the common fields:
+/// `job` on `commit` lines (ADR-003 §6.3), `from`/`to` on `migrate` lines
+/// (§5.2). Other kinds may not carry `job`.
+fn kind_problem(kind: &str, line: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let obj = v.as_object()?;
+    if kind == LineKind::Migrate.as_str()
+        && let Err(e) = MigrateLine::from_line(obj)
+    {
+        return Some(e);
+    }
+    if obj.contains_key(JOB_FIELD) && kind != LineKind::Commit.as_str() {
+        return Some(format!("a `{kind}` line may not carry `job`"));
+    }
+    AuditJob::from_line(obj).err()
 }
 
 /// The audit anchor (`audit_head` in the state) as plain values. The
@@ -921,16 +1062,7 @@ fn loose_info(line: &[u8]) -> Option<Loose> {
 }
 
 fn known_kind(kind: &str) -> bool {
-    [
-        LineKind::ChainStart,
-        LineKind::Commit,
-        LineKind::Approval,
-        LineKind::Rekey,
-        LineKind::Refusal,
-        LineKind::Reanchor,
-    ]
-    .iter()
-    .any(|k| k.as_str() == kind)
+    LineKind::ALL.iter().any(|k| k.as_str() == kind)
 }
 
 /// 1-based physical line number containing byte `offset`.
@@ -1236,6 +1368,8 @@ impl Walk<'_> {
                 off,
                 "not a canonical audit line",
             );
+        } else if let Some(why) = kind_problem(&i.kind, line) {
+            self.error(FindingCode::InvalidLine, no, Some(i.seq), off, why);
         }
         // `seq` comes from the file and may be anything up to u64::MAX: all
         // arithmetic on it is checked.
@@ -2724,5 +2858,84 @@ mod verify_tests {
 
     fn status_of(file: &[u8], head: &Anchor) -> TailStatus {
         classify_tail(file, head).status
+    }
+
+    fn job_rec(n: u64, id: u64, event: JobEvent) -> Map<String, Value> {
+        let mut m = rec(n);
+        m.insert("capability".into(), json!("storage.smart.test"));
+        AuditJob { id, event }.insert_into(&mut m);
+        m
+    }
+
+    #[test]
+    fn job_and_migrate_lines_verify() {
+        let (mut f, mut h) = init();
+        commit(&mut f, &mut h, 1);
+        let mut m = rec(2);
+        MigrateLine { from: 2, to: 3 }.insert_into(&mut m);
+        let c = commit_append(&f, &h, LineKind::Migrate, m).expect("migrate");
+        f.extend_from_slice(&c.append);
+        h = c.head;
+        for (n, event) in [(3, JobEvent::Started), (4, JobEvent::Succeeded)] {
+            let c = commit_append(&f, &h, LineKind::Commit, job_rec(n, 17, event)).expect("job");
+            f.extend_from_slice(&c.append);
+            h = c.head;
+        }
+        let r = verify_chain(&f, &h);
+        assert_eq!(r.status, VerifyStatus::Complete, "{:?}", r.findings);
+        let text = String::from_utf8(f).expect("utf8");
+        assert!(text.contains(r#""from":2,"kind":"migrate""#), "{text}");
+        assert!(
+            text.contains(r#""job":{"event":"started","id":17}"#),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn malformed_job_and_migrate_lines_are_invalid() {
+        let bad: Vec<(LineKind, Map<String, Value>)> = vec![
+            (LineKind::Migrate, rec(5)),
+            (LineKind::Migrate, {
+                let mut m = rec(5);
+                MigrateLine { from: 2, to: 4 }.insert_into(&mut m);
+                m
+            }),
+            (LineKind::Commit, {
+                let mut m = rec(5);
+                m.insert("job".into(), json!({ "id": 1, "event": "paused" }));
+                m
+            }),
+            (LineKind::Commit, {
+                let mut m = rec(5);
+                m.insert("job".into(), json!({ "id": 1, "event": "started", "x": 1 }));
+                m
+            }),
+            (LineKind::Approval, job_rec(5, 1, JobEvent::Started)),
+        ];
+        for (kind, m) in bad {
+            let (mut f, mut h) = chain();
+            let c = commit_append(&f, &h, kind, m.clone()).expect("append");
+            f.extend_from_slice(&c.append);
+            h = c.head;
+            let r = verify_chain(&f, &h);
+            assert_eq!(
+                codes(&r),
+                vec![(FindingCode::InvalidLine, Some(6))],
+                "{kind:?} {m:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn job_event_and_kind_names() {
+        let names: Vec<&str> = JobEvent::ALL.iter().map(|e| e.as_str()).collect();
+        assert_eq!(names, ["started", "succeeded", "failed", "cancelled"]);
+        for e in JobEvent::ALL {
+            assert_eq!(JobEvent::parse(e.as_str()), Some(e));
+            assert_eq!(serde_json::to_value(e).ok(), Some(json!(e.as_str())));
+        }
+        assert_eq!(LineKind::Migrate.as_str(), "migrate");
+        assert!(LineKind::ALL.iter().all(|k| known_kind(k.as_str())));
+        assert!(!known_kind("rotate"));
     }
 }

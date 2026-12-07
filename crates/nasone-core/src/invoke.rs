@@ -23,6 +23,7 @@ use crate::backend::{
     Txn, V2WriteAttempt, V2WriteDecision, V2WriteOutcome, View, WriteAttempt, WriteError,
     WriteOutcome,
 };
+use crate::canon::{self, Fact};
 use crate::domain::Revision;
 use crate::envelope::{Confirmation, Envelope, EnvelopePlan, Meta, Plan, Warning, warning};
 use crate::error::{ErrorCode, NasError, reason};
@@ -268,7 +269,10 @@ pub struct Ctx<'a> {
     pub actor: Actor,
     /// Request id of this call (also in the envelope and audit line).
     pub request_id: String,
-    /// Clock.
+    /// Clock. Inside `read`, `plan`, `apply` and `basis`, `LocalInvoker`
+    /// passes a [`SampledClock`]: the one wall-clock sample of this lock
+    /// acquisition (ADR-003 K33), so every reading inside the lock agrees.
+    /// Use [`EffectiveTime::read`] for `now_eff`, never the clock alone.
     pub clock: &'a dyn Clock,
 }
 
@@ -318,7 +322,8 @@ pub enum ApprovalVerdict {
 pub struct PendingApproval {
     /// Capability id from the verified payload.
     pub capability: String,
-    /// Verified summary (`affected`, `removes`, `data_loss`).
+    /// Verified summary (`affected`, `removes`, `data_loss`, and the
+    /// basis `facts` a front end must show in order, ADR-003 §7.2).
     pub summary: TokenSummary,
     /// Expiry (Unix seconds).
     pub exp: u64,
@@ -367,6 +372,91 @@ impl Clock for FixedClock {
     fn now(&self) -> SystemTime {
         self.0
     }
+}
+
+/// A clock frozen at one sample of another clock (ADR-003 K33): the invoker
+/// takes exactly one sample per lock acquisition and hands this to the
+/// capability, so the due judgement, `started_at`/`finished_at` and the
+/// `time_floor` of one request all use the same instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SampledClock {
+    at: SystemTime,
+}
+
+impl SampledClock {
+    /// Takes the one sample of `clock`.
+    pub fn sample(clock: &dyn Clock) -> Self {
+        Self { at: clock.now() }
+    }
+}
+
+impl Clock for SampledClock {
+    fn now(&self) -> SystemTime {
+        self.at
+    }
+}
+
+/// The effective time of one lock acquisition (ADR-003 K33, §6.2): UTC Unix
+/// whole seconds, `now_eff = max(clock sample, time_floor)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveTime {
+    /// The wall-clock sample, whole seconds.
+    pub clock_secs: u64,
+    /// `time_floor` of the snapshot.
+    pub time_floor: u64,
+    /// `max(clock_secs, time_floor)`.
+    pub now_eff: u64,
+}
+
+impl EffectiveTime {
+    /// From a clock reading (seconds) and the snapshot's `time_floor`.
+    pub fn new(clock_secs: u64, time_floor: u64) -> Self {
+        Self {
+            clock_secs,
+            time_floor,
+            now_eff: clock_secs.max(time_floor),
+        }
+    }
+
+    /// `clock` read once against `view`'s `time_floor`. With the
+    /// [`SampledClock`] of [`Ctx::clock`] every call inside one lock gives
+    /// the same value.
+    pub fn read(clock: &dyn Clock, view: &dyn View) -> Result<Self, NasError> {
+        Ok(Self::new(clock.now_unix_ms() / 1000, view.time_floor()?))
+    }
+
+    /// Whether the clock is behind `time_floor` (doctor `clock.regression`).
+    pub fn clock_regressed(&self) -> bool {
+        self.clock_secs < self.time_floor
+    }
+
+    /// The due time `started_at + duration_secs` (checked; an overflow
+    /// can only come from a corrupt state → `E_STATE_CORRUPT`).
+    pub fn due_at(started_at: u64, duration_secs: u64) -> Result<u64, NasError> {
+        started_at.checked_add(duration_secs).ok_or_else(|| {
+            NasError::state_corrupt(format!(
+                "job started_at {started_at} plus duration_secs {duration_secs} overflows"
+            ))
+        })
+    }
+
+    /// The due judgement (ADR-003 §6.2), the call site every transition and
+    /// read uses: `now_eff >= started_at + duration_secs`, **inclusive**, so
+    /// `duration_secs = 0` is due at once.
+    pub fn is_due(&self, started_at: u64, duration_secs: u64) -> Result<bool, NasError> {
+        Ok(self.now_eff >= Self::due_at(started_at, duration_secs)?)
+    }
+
+    /// Seconds until due (`0` once due), for `job_running`'s `eta_secs`.
+    pub fn eta_secs(&self, started_at: u64, duration_secs: u64) -> Result<u64, NasError> {
+        Ok(Self::due_at(started_at, duration_secs)?.saturating_sub(self.now_eff))
+    }
+}
+
+/// `now_eff = max(clock, time_floor)` in Unix seconds (ADR-002 §4.4 step 0,
+/// ADR-003 K33).
+pub fn effective_now(clock: &dyn Clock, view: &dyn View) -> Result<u64, NasError> {
+    Ok(EffectiveTime::read(clock, view)?.now_eff)
 }
 
 // ---------------------------------------------------------------------------
@@ -524,6 +614,8 @@ struct Observed {
 /// Result of a high-risk issue step under the lock (ADR-002 §4.1 step 1).
 struct Issued {
     plan: Plan,
+    /// `summary.facts` sealed from the plan basis (empty without one).
+    facts: Vec<Fact>,
     key: TokenKey,
     now: u64,
     tail: AuditTailStatus,
@@ -819,20 +911,27 @@ impl LocalInvoker {
         }
     }
 
-    fn ctx<'a>(&'a self, profile: &'a Profile, actor: &Actor, request_id: &str) -> Ctx<'a> {
+    /// The capability context. Inside a lock, `clock` is that acquisition's
+    /// [`SampledClock`]; outside (probes) it is the process clock.
+    fn ctx<'a>(
+        &'a self,
+        profile: &'a Profile,
+        actor: &Actor,
+        request_id: &str,
+        clock: &'a dyn Clock,
+    ) -> Ctx<'a> {
         Ctx {
             backend: &*self.backend,
             profile,
             actor: actor.clone(),
             request_id: request_id.to_owned(),
-            clock: &*self.clock,
+            clock,
         }
     }
 
-    /// Effective time `max(clock, time_floor)` in Unix seconds (ADR-002
-    /// §4.4 step 0).
-    fn effective_now(&self, view: &dyn View) -> Result<u64, NasError> {
-        Ok((self.clock.now_unix_ms() / 1000).max(view.time_floor()?))
+    /// The one clock sample of a lock acquisition (ADR-003 K33).
+    fn sample(&self) -> SampledClock {
+        SampledClock::sample(&*self.clock)
     }
 
     /// Step 2: the protected key of the snapshot, whose generation must be
@@ -878,15 +977,16 @@ impl LocalInvoker {
         &self,
         cap: &RegisteredCapability,
         req: &InvokeRequest,
-        request_id: &str,
-        profile: &str,
+        cx: &Ctx<'_>,
         input: &Value,
         approval: Option<(&Approval, &Caller)>,
     ) -> Map<String, Value> {
+        let request_id = cx.request_id.as_str();
+        let profile = cx.profile.name.as_str();
         let mut m = Map::new();
         m.insert(
             "ts".into(),
-            json!(format_rfc3339_ms(self.clock.now_unix_ms())),
+            json!(format_rfc3339_ms(cx.clock.now_unix_ms())),
         );
         m.insert("request_id".into(), json!(request_id));
         m.insert(
@@ -1040,14 +1140,15 @@ impl LocalInvoker {
         match handler {
             Handler::Probe(h) => {
                 let profile = self.resolve_and_check(cap, observed)?;
-                let cx = self.ctx(&profile, &req.actor, request_id);
+                let cx = self.ctx(&profile, &req.actor, request_id, &*self.clock);
                 h.run(&cx, &input).map(Outcome::Data)
             }
             Handler::Read(h) => {
                 let profile = self.resolve_and_check(cap, observed)?;
-                let cx = self.ctx(&profile, &req.actor, request_id);
                 let mut out = None;
                 self.backend.read(&mut |view: &dyn View| {
+                    let clock = self.sample();
+                    let cx = self.ctx(&profile, &req.actor, request_id, &clock);
                     observed.revision = Some(view.revision());
                     out = Some(h.read(&cx, view, &input)?);
                     Ok(())
@@ -1083,7 +1184,6 @@ impl LocalInvoker {
         request_id: &str,
         observed: &mut Observed,
     ) -> Result<Outcome, NasError> {
-        let cx = self.ctx(profile, &req.actor, request_id);
         let invoked = Cell::new(false);
         let mut plan = None;
         let mut tail = AuditTailStatus::Valid;
@@ -1091,6 +1191,8 @@ impl LocalInvoker {
             .backend
             .write_v2(V2WriteAttempt::DryRun(&mut |view: &dyn View| {
                 invoked.set(true);
+                let clock = self.sample();
+                let cx = self.ctx(profile, &req.actor, request_id, &clock);
                 tail = view.audit_tail_status()?;
                 plan = Some(h.plan(&cx, view, input)?);
                 Ok(())
@@ -1099,7 +1201,7 @@ impl LocalInvoker {
             Ok(V2WriteOutcome::Planned(r)) => observed.revision = Some(r),
             Ok(_) => return Err(NasError::internal("backend wrote during a dry-run")),
             Err(e) if is_v2_unsupported(&e, invoked.get()) => {
-                return self.legacy_plan(h, input, &cx, request_id, observed);
+                return self.legacy_plan(h, input, profile, req, request_id, observed);
             }
             Err(e) => return Err(self.write_error(e, request_id, observed)),
         }
@@ -1124,15 +1226,17 @@ impl LocalInvoker {
         request_id: &str,
         observed: &mut Observed,
     ) -> Result<Outcome, NasError> {
-        let cx = self.ctx(profile, &req.actor, request_id);
         let invoked = Cell::new(false);
         let mut output = None;
         let result = self
             .backend
             .write_v2(V2WriteAttempt::Commit(&mut |txn: &mut dyn Txn| {
                 invoked.set(true);
-                // Step 0: effective time, as on the high-risk path.
-                let now = self.effective_now(&*txn)?;
+                // Step 0: the one clock sample of this lock and the effective
+                // time, as on the high-risk path (ADR-003 K33).
+                let clock = self.sample();
+                let cx = self.ctx(profile, &req.actor, request_id, &clock);
+                let now = effective_now(&clock, &*txn)?;
                 let plan = h.plan(&cx, &*txn, input)?;
                 output = Some(h.apply(&cx, txn, input)?);
                 if plan.steps.is_empty() {
@@ -1145,7 +1249,7 @@ impl LocalInvoker {
                 txn.advance_time_floor(now)?;
                 Ok(V2WriteDecision::Commit {
                     kind: CommitKind::Change,
-                    audit: self.commit_record(cap, req, request_id, &profile.name, input, None),
+                    audit: self.commit_record(cap, req, &cx, input, None),
                 })
             }));
         match result {
@@ -1154,7 +1258,7 @@ impl LocalInvoker {
             }
             Ok(_) => return Err(NasError::internal("backend did not commit the write")),
             Err(e) if is_v2_unsupported(&e, invoked.get()) => {
-                return self.legacy_commit(cap, h, input, &cx, req, request_id, observed);
+                return self.legacy_commit(cap, h, input, profile, req, request_id, observed);
             }
             Err(e) => return Err(self.write_error(e, request_id, observed)),
         }
@@ -1168,13 +1272,16 @@ impl LocalInvoker {
         &self,
         h: &Arc<dyn ErasedWrite>,
         input: &Value,
-        cx: &Ctx<'_>,
+        profile: &Profile,
+        req: &InvokeRequest,
         request_id: &str,
         observed: &mut Observed,
     ) -> Result<Outcome, NasError> {
         let mut plan = None;
         let mut plan_fn = |view: &dyn View| {
-            plan = Some(h.plan(cx, view, input)?);
+            let clock = self.sample();
+            let cx = self.ctx(profile, &req.actor, request_id, &clock);
+            plan = Some(h.plan(&cx, view, input)?);
             Ok(())
         };
         match self.backend.write(WriteAttempt::DryRun(&mut plan_fn)) {
@@ -1196,16 +1303,18 @@ impl LocalInvoker {
         cap: &RegisteredCapability,
         h: &Arc<dyn ErasedWrite>,
         input: &Value,
-        cx: &Ctx<'_>,
+        profile: &Profile,
         req: &InvokeRequest,
         request_id: &str,
         observed: &mut Observed,
     ) -> Result<Outcome, NasError> {
         let mut output = None;
         let mut apply = |txn: &mut dyn Txn| {
+            let clock = self.sample();
+            let cx = self.ctx(profile, &req.actor, request_id, &clock);
             let view: &dyn View = &*txn;
-            h.plan(cx, view, input)?;
-            output = Some(h.apply(cx, txn, input)?);
+            h.plan(&cx, view, input)?;
+            output = Some(h.apply(&cx, txn, input)?);
             Ok(())
         };
         let audit_input = Self::audit_input(cap, input);
@@ -1214,7 +1323,7 @@ impl LocalInvoker {
                 unix_ms: self.clock.now_unix_ms(),
                 request_id,
                 actor: &req.actor,
-                profile: &cx.profile.name,
+                profile: &profile.name,
                 capability: cap.id(),
                 risk: cap.spec().risk,
                 input: &audit_input,
@@ -1276,8 +1385,10 @@ impl LocalInvoker {
             .backend
             .write_v2(V2WriteAttempt::DryRun(&mut |view: &dyn View| {
                 invoked.set(true);
-                // Step 0 (the backend loaded a healthy v2 snapshot).
-                let now = self.effective_now(view)?;
+                // Step 0 (the backend loaded a healthy v2 snapshot): the one
+                // clock sample of this lock.
+                let clock = self.sample();
+                let now = effective_now(&clock, view)?;
                 let tail = view.audit_tail_status()?;
                 // Step 1.
                 let resolved = self.current_profile()?;
@@ -1285,10 +1396,11 @@ impl LocalInvoker {
                 self.check_policy(cap, &resolved)?;
                 // Step 2.
                 let key = Self::checked_key(view)?;
-                let cx = self.ctx(&resolved.profile, &req.actor, request_id);
-                let plan = h.plan(&cx, view, input)?;
+                let cx = self.ctx(&resolved.profile, &req.actor, request_id, &clock);
+                let (plan, facts) = plan_with_basis(cap, h, &cx, view, input)?;
                 issued = Some(Issued {
                     plan,
+                    facts,
                     key,
                     now,
                     tail,
@@ -1309,6 +1421,7 @@ impl LocalInvoker {
         }
         let Issued {
             plan,
+            facts,
             key,
             now,
             tail,
@@ -1326,7 +1439,7 @@ impl LocalInvoker {
             fp: plan.fingerprint.clone(),
             iat: now,
             exp: token::expiry(now, profile.token_ttl()),
-            summary: plan_summary(&plan),
+            summary: plan_summary_with_facts(&plan, facts),
         };
         let token = token::issue(&key, &payload)?;
         let approve_command = approve_command(&profile.name, &token);
@@ -1451,7 +1564,9 @@ impl LocalInvoker {
         txn: &mut dyn Txn,
     ) -> Result<(Value, V2WriteDecision), NasError> {
         let profile = &resolved.profile;
-        let cx = self.ctx(profile, &req.actor, request_id);
+        // The one clock sample of this lock (ADR-003 K33).
+        let clock = self.sample();
+        let cx = self.ctx(profile, &req.actor, request_id, &clock);
         let (checked, approval) = {
             let view: &dyn View = &*txn;
             let checked = self.check_token(cap, h, input, token, caller, resolved, &cx, view)?;
@@ -1469,14 +1584,7 @@ impl LocalInvoker {
             exp: payload.exp,
         })?;
         txn.advance_time_floor(now)?;
-        let record = self.commit_record(
-            cap,
-            req,
-            request_id,
-            &profile.name,
-            input,
-            Some((&approval, caller)),
-        );
+        let record = self.commit_record(cap, req, &cx, input, Some((&approval, caller)));
         Ok((
             output,
             V2WriteDecision::Commit {
@@ -1504,8 +1612,9 @@ impl LocalInvoker {
         view: &dyn View,
     ) -> Result<Checked, NasError> {
         let profile = &resolved.profile;
-        // Step 0: effective time (tail classified by the caller).
-        let now = self.effective_now(view)?;
+        // Step 0: effective time from this lock's clock sample (tail
+        // classified by the caller).
+        let now = effective_now(cx.clock, view)?;
         // Step 1: policy, re-read for this call.
         self.check_policy(cap, resolved)?;
         // Step 2: key.
@@ -1544,8 +1653,9 @@ impl LocalInvoker {
                 reason::REPLAYED,
             ));
         }
-        // Step 6: re-plan; domain errors surface here.
-        let plan = h.plan(cx, view, input)?;
+        // Step 6: re-plan; domain errors surface here. A basis is re-sealed
+        // so the fingerprint comes from core (ADR-003 §7.2).
+        let (plan, _) = plan_with_basis(cap, h, cx, view, input)?;
         if plan.fingerprint != payload.fp {
             return Err(plan_error(
                 ErrorCode::PlanStale,
@@ -1613,7 +1723,8 @@ impl LocalInvoker {
             }
             // Step 1: the profile re-resolved inside the lock.
             let resolved = self.current_profile()?;
-            let cx = self.ctx(&resolved.profile, &req.actor, &request_id);
+            let clock = self.sample();
+            let cx = self.ctx(&resolved.profile, &req.actor, &request_id, &clock);
             let checked = self.check_token(cap, h, &input, token, &caller, &resolved, &cx, view)?;
             verdict = Some(
                 match Self::find_approval(req.approval.as_ref(), &checked, view)? {
@@ -1674,6 +1785,12 @@ impl LocalInvoker {
 /// and memberships, which capabilities list sorted by UID; the principal
 /// itself is the `action = "delete"` step and is in `affected`).
 pub fn plan_summary(plan: &Plan) -> TokenSummary {
+    plan_summary_with_facts(plan, Vec::new())
+}
+
+/// [`plan_summary`] plus the `facts` core sealed from the plan basis
+/// (ADR-003 §7.1). Never pass facts from any other source.
+pub fn plan_summary_with_facts(plan: &Plan, facts: Vec<Fact>) -> TokenSummary {
     let removes = plan
         .steps
         .iter()
@@ -1684,7 +1801,76 @@ pub fn plan_summary(plan: &Plan) -> TokenSummary {
         affected: plan.affected.clone(),
         removes,
         data_loss: plan.data_loss,
+        facts,
     }
+}
+
+/// `plan()`, and for a capability that declares a basis, its basis sealed
+/// by core (ADR-003 K26, §7.1): the plan's fingerprint is replaced by the
+/// basis fingerprint and the ordered facts are returned. Such a `plan()`
+/// must leave `fingerprint` empty (a capability never sets its own), and a
+/// basis that does not seal is a capability bug: both are `E_INTERNAL`.
+/// Without a basis the plan is returned as is, with no facts.
+pub fn plan_with_basis(
+    cap: &RegisteredCapability,
+    h: &Arc<dyn ErasedWrite>,
+    cx: &Ctx<'_>,
+    view: &dyn View,
+    input: &Value,
+) -> Result<(Plan, Vec<Fact>), NasError> {
+    let mut plan = h.plan(cx, view, input)?;
+    if !cap.declares_basis() {
+        return Ok((plan, Vec::new()));
+    }
+    if !plan.fingerprint.is_empty() {
+        return Err(NasError::internal(format!(
+            "`{}` declares a plan basis but its plan() set a fingerprint",
+            cap.id()
+        ))
+        .with_detail("capability", cap.id()));
+    }
+    let basis = h.basis(cx, view, input)?;
+    let sealed = canon::seal_basis(cap.id(), &basis, cap.fact_keys()).map_err(|e| {
+        NasError::internal(format!("`{}`: {e}", cap.id())).with_detail("capability", cap.id())
+    })?;
+    plan.fingerprint = sealed.fingerprint;
+    Ok((plan, sealed.facts))
+}
+
+/// The origin check of `job.cancel` (ADR-003 K25, §6.3 cancel step 2):
+/// the Job's origin capability, looked up by the id its record keeps, must
+/// still be a registered Job-starting capability, and the same policy that
+/// admitted `job.cancel` (`base`: this caller's process `--max-risk`, the
+/// profile and the policy re-read inside the lock) must also allow it.
+/// `base.capability` and `base.risk` are replaced by the origin's.
+///
+/// Any refusal is `E_PERMISSION_DENIED` / `job_origin_not_permitted` with
+/// `details.origin`; it carries no `rule` detail, so it is never a K14
+/// refusal and no refusal line is written. Returns the origin capability.
+pub fn check_job_origin<'r>(
+    registry: &'r Registry,
+    origin: &str,
+    base: &PolicyRequest<'_>,
+) -> Result<&'r RegisteredCapability, NasError> {
+    let denied = |why: String| {
+        NasError::new(
+            ErrorCode::PermissionDenied,
+            format!("cancelling this job needs permission to start it: {why}"),
+        )
+        .with_detail("origin", origin)
+        .with_reason(reason::JOB_ORIGIN_NOT_PERMITTED)
+    };
+    let cap = registry
+        .job_origin(origin)
+        .ok_or_else(|| denied(format!("`{origin}` is not a registered job capability")))?;
+    evaluate(&PolicyRequest {
+        capability: cap.id(),
+        risk: cap.spec().risk,
+        ..*base
+    })
+    .into_result()
+    .map_err(|e| denied(e.message))?;
+    Ok(cap)
 }
 
 /// The command a human runs to approve `token` for `profile`
@@ -1947,5 +2133,464 @@ mod tests {
         assert_eq!(c.now_unix_ms(), 1_234);
         let c: &dyn Clock = &SystemClock;
         assert!(c.now_unix_ms() > 1_600_000_000_000);
+    }
+
+    // ---- ADR-003: in-lock time, basis sealing, Job origin ----------------
+
+    mod adr003 {
+        use super::super::*;
+        use super::actor;
+        use crate::backend::BackendInfo;
+        use crate::canon::Basis;
+        use crate::domain::{Share, StateProbe};
+        use crate::envelope::DataLoss;
+        use crate::registry::{
+            CapabilitySpec, Example, ReadCapability, Stability, WriteCapability,
+        };
+        use schemars::JsonSchema;
+        use serde::{Deserialize, Serialize};
+        use serde_json::json;
+
+        /// A clock that moves 1.5 s forward on every reading.
+        struct TickClock(AtomicU64);
+        impl Clock for TickClock {
+            fn now(&self) -> SystemTime {
+                UNIX_EPOCH + Duration::from_millis(self.0.fetch_add(1_500, Ordering::SeqCst))
+            }
+        }
+
+        struct StubView {
+            floor: u64,
+        }
+        impl View for StubView {
+            fn revision(&self) -> Revision {
+                7
+            }
+            fn shares(&self) -> &[Share] {
+                &[]
+            }
+            fn volume_exists(&self, _: &str) -> bool {
+                false
+            }
+            fn time_floor(&self) -> Result<u64, NasError> {
+                Ok(self.floor)
+            }
+        }
+
+        const SUPPORTED: &[&str] = &[
+            "job.get",
+            "job.cancel",
+            "storage.smart.test",
+            "storage.pool.repair",
+        ];
+
+        struct StubBackend {
+            floor: u64,
+        }
+        impl Backend for StubBackend {
+            fn info(&self) -> BackendInfo {
+                BackendInfo {
+                    kind: "stub",
+                    simulated: true,
+                    supported: SUPPORTED,
+                }
+            }
+            fn probe(&self) -> StateProbe {
+                StateProbe::Missing
+            }
+            fn init(&self, _: &str) -> Result<Revision, NasError> {
+                Err(NasError::internal("unused"))
+            }
+            fn read(
+                &self,
+                f: &mut dyn FnMut(&dyn View) -> Result<(), NasError>,
+            ) -> Result<(), NasError> {
+                f(&StubView { floor: self.floor })
+            }
+            fn write(&self, _: WriteAttempt<'_>) -> Result<WriteOutcome, WriteError> {
+                Err(WriteError::Uncommitted(NasError::internal("unused")))
+            }
+        }
+
+        #[derive(Deserialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        struct NoIn {}
+
+        #[derive(Deserialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct NameIn {
+            name: String,
+        }
+
+        #[derive(Serialize, JsonSchema)]
+        struct Times {
+            readings: Vec<u64>,
+            clock_ms: Vec<u64>,
+            regressed: bool,
+        }
+
+        #[derive(Serialize, JsonSchema)]
+        struct JobOut {
+            job: u64,
+        }
+
+        const EX_NONE: &[Example] = &[Example {
+            title: "t",
+            args: "{}",
+            note: "",
+        }];
+        const EX_NAME: &[Example] = &[Example {
+            title: "t",
+            args: r#"{"name":"pool1"}"#,
+            note: "",
+        }];
+
+        const fn spec(
+            id: &'static str,
+            risk: Risk,
+            examples: &'static [Example],
+            tags: &'static [&'static str],
+        ) -> CapabilitySpec {
+            CapabilitySpec {
+                id,
+                summary: "s",
+                description: "d",
+                risk,
+                idempotent: false,
+                stability: Stability::Beta,
+                errors: &[],
+                examples,
+                positional: &[],
+                tags,
+            }
+        }
+
+        /// Reads the effective time three times inside one lock.
+        struct JobGet;
+        impl ReadCapability for JobGet {
+            type Input = NoIn;
+            type Output = Times;
+            const SPEC: CapabilitySpec = spec("job.get", Risk::Read, EX_NONE, &[]);
+            fn read(&self, cx: &Ctx<'_>, view: &dyn View, _: NoIn) -> Result<Times, NasError> {
+                let mut readings = Vec::new();
+                let mut clock_ms = Vec::new();
+                let mut regressed = false;
+                for _ in 0..3 {
+                    let t = EffectiveTime::read(cx.clock, view)?;
+                    readings.push(t.now_eff);
+                    regressed = t.clock_regressed();
+                    clock_ms.push(cx.clock.now_unix_ms());
+                }
+                Ok(Times {
+                    readings,
+                    clock_ms,
+                    regressed,
+                })
+            }
+        }
+
+        fn plan(fingerprint: &str) -> Plan {
+            Plan {
+                steps: Vec::new(),
+                affected: Vec::new(),
+                data_loss: DataLoss::Certain,
+                reversible: false,
+                fingerprint: fingerprint.to_owned(),
+            }
+        }
+
+        fn basis() -> Basis {
+            let mut dependents = Map::new();
+            dependents.insert("disks".into(), json!([{ "uid": 3, "id": "disk4" }]));
+            Basis {
+                target: json!({ "uid": 1, "name": "pool1" }),
+                dependents,
+                semantics: json!({ "duration_secs": 120 }),
+            }
+        }
+
+        macro_rules! write_cap {
+            ($name:ident, $spec:expr, $starts:expr, $keys:expr, $fp:expr) => {
+                struct $name;
+                impl WriteCapability for $name {
+                    type Input = NameIn;
+                    type Output = JobOut;
+                    const SPEC: CapabilitySpec = $spec;
+                    const STARTS_JOB: bool = $starts;
+                    const FACT_KEYS: &'static [&'static str] = $keys;
+                    fn plan(
+                        &self,
+                        _: &Ctx<'_>,
+                        _: &dyn View,
+                        _: &NameIn,
+                    ) -> Result<Plan, NasError> {
+                        Ok(plan($fp))
+                    }
+                    fn apply(
+                        &self,
+                        _: &Ctx<'_>,
+                        _: &mut dyn Txn,
+                        _: NameIn,
+                    ) -> Result<JobOut, NasError> {
+                        Err(NasError::internal("unused"))
+                    }
+                    fn basis(
+                        &self,
+                        _: &Ctx<'_>,
+                        _: &dyn View,
+                        _: &NameIn,
+                    ) -> Result<Basis, NasError> {
+                        Ok(basis())
+                    }
+                }
+            };
+        }
+
+        const REPAIR_KEYS: &[&str] = &[
+            "target.name",
+            "dependents.disks.id",
+            "semantics.duration_secs",
+        ];
+        write_cap!(
+            Repair,
+            spec("storage.pool.repair", Risk::Destructive, EX_NAME, &["job"]),
+            true,
+            REPAIR_KEYS,
+            ""
+        );
+        write_cap!(
+            RepairSetsFp,
+            spec("storage.pool.bad", Risk::Destructive, EX_NAME, &[]),
+            false,
+            REPAIR_KEYS,
+            "abc"
+        );
+        write_cap!(
+            Smart,
+            spec("storage.smart.test", Risk::Write, EX_NAME, &["job"]),
+            true,
+            &[],
+            "fp-own"
+        );
+        write_cap!(
+            Cancel,
+            spec("job.cancel", Risk::Write, EX_NAME, &[]),
+            false,
+            &[],
+            ""
+        );
+
+        fn registry() -> Registry {
+            let mut r = Registry::new();
+            r.register_read(JobGet).expect("job.get");
+            r.register_write(Repair).expect("repair");
+            r.register_write(RepairSetsFp).expect("bad");
+            r.register_write(Smart).expect("smart");
+            r.register_write(Cancel).expect("cancel");
+            r
+        }
+
+        fn invoker(floor: u64, start_ms: u64) -> LocalInvoker {
+            LocalInvoker::new(
+                Arc::new(registry()),
+                Arc::new(StubBackend { floor }),
+                ResolvedProfile {
+                    profile: Profile::builtin_default(),
+                    config_error: None,
+                },
+            )
+            .with_clock(Arc::new(TickClock(AtomicU64::new(start_ms))))
+        }
+
+        fn times(env: &Envelope) -> (Vec<u64>, Vec<u64>, bool) {
+            assert!(env.ok, "{env:?}");
+            let d = env.data.as_ref().expect("data");
+            let nums = |k: &str| -> Vec<u64> {
+                d[k].as_array()
+                    .expect("array")
+                    .iter()
+                    .filter_map(Value::as_u64)
+                    .collect()
+            };
+            (
+                nums("readings"),
+                nums("clock_ms"),
+                d["regressed"] == json!(true),
+            )
+        }
+
+        #[test]
+        fn one_clock_sample_per_lock_acquisition() {
+            let inv = invoker(0, 1_000_000_000);
+            let first = inv.invoke(InvokeRequest::new("job.get", json!({}), actor()));
+            let (now, clock_ms, regressed) = times(&first);
+            // The ticking clock moves 1.5 s on every reading, yet one request
+            // sees one instant everywhere inside its lock.
+            assert_eq!(now, vec![now[0]; 3]);
+            assert_eq!(clock_ms, vec![clock_ms[0]; 3]);
+            assert_eq!(now[0], clock_ms[0] / 1000);
+            assert!(!regressed);
+            // The next acquisition takes a new sample.
+            let second = inv.invoke(InvokeRequest::new("job.get", json!({}), actor()));
+            let (now2, clock_ms2, _) = times(&second);
+            assert_eq!(clock_ms2, vec![clock_ms2[0]; 3]);
+            assert!(clock_ms2[0] > clock_ms[0] && now2[0] > now[0]);
+        }
+
+        #[test]
+        fn effective_time_never_goes_below_the_floor() {
+            let inv = invoker(2_000_000, 1_000_000_000);
+            let env = inv.invoke(InvokeRequest::new("job.get", json!({}), actor()));
+            let (now, _, regressed) = times(&env);
+            assert_eq!(now, vec![2_000_000; 3]);
+            assert!(regressed);
+        }
+
+        #[test]
+        fn due_judgement_is_inclusive_and_checked() {
+            let t = |now: u64| EffectiveTime::new(now, 0);
+            // One second before, exactly at, and after the due time.
+            assert_eq!(t(1_099).is_due(1_000, 100).ok(), Some(false));
+            assert_eq!(t(1_100).is_due(1_000, 100).ok(), Some(true));
+            assert_eq!(t(1_101).is_due(1_000, 100).ok(), Some(true));
+            assert_eq!(t(1_099).eta_secs(1_000, 100).ok(), Some(1));
+            assert_eq!(t(1_200).eta_secs(1_000, 100).ok(), Some(0));
+            // duration 0: due at once.
+            assert_eq!(t(1_000).is_due(1_000, 0).ok(), Some(true));
+            // The floor counts: a clock behind the floor still judges at the
+            // floor (time never moves back past a commit).
+            let behind = EffectiveTime::new(900, 1_100);
+            assert_eq!(behind.now_eff, 1_100);
+            assert!(behind.clock_regressed());
+            assert_eq!(behind.is_due(1_000, 100).ok(), Some(true));
+            // Overflow is a corrupt state, never a wrap-around.
+            let e = t(5).is_due(u64::MAX, 1).expect_err("overflow");
+            assert_eq!(e.code, ErrorCode::StateCorrupt);
+            // A sampled clock is frozen.
+            let tick = TickClock(AtomicU64::new(5_000));
+            let s = SampledClock::sample(&tick);
+            assert_eq!((s.now_unix_ms(), s.now_unix_ms()), (5_000, 5_000));
+            assert_eq!(tick.now_unix_ms(), 6_500);
+        }
+
+        fn write_handler<'r>(
+            r: &'r Registry,
+            id: &str,
+        ) -> (&'r RegisteredCapability, Arc<dyn ErasedWrite>) {
+            let cap = r.get(id).expect("registered");
+            match cap.handler() {
+                Some(Handler::Write(h)) => (cap, h.clone()),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        #[test]
+        fn basis_is_sealed_by_core() {
+            let r = registry();
+            let backend = StubBackend { floor: 0 };
+            let profile = Profile::builtin_default();
+            let cx = Ctx {
+                backend: &backend,
+                profile: &profile,
+                actor: actor(),
+                request_id: "r".into(),
+                clock: &SystemClock,
+            };
+            let view = StubView { floor: 0 };
+            let input = json!({ "name": "pool1" });
+
+            let (cap, h) = write_handler(&r, "storage.pool.repair");
+            let (p, facts) = plan_with_basis(cap, &h, &cx, &view, &input).expect("sealed");
+            let sealed =
+                canon::seal_basis("storage.pool.repair", &basis(), REPAIR_KEYS).expect("seal");
+            assert_eq!(p.fingerprint, sealed.fingerprint);
+            assert_eq!(facts, sealed.facts);
+            let summary = plan_summary_with_facts(&p, facts.clone());
+            assert_eq!(summary.facts, facts);
+            let flat: Vec<(&str, &str)> =
+                facts.iter().map(|f| (f.k.as_str(), f.v.as_str())).collect();
+            assert_eq!(
+                flat,
+                vec![
+                    ("target.name", "pool1"),
+                    ("dependents.disks.id", "disk4"),
+                    ("semantics.duration_secs", "120"),
+                ]
+            );
+
+            // A basis capability may not set its own fingerprint.
+            let (cap, h) = write_handler(&r, "storage.pool.bad");
+            let e = plan_with_basis(cap, &h, &cx, &view, &input).expect_err("own fp");
+            assert_eq!(e.code, ErrorCode::Internal);
+
+            // Without a basis the plan passes through and there are no facts.
+            let (cap, h) = write_handler(&r, "storage.smart.test");
+            let (p, facts) = plan_with_basis(cap, &h, &cx, &view, &input).expect("plan");
+            assert_eq!(p.fingerprint, "fp-own");
+            assert!(facts.is_empty());
+            assert!(plan_summary(&p).facts.is_empty());
+        }
+
+        #[test]
+        fn cancel_needs_the_origin_permission() {
+            let r = registry();
+            let profile = Profile::builtin_default(); // max_risk = write
+            let base = PolicyRequest {
+                capability: "job.cancel",
+                risk: Risk::Write,
+                profile: &profile,
+                config_degraded: false,
+                backend_supported: SUPPORTED,
+                process_max_risk: Risk::Admin,
+            };
+            assert_eq!(
+                check_job_origin(&r, "storage.smart.test", &base)
+                    .map(|c| c.id())
+                    .ok(),
+                Some("storage.smart.test")
+            );
+            let denied = |origin: &str, base: &PolicyRequest<'_>| {
+                let e = check_job_origin(&r, origin, base).expect_err("denied");
+                assert_eq!(e.code, ErrorCode::PermissionDenied, "{origin}");
+                assert_eq!(
+                    e.reason(),
+                    Some(reason::JOB_ORIGIN_NOT_PERMITTED),
+                    "{origin}"
+                );
+                assert_eq!(e.details["origin"], json!(origin));
+                // Not a K14 refusal: no policy `rule` detail.
+                assert!(e.details.get("rule").is_none(), "{e:?}");
+            };
+            // Destructive origin above the profile's max_risk.
+            denied("storage.pool.repair", &base);
+            // Unknown, or not a Job capability.
+            denied("storage.gone", &base);
+            denied("job.cancel", &base);
+            // The process --max-risk of this caller.
+            let mut admin = profile.clone();
+            admin.max_risk = Risk::Admin;
+            let write_process = PolicyRequest {
+                profile: &admin,
+                process_max_risk: Risk::Write,
+                ..base
+            };
+            denied("storage.pool.repair", &write_process);
+            let admin_process = PolicyRequest {
+                process_max_risk: Risk::Destructive,
+                ..write_process
+            };
+            assert!(check_job_origin(&r, "storage.pool.repair", &admin_process).is_ok());
+            // A deny pattern re-read under the lock.
+            let mut deny = profile.clone();
+            deny.deny = vec!["storage.smart.*".into()];
+            denied(
+                "storage.smart.test",
+                &PolicyRequest {
+                    profile: &deny,
+                    ..base
+                },
+            );
+        }
     }
 }
