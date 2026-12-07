@@ -453,6 +453,9 @@ pub mod reason {
 
     /// `E_UNSUPPORTED`: high-risk operations are not verified on this platform.
     pub const PLATFORM_NOT_VERIFIED: &str = "platform_not_verified";
+    /// `E_UNSUPPORTED`: the plan summary makes the confirmation token larger
+    /// than `token::MAX_TOKEN_LEN`, so it could not be redeemed.
+    pub const PLAN_TOO_LARGE: &str = "plan_too_large";
 
     /// `E_PERMISSION_DENIED`: a capability with secret input was called
     /// through MCP (ADR-002 §8).
@@ -482,7 +485,7 @@ pub const fn reasons_for(code: ErrorCode) -> &'static [&'static str] {
             KEY_GENERATION_MISMATCH,
             AUDIT_CHAIN_BROKEN,
         ],
-        ErrorCode::Unsupported => &[PLATFORM_NOT_VERIFIED],
+        ErrorCode::Unsupported => &[PLATFORM_NOT_VERIFIED, PLAN_TOO_LARGE],
         _ => &[],
     }
 }
@@ -605,6 +608,7 @@ mod tests {
                 ("E_PRECONDITION", "key_generation_mismatch"),
                 ("E_PRECONDITION", "audit_chain_broken"),
                 ("E_UNSUPPORTED", "platform_not_verified"),
+                ("E_UNSUPPORTED", "plan_too_large"),
             ]
         );
         let e = NasError::new(ErrorCode::PlanInvalid, "x").with_reason(reason::REPLAYED);

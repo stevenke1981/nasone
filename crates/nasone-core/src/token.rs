@@ -339,7 +339,19 @@ pub fn issue(key: &TokenKey, payload: &TokenPayload) -> Result<String, NasError>
         .map_err(|e| NasError::internal(format!("token payload cannot be canonicalized: {e}")))?;
     let body = b64url_encode(&bytes);
     let tag = key.mac(TOKEN_DOMAIN, body.as_bytes())?;
-    Ok(format!("{TOKEN_PREFIX}.{body}.{}", b64url_encode(&tag)))
+    let token = format!("{TOKEN_PREFIX}.{body}.{}", b64url_encode(&tag));
+    // Never hand out a token that `parse` would refuse as malformed.
+    if token.len() > MAX_TOKEN_LEN {
+        return Err(NasError::new(
+            ErrorCode::Unsupported,
+            format!(
+                "the plan is too large to confirm: its token would be {} bytes, the limit is {MAX_TOKEN_LEN}",
+                token.len()
+            ),
+        )
+        .with_reason(reason::PLAN_TOO_LARGE));
+    }
+    Ok(token)
 }
 
 /// A syntactically valid token whose signature has not been checked yet.
@@ -519,6 +531,38 @@ mod tests {
             Ok(v) => panic!("expected an error, got {v:?}"),
             Err(e) => (e.code, e.reason().unwrap_or_default().to_owned()),
         }
+    }
+
+    #[test]
+    fn issue_refuses_tokens_parse_would_reject() {
+        let k = key(1, 7);
+        // Grow the summary until the token crosses MAX_TOKEN_LEN; every token
+        // `issue` returns on the way must round-trip through parse + verify.
+        let mut p = payload(&k);
+        let mut crossed = false;
+        for i in 0..400 {
+            p.summary
+                .removes
+                .push(ResourceRef::new("permission", format!("media/user-{i:04}")));
+            match issue(&k, &p) {
+                Ok(t) => {
+                    assert!(t.len() <= MAX_TOKEN_LEN);
+                    let verified = parse(&t).and_then(|u| u.verify(&k));
+                    assert!(
+                        verified.is_ok(),
+                        "issued token of {} bytes must parse",
+                        t.len()
+                    );
+                }
+                Err(e) => {
+                    assert_eq!(e.code, ErrorCode::Unsupported);
+                    assert_eq!(e.reason(), Some(reason::PLAN_TOO_LARGE));
+                    crossed = true;
+                    break;
+                }
+            }
+        }
+        assert!(crossed, "300+ removes must exceed the token limit");
     }
 
     #[test]
