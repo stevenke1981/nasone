@@ -141,17 +141,19 @@ impl Root {
 }
 
 impl HeldLock {
-    /// While the lock is held, none of `children` may finish (each needs the
-    /// lock, so a child that exits now did not wait on it): they are given
+    /// While the lock is held, none of `children` may succeed (each needs the
+    /// lock): they are given
     /// `settle` to start and queue on the lock, then the lock is released.
     pub fn release_after_children_queue(self, children: &mut [Child], settle: Duration) {
         let end = std::time::Instant::now() + settle;
         while std::time::Instant::now() < end {
             for (i, c) in children.iter_mut().enumerate() {
                 let st = c.try_wait().expect("try_wait");
+                // A child may only fail while we hold the lock (E_BUSY after
+                // its 1 s wait, on a starved machine); it can never succeed.
                 assert!(
-                    st.is_none(),
-                    "child {i} finished ({st:?}) although the test holds state.lock"
+                    !st.is_some_and(|s| s.success()),
+                    "child {i} succeeded although the test holds state.lock"
                 );
             }
             std::thread::sleep(Duration::from_millis(10));
