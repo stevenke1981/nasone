@@ -331,24 +331,27 @@ pub fn render_errors(catalog: &Catalog) -> String {
     t
 }
 
-/// Skills whose name does not equal their registry tag.
-const SKILL_TAGS: &[(&str, &str)] = &[("nasone-shares", "share")];
+/// Skills whose name does not equal their registry tag(s). A skill listed here
+/// gets every capability carrying any of its tags.
+const SKILL_TAGS: &[(&str, &[&str])] = &[
+    ("nasone-shares", &["share"]),
+    ("nasone-users-permissions", &["user", "group", "permission"]),
+];
 
 /// Capabilities relevant to a skill: `nasone-basics` gets all of them,
-/// `nasone-<tag>` those tagged `<tag>` (or the tag given in `SKILL_TAGS`).
+/// `nasone-<tag>` those tagged `<tag>` (or the tags given in `SKILL_TAGS`).
 fn skill_capabilities<'a>(catalog: &'a Catalog, skill: &str) -> Vec<&'a CatalogCapability> {
     if skill == "nasone-basics" {
         return catalog.capabilities.iter().collect();
     }
-    let tag = SKILL_TAGS
-        .iter()
-        .find(|(name, _)| *name == skill)
-        .map(|(_, tag)| *tag)
-        .unwrap_or_else(|| skill.strip_prefix("nasone-").unwrap_or(skill));
+    let tags: Vec<&str> = match SKILL_TAGS.iter().find(|(name, _)| *name == skill) {
+        Some((_, tags)) => tags.to_vec(),
+        None => vec![skill.strip_prefix("nasone-").unwrap_or(skill)],
+    };
     catalog
         .capabilities
         .iter()
-        .filter(|c| c.tags.iter().any(|t| t == tag))
+        .filter(|c| c.tags.iter().any(|t| tags.contains(&t.as_str())))
         .collect()
 }
 
@@ -565,6 +568,22 @@ mod tests {
         // Other capabilities keep their tool name.
         assert!(skill.contains("| `nas_share_create` |"), "{skill}");
         assert!(docs.contains("- MCP tool: `nas_user_create`"));
+    }
+
+    #[test]
+    fn users_permissions_skill_block_lists_user_group_and_permission_capabilities() {
+        let c = build_catalog().expect("catalog");
+        let block = render_skill_block(&c, "nasone-users-permissions");
+        for id in [
+            "`nas user list`",
+            "`nas user password set",
+            "`nas group member add",
+            "`nas share permission set",
+        ] {
+            assert!(block.contains(id), "{block}");
+        }
+        assert!(!block.contains("share create"), "{block}");
+        assert!(!block.contains("No capabilities"), "{block}");
     }
 
     #[test]
