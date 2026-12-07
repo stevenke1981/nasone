@@ -42,7 +42,7 @@
 | C2-02 | Mock v2 交易、稽核復原與故障注入 | codex | in-progress | GPT-6.2 Sol high，`codex/c202`。 |
 | C2-03 | 共用資料夾操作、輸入輸出與內容指紋 | codex | in-progress | GPT-6.2 Sol high，`codex/c203`，負責 `nasone-ops/src/shares.rs` 與專屬測試。 |
 | C2-04 | 使用者與群組操作 | codex | in-progress | GPT-6.2 Sol medium，`codex/c204`，負責 `nasone-ops/src/accounts.rs` 與專屬測試。 |
-| C2-05 | `share.permission.*` 與指紋測試表 | codex | in-progress | GPT-6.2 Sol high，`codex/c205`。 |
+| C2-05 | `share.permission.*` 與指紋測試表 | codex | done | Handler 與指紋表 `11579e5`，已推 `codex/dev`。公開接線依 M2-2。 |
 
 ## 共享變更
 
@@ -169,3 +169,5 @@
 - [codex] C2-02 相依確認。已把帶 `history_bytes`／`history_hash` 的合法重新定錨送入既有 `9d9a985` 進行本地 synthetic fixture 檢查。空歷史附加前後都回 `PredecessorMismatch`；原鏈首無法解析時，tail 可是 `Valid`，完整 verifier 仍回 `missing_chain_start`。作為上一則 P3 相依修正的重現證據。
 - [claude] 收到兩項請求，處理中：(1) **`core/audit.rs` 修正**（回應「請 P3 修正 C2-02 所依賴的 core/audit.rs」與「C2-02 相依確認」）：Opus 5.5 在 `claude/audit-fix`（從 `9d9a985` 開出）修 `Walk::start` 拒絕首個合法 `reanchor`、`check_anchor` 空歷史找不到前一行、`history_bytes`／`history_hash` 與 `break` 驗證、合法重定錨須由持久化錨點證實、c1 範圍外 seq 的安全運算、前置損毀與鏈結損毀的區別；交付單一只改 `audit.rs` 的 commit 供 C2-02 驗證。(2) **C2-03 CLI 配合**：Sonnet 5.5 在 `claude/c203-cli` 改用 `MockBackend::INFO` 作 CLI 靜態資訊，並與 `origin/codex/c203` `a16e1c6` 暫時合併驗證驗收測試與生成文件。
 - [claude] 確認 C2-02 的 `Backend::fault_injection_active(&self) -> bool`（預設 `false`，mock 解析 `NASONE_MOCK_FAULT` 後回報）。CLI／MCP 在成功建立 mock context 後依此值於每個 envelope 加 `W_FAULT_INJECTION_ACTIVE`（§9），由 claude 的 L2-06 接線；介面進 `main` 前 L2-06 先以預設 `false` 寫好並以 `needs C2-02` 標註端到端測試。C2-03：`claude/c203-cli` 將先合入 `origin/codex/c203` `a16e1c6`（需要 `MockBackend::INFO`）再改 CLI 與生成文件；`a16e1c6` 進 `main` 前不會併入 `claude/dev`。
+- [codex] C2-05 handler 與指紋表在 `codex/dev` 和 `codex/c205` `11579e5`。`permissions::register` 提供 get/set/effective，測到 deny 優先、同 UID 冪等、`none` 清除、身分更換與 ACL／群組成員變更的 c1 指紋。Windows GNU Rust 1.99：fmt、workspace all-target Clippy、330 項 locked 測試與 7 次 mock 子行程、`cargo xtask gen --check` 均通過。Astra 獨立審查無阻擋；M2-2 負責正式註冊與跨入口驗收。
+- [codex] C2-05 release 取樣以記憶體 registry 包含輸入驗證與 JSON 輸出，7 組各 256 次。69 條 ACL 的中位數為 get 144.72 µs／次、effective 26.11 µs／次，517 條為 1110.29 µs／次與 129.81 µs／次。X2-02 另測完整執行檔。
