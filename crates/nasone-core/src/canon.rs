@@ -275,7 +275,7 @@ fn fact_text(v: &Value) -> Option<String> {
         Value::Number(n) => Some(n.to_string()),
         Value::String(s) => Some(s.clone()),
         Value::Array(a) if a.is_empty() => Some(FACT_NONE.to_owned()),
-        Value::Object(o) if o.is_empty() => Some(FACT_NONE.to_owned()),
+        Value::Object(o) if o.values().all(Value::is_null) => Some(FACT_NONE.to_owned()),
         Value::Array(_) | Value::Object(_) => None,
     }
 }
@@ -326,7 +326,8 @@ fn walk_facts(k: &str, at: &str, v: &Value, out: &mut Vec<Fact>) -> Result<usize
 /// key is its dotted path without array indices (so list items repeat a
 /// key, in list order) and whose value is its text (strings verbatim,
 /// integers in decimal, `true`/`false`, `null` inside arrays); an empty array
-/// or object is one fact [`FACT_NONE`]. Object members are visited in
+/// or object empty after c1 omits null members is one fact [`FACT_NONE`].
+/// Object members are visited in
 /// bytewise key order; members named [`BASIS_UID`] are never shown but must
 /// sit in an object that shows at least one other fact.
 pub fn basis_facts(basis: &Basis) -> Result<Vec<Fact>, BasisError> {
@@ -1062,6 +1063,30 @@ mod tests {
         assert!(flat.iter().all(|(k, _)| !k.ends_with(".uid")));
         // Pure: same basis, same facts.
         assert_eq!(basis_facts(&repair_basis()).expect("facts"), facts);
+    }
+
+    #[test]
+    fn basis_facts_match_c1_for_objects_emptied_by_null_members() {
+        let mut empty = repair_basis();
+        empty.dependents.insert("last_test".into(), json!({}));
+        let mut explicit_nulls = empty.clone();
+        explicit_nulls.dependents.insert(
+            "last_test".into(),
+            json!({ "finished_at": null, "result": null }),
+        );
+
+        let mut keys = REPAIR_KEYS.to_vec();
+        keys.push("dependents.last_test");
+        let before = seal_basis("storage.pool.repair", &empty, &keys).expect("empty");
+        let after =
+            seal_basis("storage.pool.repair", &explicit_nulls, &keys).expect("explicit nulls");
+
+        assert_eq!(before, after);
+        assert!(
+            before
+                .facts
+                .contains(&Fact::new("dependents.last_test", FACT_NONE))
+        );
     }
 
     #[test]

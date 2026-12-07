@@ -129,7 +129,7 @@ impl fmt::Debug for TokenKey {
 
 /// Who asked for the plan: front end and OS user (ADR-002 §4.2). Never the
 /// MCP client's self-reported name, never the actor kind.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Caller {
     /// Front end.

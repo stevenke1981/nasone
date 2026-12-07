@@ -4,6 +4,17 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de};
 
+mod job;
+mod storage;
+
+pub use job::{
+    Job, JobApproval, JobObservation, JobPhase, JobRepair, job_due_at, job_eta_secs, job_is_due,
+};
+pub use storage::{
+    Disk, DiskHealth, DiskStatus, MAX_STORAGE_BYTES, Pool, PoolStatus, Raid, RaidError,
+    SmartAttributes, SmartTest, SmartTestKind, SmartTestResult, Volume, VolumeFs, VolumeStatus,
+};
+
 /// Maximum byte length for profile and resource names.
 pub const NAME_MAX_LEN: usize = 32;
 const NAME_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$";

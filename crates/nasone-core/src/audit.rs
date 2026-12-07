@@ -202,9 +202,7 @@ impl MigrateLine {
 /// Kind-specific checks of a chained line beyond the common fields:
 /// `job` on `commit` lines (ADR-003 §6.3), `from`/`to` on `migrate` lines
 /// (§5.2). Other kinds may not carry `job`.
-fn kind_problem(kind: &str, line: &[u8]) -> Option<String> {
-    let v: Value = serde_json::from_slice(line).ok()?;
-    let obj = v.as_object()?;
+fn kind_problem(kind: &str, obj: &Map<String, Value>) -> Option<String> {
     if kind == LineKind::Migrate.as_str()
         && let Err(e) = MigrateLine::from_line(obj)
     {
@@ -1049,16 +1047,18 @@ struct Loose {
 }
 
 /// A line that claims to be chained: an object with `kind`, `seq`, `prev`.
-fn loose_info(line: &[u8]) -> Option<Loose> {
-    let v: Value = serde_json::from_slice(line).ok()?;
-    let obj = v.as_object()?;
-    Some(Loose {
+fn loose_info(line: &[u8]) -> Option<(Loose, Map<String, Value>)> {
+    let Value::Object(obj) = serde_json::from_slice(line).ok()? else {
+        return None;
+    };
+    let info = Loose {
         kind: obj.get("kind")?.as_str()?.to_owned(),
         seq: obj.get("seq")?.as_u64()?,
         prev: obj.get("prev")?.as_str()?.to_owned(),
         legacy_bytes: obj.get("legacy_bytes").and_then(Value::as_u64),
         revision: obj.get("revision").and_then(Value::as_u64),
-    })
+    };
+    Some((info, obj))
 }
 
 fn known_kind(kind: &str) -> bool {
@@ -1148,17 +1148,29 @@ impl Walk<'_> {
         self.push(Severity::Error, code, Some(line), seq, offset, message);
     }
 
-    fn start(&mut self, no: u64, off: usize, line: &[u8], i: &Loose) {
-        self.started = true;
-        if !is_canonical_line(line) || !known_kind(&i.kind) {
-            self.error(
-                FindingCode::InvalidLine,
-                no,
-                Some(i.seq),
-                off,
-                "not a canonical audit line",
-            );
+    /// Checks the canonical encoding and fields specific to this line kind.
+    fn valid_line(
+        &mut self,
+        no: u64,
+        off: usize,
+        line: &[u8],
+        info: &Loose,
+        obj: &Map<String, Value>,
+    ) -> bool {
+        let problem = if !known_kind(&info.kind) || !is_canonical_line(line) {
+            Some("not a canonical audit line".to_owned())
+        } else {
+            kind_problem(&info.kind, obj)
+        };
+        if let Some(problem) = problem {
+            self.error(FindingCode::InvalidLine, no, Some(info.seq), off, problem);
+            return false;
         }
+        true
+    }
+
+    fn start(&mut self, no: u64, off: usize, line: &[u8], i: &Loose, valid: bool) {
+        self.started = true;
         if i.kind == LineKind::Reanchor.as_str() {
             // The chain start is damaged beyond parsing (or gone): the bytes
             // before are not a legacy segment. Only the reanchor's history
@@ -1170,7 +1182,7 @@ impl Walk<'_> {
                 off,
                 "no `chain_start` before this `reanchor` line; the bytes before it are bound only by its history hash",
             );
-            self.reanchor(no, off, line, i);
+            self.reanchor(no, off, line, i, valid);
         } else if i.kind != LineKind::ChainStart.as_str() {
             self.error(
                 FindingCode::MissingChainStart,
@@ -1247,7 +1259,7 @@ impl Walk<'_> {
     /// before it, but must bind the bytes before it. A well-formed one becomes
     /// the candidate; it acknowledges the breaks before it only once the
     /// anchor confirms it ([`Walk::confirm`]).
-    fn reanchor(&mut self, no: u64, off: usize, line: &[u8], i: &Loose) {
+    fn reanchor(&mut self, no: u64, off: usize, line: &[u8], i: &Loose, valid: bool) {
         let binds =
             reanchor_fields(line).is_some_and(|r| reanchor_binds(self.file, off, &i.prev, &r));
         if !binds {
@@ -1259,7 +1271,7 @@ impl Walk<'_> {
                 "the reanchor's history_bytes, history_hash, prev or break do not match the bytes before it",
             );
         }
-        if !binds || !is_canonical_line(line) {
+        if !binds || !valid {
             return;
         }
         if let Some(old) = self.candidate.take() {
@@ -1347,29 +1359,19 @@ impl Walk<'_> {
     }
 
     fn line(&mut self, no: u64, off: usize, line: &[u8]) {
-        let info = loose_info(line);
-        if !self.started {
-            match info {
-                None => self.legacy_lines += 1,
-                Some(i) => self.start(no, off, line, &i),
+        let Some((i, obj)) = loose_info(line) else {
+            if self.started {
+                self.flush_torn_as_invalid();
+                self.torn = Some((no, off, line_hash(line)));
+            } else {
+                self.legacy_lines += 1;
             }
             return;
-        }
-        let Some(i) = info else {
-            self.flush_torn_as_invalid();
-            self.torn = Some((no, off, line_hash(line)));
-            return;
         };
-        if !is_canonical_line(line) || !known_kind(&i.kind) {
-            self.error(
-                FindingCode::InvalidLine,
-                no,
-                Some(i.seq),
-                off,
-                "not a canonical audit line",
-            );
-        } else if let Some(why) = kind_problem(&i.kind, line) {
-            self.error(FindingCode::InvalidLine, no, Some(i.seq), off, why);
+        let valid = self.valid_line(no, off, line, &i, &obj);
+        if !self.started {
+            self.start(no, off, line, &i, valid);
+            return;
         }
         // `seq` comes from the file and may be anything up to u64::MAX: all
         // arithmetic on it is checked.
@@ -1406,7 +1408,7 @@ impl Walk<'_> {
             );
         }
         if i.kind == LineKind::Reanchor.as_str() {
-            self.reanchor(no, off, line, &i);
+            self.reanchor(no, off, line, &i, valid);
         } else if !explained {
             if last_seq.checked_add(1) != Some(i.seq) {
                 self.error(
@@ -2924,6 +2926,36 @@ mod verify_tests {
                 "{kind:?} {m:?}"
             );
         }
+    }
+
+    #[test]
+    fn job_metadata_is_invalid_on_the_first_chain_line() {
+        let start = genesis(b"", job_rec(0, 17, JobEvent::Started)).expect("genesis");
+        let result = verify_chain(&start.append, &start.head);
+        assert_eq!(result.status, VerifyStatus::Broken);
+        assert_eq!(codes(&result), vec![(FindingCode::InvalidLine, Some(1))]);
+    }
+
+    #[test]
+    fn reanchor_with_job_metadata_cannot_acknowledge_its_error() {
+        let (mut file, previous) = broken_chain();
+        let mut record = reanchor_rec(&file, &file);
+        AuditJob {
+            id: 17,
+            event: JobEvent::Started,
+        }
+        .insert_into(&mut record);
+        let head = reanchor_head(&file, previous.seq + 1, record);
+        file.extend_from_slice(&head.unconfirmed);
+
+        let result = verify_chain(&file, &head);
+        assert_eq!(result.status, VerifyStatus::Broken);
+        assert!(result.findings.iter().any(|finding| {
+            finding.code == FindingCode::InvalidLine
+                && finding.seq == Some(head.seq)
+                && !finding.acknowledged
+        }));
+        assert!(!result.findings.iter().any(|finding| finding.acknowledged));
     }
 
     #[test]

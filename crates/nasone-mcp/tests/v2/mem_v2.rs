@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use nasone_core::audit::{self, Anchor, LineKind, TailStatus};
+use nasone_core::audit::{self, Anchor, TailStatus};
 use nasone_core::backend::{
     ApprovalRecord, AuditHead, AuditTailStatus, Backend, BackendInfo, CommitKind, ConsumedNonce,
     Refusal, RefusalOutcome, StateProbe, Txn, V2WriteAttempt, V2WriteDecision, V2WriteOutcome,
@@ -533,13 +533,14 @@ impl Backend for MemV2 {
                         Ok(V2WriteOutcome::Refused { error, audit })
                     }
                     V2WriteDecision::Commit { kind, mut audit } => {
+                        if kind == CommitKind::Migrate {
+                            return Err(WriteError::Uncommitted(NasError::precondition(
+                                "Schema migrations require the explicit migration operation.",
+                            )));
+                        }
                         let revision = d.state.revision + 1;
                         audit.insert("revision".into(), json!(revision));
-                        let kind = match kind {
-                            CommitKind::Change => LineKind::Commit,
-                            CommitKind::Approval => LineKind::Approval,
-                        };
-                        let plan = audit::commit_append(&d.audit, &anchor, kind, audit)
+                        let plan = audit::commit_append(&d.audit, &anchor, kind.line_kind(), audit)
                             .map_err(|e| WriteError::Uncommitted(e.to_error()))?;
                         if std::mem::take(&mut d.faults.state_persist) {
                             return Err(WriteError::Uncommitted(NasError::backend(

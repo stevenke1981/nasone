@@ -2,8 +2,8 @@ use std::fs::File;
 
 use nasone_core::audit::{self, Anchor, LineKind, VerifyStatus};
 use nasone_core::backend::{
-    AuditReanchor, AuditRepair, CommitKind, Refusal, RefusalOutcome, V2WriteAttempt,
-    V2WriteDecision, V2WriteOutcome, WriteError, v1_migration_required,
+    AuditReanchor, AuditRepair, Refusal, RefusalOutcome, V2WriteAttempt, V2WriteDecision,
+    V2WriteOutcome, WriteError, v1_migration_required,
 };
 use nasone_core::canon::sha256_hex;
 use nasone_core::error::{ErrorCode, NasError, reason};
@@ -69,12 +69,14 @@ impl MockBackend {
             }
             V2WriteDecision::Commit { kind, audit } => (kind, audit),
         };
+        let kind = kind.line_kind();
+        if kind == LineKind::Migrate {
+            return Err(before(NasError::precondition(
+                "Schema migrations require the explicit migration operation.",
+            )));
+        }
         let revision = files::next_counter(revision, "State revision").map_err(before)?;
         record.insert("revision".into(), revision.into());
-        let kind = match kind {
-            CommitKind::Change => LineKind::Commit,
-            CommitKind::Approval => LineKind::Approval,
-        };
         let sealed = audit::commit_append(snapshot.bytes(), &anchor, kind, record)
             .map_err(|error| before(error.to_error()))?;
         staged.revision = revision;

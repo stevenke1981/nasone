@@ -433,23 +433,19 @@ impl EffectiveTime {
     /// The due time `started_at + duration_secs` (checked; an overflow
     /// can only come from a corrupt state → `E_STATE_CORRUPT`).
     pub fn due_at(started_at: u64, duration_secs: u64) -> Result<u64, NasError> {
-        started_at.checked_add(duration_secs).ok_or_else(|| {
-            NasError::state_corrupt(format!(
-                "job started_at {started_at} plus duration_secs {duration_secs} overflows"
-            ))
-        })
+        crate::domain::job_due_at(started_at, duration_secs)
     }
 
     /// The due judgement (ADR-003 §6.2), the call site every transition and
     /// read uses: `now_eff >= started_at + duration_secs`, **inclusive**, so
     /// `duration_secs = 0` is due at once.
     pub fn is_due(&self, started_at: u64, duration_secs: u64) -> Result<bool, NasError> {
-        Ok(self.now_eff >= Self::due_at(started_at, duration_secs)?)
+        crate::domain::job_is_due(started_at, duration_secs, self.now_eff)
     }
 
     /// Seconds until due (`0` once due), for `job_running`'s `eta_secs`.
     pub fn eta_secs(&self, started_at: u64, duration_secs: u64) -> Result<u64, NasError> {
-        Ok(Self::due_at(started_at, duration_secs)?.saturating_sub(self.now_eff))
+        crate::domain::job_eta_secs(started_at, duration_secs, self.now_eff)
     }
 }
 
