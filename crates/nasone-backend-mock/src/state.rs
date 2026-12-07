@@ -1,15 +1,21 @@
 use std::collections::HashSet;
+use std::fs::File;
 use std::io::{BufReader, Seek};
 use std::path::Path;
 
 use nasone_core::backend::{StateProbe, Txn, View};
 use nasone_core::domain::{Revision, Share};
 use nasone_core::error::NasError;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::files::{io_error, open_regular};
 
-const SCHEMA_VERSION: u32 = 1;
+pub(crate) mod v2;
+pub(crate) use v2::StateV2;
+
+const V1_SCHEMA_VERSION: u32 = 1;
+const V2_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,10 +31,41 @@ struct StateHeader {
     schema_version: u32,
 }
 
+pub(crate) enum ProfileState {
+    V1(State),
+    V2(Box<StateV2>),
+}
+
+impl ProfileState {
+    pub(crate) fn load(path: &Path) -> Result<Self, LoadError> {
+        let (version, reader) = read_header(path)?;
+        match version {
+            V1_SCHEMA_VERSION => {
+                let state: State = read_body(reader, path)?;
+                state.validate(path)?;
+                Ok(Self::V1(state))
+            }
+            V2_SCHEMA_VERSION => {
+                let state: StateV2 = read_body(reader, path)?;
+                state.validate(path)?;
+                Ok(Self::V2(Box::new(state)))
+            }
+            found => Err(unsupported_version(path, found, V2_SCHEMA_VERSION)),
+        }
+    }
+
+    pub(crate) fn revision(&self) -> Revision {
+        match self {
+            Self::V1(state) => state.revision,
+            Self::V2(state) => state.revision,
+        }
+    }
+}
+
 pub(crate) enum LoadError {
     Missing,
     Corrupt(String),
-    NewerVersion(u32),
+    NewerVersion { found: u32, supported: u32 },
     Backend(NasError),
 }
 
@@ -37,10 +74,9 @@ impl LoadError {
         match self {
             Self::Missing => StateProbe::Missing,
             Self::Corrupt(reason) => StateProbe::Corrupt { reason },
-            Self::NewerVersion(found) => StateProbe::NewerVersion {
-                found,
-                supported: SCHEMA_VERSION,
-            },
+            Self::NewerVersion { found, supported } => {
+                StateProbe::NewerVersion { found, supported }
+            }
             Self::Backend(error) => StateProbe::Unsupported {
                 reason: error.message,
             },
@@ -51,11 +87,11 @@ impl LoadError {
         match self {
             Self::Missing => NasError::not_initialized("Mock state has not been initialized."),
             Self::Corrupt(reason) => NasError::state_corrupt(reason),
-            Self::NewerVersion(found) => NasError::state_version(format!(
-                "State schema version {found} is newer than supported version {SCHEMA_VERSION}."
+            Self::NewerVersion { found, supported } => NasError::state_version(format!(
+                "State schema version {found} is newer than supported version {supported}."
             ))
             .with_detail("found", found)
-            .with_detail("supported", SCHEMA_VERSION),
+            .with_detail("supported", supported),
             Self::Backend(error) => error,
         }
     }
@@ -63,62 +99,31 @@ impl LoadError {
 
 impl State {
     pub(crate) fn seed(seed: &str) -> Result<Self, NasError> {
-        let volumes = match seed {
-            "empty" => Vec::new(),
-            "home-4bay" => vec!["volume1".into()],
-            _ => return Err(NasError::validation("Seed must be `empty` or `home-4bay`.")),
-        };
         Ok(Self {
-            schema_version: SCHEMA_VERSION,
+            schema_version: V1_SCHEMA_VERSION,
             revision: 0,
-            volumes,
+            volumes: seed_volumes(seed)?,
             shares: Vec::new(),
         })
     }
 
     pub(crate) fn load(path: &Path) -> Result<Self, LoadError> {
-        let file = open_regular(path, std::fs::File::options().read(true), false)
-            .map_err(LoadError::Backend)?
-            .ok_or(LoadError::Missing)?;
-        let mut reader = BufReader::new(file);
-        let header: StateHeader =
-            serde_json::from_reader(&mut reader).map_err(|error| decode_error(path, error))?;
-        if header.schema_version > SCHEMA_VERSION {
-            return Err(LoadError::NewerVersion(header.schema_version));
+        let (version, reader) = read_header(path)?;
+        if version != V1_SCHEMA_VERSION {
+            return Err(unsupported_version(path, version, V1_SCHEMA_VERSION));
         }
-        if header.schema_version != SCHEMA_VERSION {
-            return Err(LoadError::Corrupt(format!(
-                "Unknown state schema version {} at {}.",
-                header.schema_version,
-                path.display()
-            )));
-        }
-        // Read the version and body from the same handle, even if a writer
-        // replaces the state path between the two reads.
-        reader
-            .rewind()
-            .map_err(|error| LoadError::Backend(io_error("rewind the state file", path, &error)))?;
-        let state: Self =
-            serde_json::from_reader(reader).map_err(|error| decode_error(path, error))?;
+        let state: Self = read_body(reader, path)?;
         state.validate(path)?;
         Ok(state)
     }
 
     fn validate(&self, path: &Path) -> Result<(), LoadError> {
-        let mut volumes = HashSet::new();
-        if self
-            .volumes
-            .iter()
-            .any(|volume| volume.is_empty() || !volumes.insert(volume))
-        {
-            return Err(LoadError::Corrupt(format!(
-                "State at {} has an empty or duplicate volume name.",
-                path.display()
-            )));
-        }
+        let volumes = validated_volumes(path, &self.volumes)?;
         let mut names = HashSet::new();
         for share in &self.shares {
-            if !volumes.contains(&share.volume) || !names.insert(share.name.comparison_key()) {
+            if !volumes.contains(share.volume.as_str())
+                || !names.insert(share.name.comparison_key())
+            {
                 return Err(LoadError::Corrupt(format!(
                     "State at {} has a share with a missing volume or duplicate name.",
                     path.display()
@@ -126,6 +131,63 @@ impl State {
             }
         }
         Ok(())
+    }
+}
+
+fn seed_volumes(seed: &str) -> Result<Vec<String>, NasError> {
+    match seed {
+        "empty" => Ok(Vec::new()),
+        "home-4bay" => Ok(vec!["volume1".into()]),
+        _ => Err(NasError::validation("Seed must be `empty` or `home-4bay`.")),
+    }
+}
+
+fn validated_volumes<'a>(
+    path: &Path,
+    volumes: &'a [String],
+) -> Result<HashSet<&'a str>, LoadError> {
+    let mut names = HashSet::new();
+    for volume in volumes {
+        if volume.is_empty() || !names.insert(volume.as_str()) {
+            return Err(LoadError::Corrupt(format!(
+                "State at {} has an empty or duplicate volume name.",
+                path.display()
+            )));
+        }
+    }
+    Ok(names)
+}
+
+fn read_header(path: &Path) -> Result<(u32, BufReader<File>), LoadError> {
+    let file = open_regular(path, File::options().read(true), false)
+        .map_err(LoadError::Backend)?
+        .ok_or(LoadError::Missing)?;
+    let mut reader = BufReader::new(file);
+    let header: StateHeader =
+        serde_json::from_reader(&mut reader).map_err(|error| decode_error(path, error))?;
+    Ok((header.schema_version, reader))
+}
+
+fn read_body<T: DeserializeOwned>(
+    mut reader: BufReader<File>,
+    path: &Path,
+) -> Result<T, LoadError> {
+    // Decode the version and body from the same handle if another process
+    // replaces the path between reads.
+    reader
+        .rewind()
+        .map_err(|error| LoadError::Backend(io_error("rewind the state file", path, &error)))?;
+    serde_json::from_reader(reader).map_err(|error| decode_error(path, error))
+}
+
+fn unsupported_version(path: &Path, found: u32, supported: u32) -> LoadError {
+    if found > supported {
+        LoadError::NewerVersion { found, supported }
+    } else {
+        LoadError::Corrupt(format!(
+            "Unknown state schema version {found} at {}.",
+            path.display()
+        ))
     }
 }
 
