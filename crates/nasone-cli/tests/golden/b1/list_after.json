@@ -1,0 +1,4 @@
+{
+ "exit": 0,
+ "stdout": "{\"api_version\":\"nasone/v1-draft\",\"capability\":\"share.list\",\"data\":{\"shares\":[{\"description\":\"Family photos\",\"name\":\"media\",\"volume\":\"volume1\"}]},\"dry_run\":false,\"error\":null,\"meta\":{\"backend\":\"mock\",\"duration_ms\":0,\"profile\":\"default\",\"revision\":1,\"simulated\":true},\"ok\":true,\"plan\":null,\"request_id\":\"req-1a24e6417ee-18744-0\",\"warnings\":[]}"
+}

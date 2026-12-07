@@ -1,0 +1,4 @@
+{
+ "exit": 2,
+ "stdout": "{\"api_version\":\"nasone/v1-draft\",\"capability\":\"share.create\",\"data\":null,\"dry_run\":false,\"error\":{\"code\":\"E_VALIDATION\",\"details\":{\"capability\":\"share.create\",\"reason\":\"invalid_value\"},\"hint\":null,\"message\":\"invalid input: Name is a reserved Windows device name.\",\"retryable\":false},\"meta\":{\"backend\":\"mock\",\"duration_ms\":0,\"profile\":\"default\",\"revision\":null,\"simulated\":true},\"ok\":false,\"plan\":null,\"request_id\":\"req-1a24e6417b5-17734-0\",\"warnings\":[]}"
+}

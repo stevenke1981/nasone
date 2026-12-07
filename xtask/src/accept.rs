@@ -76,7 +76,8 @@ fn build(root: &Path, release: bool) -> Result<(PathBuf, PathBuf), String> {
     let mut cmd = cargo();
     cmd.current_dir(root)
         .args(["build", "--locked", "-p", "nasone-cli", "-p", "nasone-mcp"])
-        .args(["--bins", "--message-format=json-render-diagnostics"]);
+        .args(["--bins", "--example", "approve_for_test"])
+        .args(["--message-format=json-render-diagnostics"]);
     if release {
         cmd.arg("--release");
     }
@@ -101,6 +102,11 @@ fn build(root: &Path, release: bool) -> Result<(PathBuf, PathBuf), String> {
 const SUITES: &[(&str, &str, &[&str])] = &[
     ("CLI acceptance (G1-G11)", "nasone-cli", &["acceptance"]),
     (
+        "CLI/MCP gates H1-H24 (M2-1)",
+        "nasone-cli",
+        &["h_tokens", "h_state", "h_audit", "h_compat", "h_terminal"],
+    ),
+    (
         "MCP stdio (G5, G9) and harness self-tests",
         "nasone-mcp",
         &["stdio_g5", "harness_g5"],
@@ -115,6 +121,17 @@ pub fn run(root: &Path, opts: &Options) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // The test approver is an example of nasone-cli, built next to `nas`.
+    let approver = nas
+        .parent()
+        .unwrap_or(root)
+        .join("examples")
+        .join(format!("approve_for_test{}", std::env::consts::EXE_SUFFIX));
+    if !approver.is_file() {
+        eprintln!("xtask accept: no approver at {}", approver.display());
+        return ExitCode::FAILURE;
+    }
+    println!("approver = {}", approver.display());
     println!("nas      = {}", nas.display());
     println!("nas-mcp  = {}", mcp.display());
     let mut report = Vec::new();
@@ -132,7 +149,8 @@ pub fn run(root: &Path, opts: &Options) -> ExitCode {
             cmd.arg("--").args(&opts.filter);
         }
         cmd.env("NASONE_ACC_NAS", &nas)
-            .env("NASONE_ACC_NAS_MCP", &mcp);
+            .env("NASONE_ACC_NAS_MCP", &mcp)
+            .env("NASONE_ACC_APPROVER", &approver);
         println!(
             "\n== {label}: cargo test -p {package} {}",
             targets.join(" ")

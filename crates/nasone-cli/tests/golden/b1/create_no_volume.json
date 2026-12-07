@@ -1,0 +1,4 @@
+{
+ "exit": 3,
+ "stdout": "{\"api_version\":\"nasone/v1-draft\",\"capability\":\"share.create\",\"data\":null,\"dry_run\":false,\"error\":{\"code\":\"E_NOT_FOUND\",\"details\":{},\"hint\":null,\"message\":\"Volume `nope` does not exist.\",\"retryable\":false},\"meta\":{\"backend\":\"mock\",\"duration_ms\":1,\"profile\":\"default\",\"revision\":null,\"simulated\":true},\"ok\":false,\"plan\":null,\"request_id\":\"req-1a24e6417d2-186d4-0\",\"warnings\":[]}"
+}
