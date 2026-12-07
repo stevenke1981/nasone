@@ -183,6 +183,11 @@ fn is_reserved_device_name(name: &[u8]) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Share {
+    #[schemars(description = concat!(
+        "A share name that follows the portable name rules.\n\n",
+        "Equality compares the stored spelling. Use [`Self::comparison_key`] for\n",
+        "case-insensitive uniqueness. Windows device names are rejected."
+    ))]
     pub name: ShareName,
     pub volume: String,
     pub description: Option<String>,
