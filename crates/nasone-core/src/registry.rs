@@ -184,6 +184,43 @@ pub const JOB_TAG: &str = "job";
 /// The single Output member of a Job-starting capability (ADR-003 §6.3).
 pub const JOB_OUTPUT_FIELD: &str = "job";
 
+/// The input field naming the Job of a [`JobTransition`] (ADR-003 §3).
+pub const JOB_ID_FIELD: &str = "id";
+
+/// Capability groups whose queries need a v3 state (ADR-003 §5.1): on an
+/// older state they answer `E_STATE_VERSION` (`direction = "older"`).
+pub const STATE_V3_GROUPS: [&str; 2] = ["storage", "job"];
+
+/// The two Job transitions after the start (ADR-003 K18, §6.3), each tied
+/// to its fixed capability id. The invoker runs their decision order
+/// (find, origin, terminal and due shortcuts) before the capability's own
+/// `plan`/`apply`; registration checks the shape the invoker relies on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JobTransition {
+    /// `job.settle`: only its own write permission.
+    Settle,
+    /// `job.cancel`: also needs the permission to start the Job (K25).
+    Cancel,
+}
+
+impl JobTransition {
+    /// Every transition.
+    pub const ALL: [JobTransition; 2] = [JobTransition::Settle, JobTransition::Cancel];
+
+    /// The fixed capability id.
+    pub const fn id(self) -> &'static str {
+        match self {
+            JobTransition::Settle => "job.settle",
+            JobTransition::Cancel => "job.cancel",
+        }
+    }
+
+    /// The transition of capability `id`, if it is one.
+    pub fn for_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.id() == id)
+    }
+}
+
 /// Maximum MCP tool-name length.
 pub const MCP_TOOL_MAX_LEN: usize = 64;
 
@@ -1099,6 +1136,21 @@ impl RegisteredCapability {
         self.spec().starts_job()
     }
 
+    /// The Job transition this capability performs (`job.settle`,
+    /// `job.cancel`), if any (ADR-003 §6.3).
+    pub fn job_transition(&self) -> Option<JobTransition> {
+        JobTransition::for_id(self.id())
+    }
+
+    /// Whether the capability needs a v3 state (ADR-003 §5.1): the
+    /// `storage.*` and `job.*` groups. Every write needs one too; this marks
+    /// the queries that are refused on an older state.
+    pub fn requires_state_v3(&self) -> bool {
+        cli_path(self.id())
+            .first()
+            .is_some_and(|group| STATE_V3_GROUPS.contains(&group.as_str()))
+    }
+
     /// The closed `summary.facts` key list; empty when the capability
     /// declares no plan basis.
     pub fn fact_keys(&self) -> &'static [&'static str] {
@@ -1577,6 +1629,10 @@ impl Registry {
             check_job_output(d)
                 .map_err(|reason| RegistryError::JobDeclaration { id: sid(), reason })?;
         }
+        if JobTransition::for_id(id).is_some() {
+            check_job_transition(d, &fields)
+                .map_err(|reason| RegistryError::JobDeclaration { id: sid(), reason })?;
+        }
         let mut flags: BTreeMap<String, String> = GLOBAL_FLAGS
             .iter()
             .map(|g| (g.flag.to_owned(), "global".to_owned()))
@@ -1841,7 +1897,42 @@ fn check_job_output(d: &CapabilityDescriptor) -> Result<(), String> {
             d.kind
         ));
     }
-    let schema = &d.output_schema;
+    check_job_object(&d.output_schema)
+}
+
+/// ADR-003 §6.3: `job.settle` and `job.cancel` are write-kind, `write`
+/// risk, do not start a Job, take the Job as a required integer `id`
+/// (read by the invoker before the capability runs) and answer `{ job }`
+/// (the invoker answers an idempotent terminal reply itself).
+fn check_job_transition(d: &CapabilityDescriptor, fields: &[InputField]) -> Result<(), String> {
+    if d.kind != CapabilityKind::Write || d.spec.risk != Risk::Write {
+        return Err(format!(
+            "a Job transition is a write capability of risk `write`, not {:?}/`{}`",
+            d.kind, d.spec.risk
+        ));
+    }
+    if d.spec.starts_job() {
+        return Err(format!(
+            "a Job transition may not carry the `{JOB_TAG}` tag"
+        ));
+    }
+    let id_ok = fields.iter().any(|f| {
+        f.name == JOB_ID_FIELD
+            && f.kind == FieldKind::Integer
+            && !f.array
+            && f.required
+            && !f.nullable
+    });
+    if !id_ok {
+        return Err(format!(
+            "a Job transition needs a required integer input `{JOB_ID_FIELD}`"
+        ));
+    }
+    check_job_object(&d.output_schema)
+}
+
+/// The Output schema is an object with exactly one required property `job`.
+fn check_job_object(schema: &Value) -> Result<(), String> {
     let props = schema
         .get("properties")
         .and_then(Value::as_object)
@@ -3219,11 +3310,104 @@ mod tests {
         &[]
     );
     test_write!(
-        JobSettle,
-        Out,
+        SettleWithoutId,
+        JobOut,
         job_spec("job.settle", Risk::Write, &[]),
         false,
         &[]
+    );
+
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct JobIdInput {
+        id: u64,
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct OptionalIdInput {
+        id: Option<u64>,
+    }
+
+    const EX_ID: &[Example] = &[Example {
+        title: "by id",
+        args: r#"{"id":7}"#,
+        note: "",
+    }];
+
+    /// A Job transition with configurable input, output and spec.
+    macro_rules! transition {
+        ($name:ident, $input:ty, $out:ty, $spec:expr) => {
+            struct $name;
+            impl WriteCapability for $name {
+                type Input = $input;
+                type Output = $out;
+                const SPEC: CapabilitySpec = $spec;
+                fn plan(&self, _: &Ctx<'_>, _: &dyn View, _: &$input) -> Result<Plan, NasError> {
+                    Err(NasError::internal("unused"))
+                }
+                fn apply(&self, _: &Ctx<'_>, _: &mut dyn Txn, _: $input) -> Result<$out, NasError> {
+                    Err(NasError::internal("unused"))
+                }
+            }
+        };
+    }
+
+    const fn transition_spec(id: &'static str, risk: Risk) -> CapabilitySpec {
+        CapabilitySpec {
+            idempotent: true,
+            examples: EX_ID,
+            ..job_spec(id, risk, &[])
+        }
+    }
+
+    transition!(
+        JobSettle,
+        JobIdInput,
+        JobOut,
+        transition_spec("job.settle", Risk::Write)
+    );
+    transition!(
+        JobCancel,
+        JobIdInput,
+        JobOut,
+        transition_spec("job.cancel", Risk::Write)
+    );
+    transition!(
+        CancelOptionalId,
+        OptionalIdInput,
+        JobOut,
+        transition_spec("job.cancel", Risk::Write)
+    );
+    transition!(
+        CancelWideOutput,
+        JobIdInput,
+        JobAndMore,
+        transition_spec("job.cancel", Risk::Write)
+    );
+    transition!(
+        CancelDestructive,
+        JobIdInput,
+        JobOut,
+        CapabilitySpec {
+            examples: &[Example {
+                title: "by id",
+                args: r#"{"id":7,"dry_run":true}"#,
+                note: "",
+            }],
+            ..transition_spec("job.cancel", Risk::Destructive)
+        }
+    );
+    transition!(
+        CancelTagged,
+        JobIdInput,
+        JobOut,
+        CapabilitySpec {
+            tags: &["job"],
+            ..transition_spec("job.cancel", Risk::Write)
+        }
     );
 
     struct TaggedRead;
@@ -3315,6 +3499,51 @@ mod tests {
         );
         assert_eq!(d.register_descriptor(desc), Ok(()));
         assert!(d.job_origin("storage.smart.test").is_none());
+    }
+
+    #[test]
+    fn job_transitions_are_checked() {
+        let mut r = Registry::new();
+        for (e, why) in [
+            (
+                r.register_write(SettleWithoutId),
+                "required integer input `id`",
+            ),
+            (
+                r.register_write(CancelOptionalId),
+                "required integer input `id`",
+            ),
+            (
+                r.register_write(CancelWideOutput),
+                "exactly the property `job`",
+            ),
+            (r.register_write(CancelDestructive), "risk `write`"),
+            (r.register_write(CancelTagged), "tag is present"),
+        ] {
+            assert!(reason_of(e).contains(why), "{why}");
+        }
+        // The descriptor path applies the same checks.
+        let tagged = CapabilityDescriptor::new::<JobIdInput, JobOut>(
+            CancelTagged::SPEC,
+            CapabilityKind::Write,
+        );
+        assert!(reason_of(r.register_descriptor(tagged)).contains("may not carry the `job` tag"));
+        assert!(r.get("job.settle").is_none() && r.get("job.cancel").is_none());
+        assert_eq!(r.register_write(JobSettle), Ok(()));
+        assert_eq!(r.register_write(JobCancel), Ok(()));
+        assert_eq!(r.register_write(SmartTest), Ok(()));
+        let transition = |id: &str| r.get(id).and_then(RegisteredCapability::job_transition);
+        assert_eq!(transition("job.settle"), Some(JobTransition::Settle));
+        assert_eq!(transition("job.cancel"), Some(JobTransition::Cancel));
+        assert_eq!(transition("storage.smart.test"), None);
+        for t in JobTransition::ALL {
+            assert_eq!(JobTransition::for_id(t.id()), Some(t));
+        }
+        assert_eq!(JobTransition::for_id("job.get"), None);
+        // The queries of the storage and job groups need a v3 state.
+        assert!(r.get("job.settle").unwrap().requires_state_v3());
+        assert!(r.get("storage.smart.test").unwrap().requires_state_v3());
+        assert!(!registry().get("share.create").unwrap().requires_state_v3());
     }
 
     #[test]

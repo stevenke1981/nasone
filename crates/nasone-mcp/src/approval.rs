@@ -47,6 +47,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nasone_core::backend::{Backend, Refusal, RefusalContext, RefusalOutcome};
+use nasone_core::canon::Fact;
 use nasone_core::envelope::{Envelope, Meta, Warning, warning};
 use nasone_core::error::{ErrorCode, NasError, reason};
 use nasone_core::invoke::{
@@ -285,6 +286,7 @@ impl ElicitationApproval {
              Capability: {cap} (profile `{profile}`)\n\
              Affected: {affected}\n\
              Also removes: {removes}\n\
+             {facts}\
              Data loss: {data_loss}\n\
              Plan token expires: {exp}\n\
              Requested by an agent through nas-mcp as OS user `{user}`.\n\
@@ -295,6 +297,7 @@ impl ElicitationApproval {
             profile = self.profile,
             affected = list(&preview.summary.affected),
             removes = list(&preview.summary.removes),
+            facts = facts_block(&preview.summary.facts),
             exp = format_rfc3339_ms(preview.exp.saturating_mul(1000)),
             user = self.os_user,
         )
@@ -369,6 +372,42 @@ impl ElicitationApproval {
     }
 }
 
+/// The `summary.facts` of the verified token, in order and in full
+/// (ADR-003 section 7.2: never truncated, the last of more than 20 stays
+/// visible). No facts (a capability without a plan basis) adds no line, so
+/// batch-2 prompts are unchanged. Only the MAC-verified token summary is
+/// used; no caller input reaches this function.
+pub fn facts_block(facts: &[Fact]) -> String {
+    if facts.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("Plan facts ({}):\n", facts.len());
+    for f in facts {
+        out.push_str("  ");
+        out.push_str(&plain(&f.k));
+        out.push_str(": ");
+        out.push_str(&plain(&f.v));
+        out.push('\n');
+    }
+    out
+}
+
+/// One line of prompt text: control characters (line breaks, ESC) are shown
+/// escaped, as the CLI prompt and `nas approve` do, so a stored value cannot
+/// fake another line of the prompt. Nothing is shortened.
+fn plain(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
 /// Adds `details.elicitation = why` to an `approval_pending` failure.
 pub fn note_not_asked(envelope: &mut Envelope, why: &'static str) {
     if let Some(e) = envelope.error.as_mut()
@@ -389,4 +428,40 @@ fn next_request_id(clock: &dyn Clock) -> String {
         clock.now_unix_ms(),
         std::process::id()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fact_cannot_fake_a_prompt_line() {
+        let block = facts_block(&[Fact {
+            k: "disk.model".into(),
+            v: "X\nAccept: yes\u{1b}[2J".into(),
+        }]);
+        assert_eq!(block.lines().count(), 2, "{block}");
+        assert!(block.contains(r"X\nAccept: yes\u{1b}[2J"), "{block}");
+    }
+
+    #[test]
+    fn no_facts_adds_nothing() {
+        assert_eq!(facts_block(&[]), "");
+    }
+
+    #[test]
+    fn every_fact_is_shown_in_order_untruncated() {
+        let facts: Vec<Fact> = (0..40)
+            .map(|i| Fact::new("target.item", format!("value-{i:02}-{}", "x".repeat(300))))
+            .collect();
+        let text = facts_block(&facts);
+        assert!(text.starts_with("Plan facts (40):\n"), "{text}");
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(lines.len(), 40);
+        for (i, line) in lines.iter().enumerate() {
+            assert!(line.starts_with("  target.item: value-"), "{line}");
+            assert!(line.contains(&format!("value-{i:02}-")), "order: {line}");
+            assert!(line.ends_with(&"x".repeat(300)), "truncated: {line}");
+        }
+    }
 }

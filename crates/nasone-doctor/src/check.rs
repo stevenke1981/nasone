@@ -6,6 +6,8 @@ use nasone_core::domain::name_key;
 use nasone_core::error::{NasError, doctor_exit_code};
 use nasone_core::policy::{config_path, profile_dir};
 use nasone_core::registry::Registry;
+
+use crate::snapshot::{Taken, V3Data};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -89,6 +91,7 @@ pub struct DoctorCtx<'a> {
     config_error: Option<&'a NasError>,
     registry: Option<&'a Registry>,
     probe: OnceCell<StateProbe>,
+    v3: OnceCell<Taken<Result<V3Data, NasError>>>,
     unix_time: Option<u64>,
 }
 
@@ -101,6 +104,7 @@ impl<'a> DoctorCtx<'a> {
             config_error: None,
             registry: None,
             probe: OnceCell::new(),
+            v3: OnceCell::new(),
             unix_time: None,
         }
     }
@@ -157,6 +161,10 @@ impl<'a> DoctorCtx<'a> {
         // Same key rule as the backends: ASCII-lowercased profile name.
         let key = name_key(self.profile).unwrap_or_else(|_| self.profile.to_owned());
         profile_dir(self.state_dir, &key)
+    }
+
+    pub(crate) fn v3_cell(&self) -> &OnceCell<Taken<Result<V3Data, NasError>>> {
+        &self.v3
     }
 
     /// `Backend::probe`, taken once per run.

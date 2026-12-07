@@ -40,8 +40,52 @@ pub const CMD_REPAIR: &str = "repair";
 /// `audit reanchor`.
 pub const CMD_REANCHOR: &str = "reanchor";
 
+/// The `job` group: `job.get`, `job.list`, `job.settle` and `job.cancel`
+/// (capabilities) plus the built-in `job wait` (ADR-003 §6.3).
+pub const CMD_JOB: &str = "job";
+/// `job wait`.
+pub const CMD_WAIT: &str = "wait";
+/// Arg id of the `job wait` Job ID.
+pub const ARG_JOB_ID: &str = "id";
+/// Arg id of `job wait --timeout`.
+pub const ARG_TIMEOUT: &str = "timeout";
+/// Default `job wait --timeout` (seconds).
+pub const WAIT_DEFAULT_SECS: u64 = 60;
+/// Largest `job wait --timeout` (seconds).
+pub const WAIT_MAX_SECS: u64 = 3600;
+
+/// Seeds accepted by `nas init --seed` (ADR-003 §4.4) with what each holds.
+pub const SEED_DESCRIPTIONS: [(&str, &str); 4] = [
+    ("empty", "no disks"),
+    ("bare-4bay", "4 unused disks, no pool"),
+    (
+        "home-4bay",
+        "4 disks; healthy raid5 `pool1` on disk1-3; disk4 unused; `volume1` under 80% used; \
+         the default users and groups",
+    ),
+    (
+        "home-4bay-degraded",
+        "like home-4bay, but disk2 has failed (health failing), `pool1` is degraded and \
+         `volume1` is 92% used",
+    ),
+];
+
 /// Seeds accepted by `nas init --seed`.
-pub const SEEDS: [&str; 2] = ["empty", "home-4bay"];
+pub const SEEDS: [&str; 4] = [
+    SEED_DESCRIPTIONS[0].0,
+    SEED_DESCRIPTIONS[1].0,
+    SEED_DESCRIPTIONS[2].0,
+    SEED_DESCRIPTIONS[3].0,
+];
+
+/// `nas init --seed` help text: every seed and its content.
+pub fn seed_help() -> String {
+    let rows: Vec<String> = SEED_DESCRIPTIONS
+        .iter()
+        .map(|(n, d)| format!("{n} ({d})"))
+        .collect();
+    format!("Initial content: {}", rows.join("; "))
+}
 
 /// Global arg ids.
 pub mod global {
@@ -221,7 +265,7 @@ pub fn capability_command(name: &str, cap: &RegisteredCapability) -> Command {
                 .num_args(1)
                 .action(ArgAction::Set)
                 .help(
-                    "Plan token from `--dry-run` (plan.confirmation.token); runs the plan once                      a human approved it",
+                    "Plan token from `--dry-run` (plan.confirmation.token); runs the plan once a human approved it",
                 ),
         );
     }
@@ -350,19 +394,15 @@ pub fn build_command(registry: &Registry) -> Command {
         .about("NASone: an agent-first NAS control plane")
         .args(global_args())
         .subcommand(
-            base(Command::new(CMD_INIT))
-                .about(
-                    "Create the initial state for a profile (the only command that creates files)",
-                )
-                .arg(
-                    Arg::new(ARG_SEED)
-                        .long("seed")
-                        .value_name("SEED")
-                        .num_args(1)
-                        .required(true)
-                        .value_parser(PossibleValuesParser::new(SEEDS))
-                        .help("Initial content"),
-                ),
+            base(Command::new(CMD_INIT)).about(INIT_ABOUT).arg(
+                Arg::new(ARG_SEED)
+                    .long("seed")
+                    .value_name("SEED")
+                    .num_args(1)
+                    .required(true)
+                    .value_parser(PossibleValuesParser::new(SEEDS))
+                    .help(seed_help()),
+            ),
         )
         .subcommand(base(Command::new(CMD_VERSION)).about("Show the version"))
         .subcommand(
@@ -392,10 +432,13 @@ pub fn build_command(registry: &Registry) -> Command {
                 .subcommand(base(Command::new(CMD_ROTATE)).about(ROTATE_ABOUT)),
         );
     let mut audit = None;
+    let mut job = None;
     for (name, node) in &root.children {
         let sub = node_command(name, node, true);
         if name == CMD_AUDIT {
             audit = Some(sub);
+        } else if name == CMD_JOB {
+            job = Some(sub);
         } else {
             cmd = cmd.subcommand(sub);
         }
@@ -408,15 +451,51 @@ pub fn build_command(registry: &Registry) -> Command {
         })
         .subcommand(base(Command::new(CMD_REPAIR)).about(REPAIR_ABOUT))
         .subcommand(base(Command::new(CMD_REANCHOR)).about(REANCHOR_ABOUT));
-    cmd.subcommand(audit)
+    let job = job
+        .unwrap_or_else(|| {
+            base(Command::new(CMD_JOB))
+                .about("job commands")
+                .subcommand_required(true)
+        })
+        .subcommand(
+            base(Command::new(CMD_WAIT))
+                .about(WAIT_ABOUT)
+                .arg(
+                    Arg::new(ARG_JOB_ID)
+                        .value_name("ID")
+                        .required(true)
+                        .num_args(1)
+                        .value_parser(clap::value_parser!(u64))
+                        .help("Job ID (`job.id` of the capability that started it)"),
+                )
+                .arg(
+                    Arg::new(ARG_TIMEOUT)
+                        .long("timeout")
+                        .value_name("SECS")
+                        .num_args(1)
+                        .action(ArgAction::Set)
+                        .value_parser(clap::value_parser!(u64).range(1..=3600))
+                        .help(format!(
+                            "Give up after this many seconds (1-{WAIT_MAX_SECS}, default \
+                             {WAIT_DEFAULT_SECS}); the Job is not affected"
+                        )),
+                ),
+        );
+    cmd.subcommand(audit).subcommand(job)
 }
 
 /// `nas approve` summary.
 pub const APPROVE_ABOUT: &str =
     "Approve a plan token at a terminal (writes the approval ledger; needs a terminal)";
+/// `nas init` summary.
+pub const INIT_ABOUT: &str =
+    "Create the initial state for a profile (the only command that creates files)";
 /// `nas migrate` summary.
-pub const MIGRATE_ABOUT: &str =
-    "Upgrade a profile's state to schema v2 (adds data only; no terminal needed)";
+pub const MIGRATE_ABOUT: &str = "Upgrade a profile's state to the current schema (v1 to v2 to v3, \
+     one committed step at a time; adds data only; no terminal needed)";
+/// `nas job wait` summary.
+pub const WAIT_ABOUT: &str = "Wait for a Job to finish and settle it: polls once a second; \
+     stops with E_TIMEOUT (exit 9) after --timeout seconds without touching the Job";
 /// `nas key rotate` summary.
 pub const ROTATE_ABOUT: &str =
     "Replace the plan-token key; every pending token and approval stops working (needs a terminal)";

@@ -32,7 +32,8 @@ pub mod warning {
     /// The audit chain is `broken`; writes are refused until
     /// `nas audit reanchor`.
     pub const W_AUDIT_CHAIN_BROKEN: &str = "W_AUDIT_CHAIN_BROKEN";
-    /// `NASONE_MOCK_FAULT` is set: the mock backend injects failures.
+    /// `NASONE_MOCK_FAULT` or `NASONE_MOCK_JOB_SECS` is set (ADR-003 K28): the
+    /// mock backend injects failures or simulated Job durations.
     pub const W_FAULT_INJECTION_ACTIVE: &str = "W_FAULT_INJECTION_ACTIVE";
 
     /// Every warning code defined by the contract.

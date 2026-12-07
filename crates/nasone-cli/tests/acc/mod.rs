@@ -218,13 +218,28 @@ impl Run {
     }
 }
 
+/// The mock's simulation controls (ADR-003 K28, §6.8). A child never
+/// inherits them from the test process (or from whoever ran
+/// `cargo xtask accept`): a test that wants one passes it to that one child
+/// ([`nas_env`], `nas_io`, [`spawn_mcp_env`], `pty::run_nas`).
+pub const MOCK_ENV: [&str; 2] = ["NASONE_MOCK_JOB_SECS", "NASONE_MOCK_FAULT"];
+
+/// Removes [`MOCK_ENV`] from `c`.
+pub fn without_mock_env(c: &mut Command) -> &mut Command {
+    for k in MOCK_ENV {
+        c.env_remove(k);
+    }
+    c
+}
+
 fn command(state: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(nas_exe());
     c.arg("--state-dir")
         .arg(state)
         .args(args)
         .env_remove("NASONE_PROFILE")
-        .env_remove("NASONE_STATE_DIR")
+        .env_remove("NASONE_STATE_DIR");
+    without_mock_env(&mut c)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -250,6 +265,14 @@ pub fn nas(state: &Path, args: &[&str]) -> Run {
 /// Start `nas` without waiting (for concurrency tests).
 pub fn nas_spawn(state: &Path, args: &[&str]) -> Child {
     command(state, args).spawn().expect("spawn nas")
+}
+
+/// [`nas_spawn`] with `env` set for this child only.
+pub fn nas_spawn_env(state: &Path, args: &[&str], env: &[(&str, &str)]) -> Child {
+    command(state, args)
+        .envs(env.iter().copied())
+        .spawn()
+        .expect("spawn nas")
 }
 
 pub fn nas_wait(child: Child) -> Run {
@@ -329,7 +352,8 @@ pub fn mcp_exe() -> &'static Path {
     })
 }
 
-/// `nas` with variables set for this child only (fault injection).
+/// `nas` with variables set for this child only (`NASONE_MOCK_FAULT`,
+/// `NASONE_MOCK_JOB_SECS`).
 pub fn nas_env(state: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
     let mut c = command(state, args);
     c.envs(env.iter().copied());

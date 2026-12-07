@@ -199,7 +199,7 @@ impl Root {
     /// and `blocked`, and share `media` (all created by write-level
     /// capabilities: no approval needed).
     pub fn people(tag: &str) -> Root {
-        let r = Root::v2(tag, &[]);
+        let r = Root::current(tag, &[]);
         let s = r.state();
         user_create(&s, "alice");
         user_create(&s, "bob");

@@ -383,7 +383,11 @@ fn basics(doc: &mut Doc) {
     assert_eq!(r.code, 0, "{}", r.env);
     assert_eq!(r.env["data"]["seed"], json!("home-4bay"), "{}", r.env);
     assert_eq!(r.env["api_version"], json!("nasone/v2-draft"));
-    assert_eq!(root.schema(), 2, "a profile made by `nas init` is v2");
+    assert_eq!(
+        root.schema(),
+        CURRENT_SCHEMA,
+        "a profile made by `nas init` is v3"
+    );
     // The env route reads the same profile.
     assert_eq!(env_only(&["share", "list", "--json"]).code, 0);
     let r = doc.take("nas system info --json").run(&st);
@@ -458,7 +462,7 @@ fn basics(doc: &mut Doc) {
 
 /// "Destructive and admin work: plan, approve, redeem" on a separate mock root.
 fn basics_destructive(doc: &mut Doc) {
-    let root = Root::v2("h23basics-hr", &["media"]);
+    let root = Root::current("h23basics-hr", &["media"]);
     let st = root.state();
     let dry = doc.take("nas share delete media --dry-run --json");
     let redeem = doc.take("nas share delete media --confirm-token <token> --json");
@@ -551,7 +555,7 @@ fn basics_destructive(doc: &mut Doc) {
     }
 }
 
-/// "State v2 and `nas migrate`".
+/// "State versions and `nas migrate`".
 fn basics_migrate(doc: &mut Doc) {
     let root = Root::new("h23basics-mig");
     root.init();
@@ -561,11 +565,11 @@ fn basics_migrate(doc: &mut Doc) {
     let r = m.run(&st);
     assert_eq!(r.code, 0, "{}", r.env);
     assert_example(&want, &r, "nas migrate");
-    // "Running it again on a healthy v2 profile succeeds and changes nothing."
+    // "Running it again on a healthy v3 profile succeeds and changes nothing."
     let before = root.snapshot();
     let again = m.run(&st);
     assert_example(&want, &again, "nas migrate (again)");
-    assert!(root.snapshot() == before, "migrate on v2 wrote");
+    assert!(root.snapshot() == before, "migrate on v3 wrote");
 
     // "On a v1 profile: reads still work; every write and every v2-only
     // query returns E_STATE_VERSION (exit 8), details.direction = older".
@@ -584,7 +588,7 @@ fn basics_migrate(doc: &mut Doc) {
 
 /// "Use from an MCP client".
 fn basics_mcp(doc: &mut Doc) {
-    let root = Root::v2("h23basics-mcp", &["media"]);
+    let root = Root::current("h23basics-mcp", &["media"]);
     let st = root.state();
     let read = doc.take("nas-mcp --state-dir ./nas-state --max-risk read");
     let write = doc.take("nas-mcp --state-dir ./nas-state --max-risk write");
@@ -597,7 +601,7 @@ fn basics_mcp(doc: &mut Doc) {
         (
             &read,
             "read",
-            11,
+            20,
             &[
                 "system.info",
                 "share.list",
@@ -610,29 +614,43 @@ fn basics_mcp(doc: &mut Doc) {
                 "share.permission.effective",
                 "audit.verify",
                 "doctor.run",
+                // ADR-003 §8, M3-1: the storage queries and the Job queries.
+                "storage.disk.list",
+                "storage.disk.get",
+                "storage.smart.get",
+                "storage.pool.list",
+                "storage.pool.get",
+                "storage.volume.list",
+                "storage.volume.get",
+                "job.list",
+                "job.get",
             ][..],
         ),
         (
             &write,
             "write",
-            15,
+            27,
             &[
                 "share.create",
                 "share.update",
                 "user.create",
                 "group.create",
+                // ADR-003 §8, M3-1.
+                "storage.smart.test",
+                "job.settle",
+                "job.cancel",
             ],
         ),
         (
             &destructive,
             "destructive",
-            17,
+            29,
             &["share.delete", "user.delete"],
         ),
         (
             &admin,
             "admin",
-            21,
+            33,
             &[
                 "group.delete",
                 "group.member.add",
@@ -761,16 +779,18 @@ fn shares(doc: &mut Doc) {
     let create = r#"nas share create media --volume volume1 --description "Family photos" --json"#;
     let r = doc.take(create).run(&st);
     assert_eq!(r.code, 0, "{}", r.env);
+    // uid 10: the v3 `home-4bay` seed gives uids 4..=9 to its disks, pool and
+    // volume (ADR-003 §4.4; §8 allows the seed content as a difference).
     assert_eq!(
         r.env["data"],
-        json!({"name": "media", "volume": "volume1", "description": "Family photos", "uid": 4}),
+        json!({"name": "media", "volume": "volume1", "description": "Family photos", "uid": 10}),
         "{}",
         r.env
     );
     assert_eq!(revision(&r), rev0 + 1);
     let r = doc.take("nas share get media --json").run(&st);
     assert_eq!(r.code, 0, "{}", r.env);
-    assert_eq!(r.env["data"]["share"]["uid"], json!(4));
+    assert_eq!(r.env["data"]["share"]["uid"], json!(10));
     assert_eq!(
         r.env["data"]["permissions"],
         json!({"deny": 0, "ro": 0, "rw": 0}),
@@ -883,7 +903,7 @@ fn shares_delete(doc: &mut Doc) {
     let redeem_again = doc.take("nas share delete media --confirm-token <token> --json");
     let get = doc.take("nas share get media --json");
     let verify = doc.take("nas audit verify --json");
-    let ok_json = doc.json_example(r#""data":{"name":"media","uid":4}"#);
+    let ok_json = doc.json_example(r#""data":{"name":"media","uid":10}"#);
 
     let r = dry.run(&st);
     assert_eq!(r.code, 0, "{}", r.env);
@@ -949,7 +969,7 @@ fn shares_delete(doc: &mut Doc) {
 
 /// "Stale and invalid plans", with the skill's own real example.
 fn shares_stale(doc: &mut Doc) {
-    let root = Root::v2("h23shares-stale", &["media"]);
+    let root = Root::current("h23shares-stale", &["media"]);
     let st = root.state();
     let want = doc.json_example(r#""E_PLAN_STALE""#);
     let tok = cmd(&["share", "delete", "media"]).issue(&st);
@@ -978,7 +998,7 @@ fn shares_stale(doc: &mut Doc) {
 
 /// The MCP section of nasone-shares.
 fn shares_mcp(doc: &mut Doc) {
-    let root = Root::v2("h23shares-mcp", &["media"]);
+    let root = Root::current("h23shares-mcp", &["media"]);
     let st = root.state();
     let line = doc.take("nas-mcp --state-dir ./nas-state --max-risk destructive");
     let mut p = line.spawn_mcp(&st);
@@ -1049,7 +1069,7 @@ fn up_default_profile(doc: &mut Doc) {
 /// admin mock root in the order the skill's numbers (uids, revisions) assume.
 #[allow(clippy::too_many_lines)]
 fn up_walkthrough(doc: &mut Doc) {
-    let root = Root::v2("h23up", &[]);
+    let root = Root::current("h23up", &[]);
     let st = root.state();
     let set_args = |share: &str, kind: &str, who: &str, access: &str| -> Vec<String> {
         [
@@ -1141,7 +1161,7 @@ fn up_walkthrough(doc: &mut Doc) {
         .take("nas user create alice --description Alice --json")
         .run(&st);
     assert_eq!(r.code, 0, "{}", r.env);
-    assert_eq!(r.env["data"]["uid"], json!(4), "{}", r.env);
+    assert_eq!(r.env["data"]["uid"], json!(10), "{}", r.env);
     assert_eq!(r.env["data"]["password_set"], json!(false), "{}", r.env);
     assert_eq!(revision(&r), 1, "meta.revision goes from 0 to 1");
     let r = doc.take("nas user create alice --json").run(&st);
@@ -1153,13 +1173,13 @@ fn up_walkthrough(doc: &mut Doc) {
         .take("nas group create editors --description Editors --json")
         .run(&st);
     assert_eq!(r.code, 0, "{}", r.env);
-    assert_eq!(r.env["data"]["uid"], json!(5), "{}", r.env);
+    assert_eq!(r.env["data"]["uid"], json!(11), "{}", r.env);
     assert_eq!(r.env["data"]["members"], json!([]), "{}", r.env);
     share_create(&st, "media");
     let r = doc.take("nas share permission get media --json").run(&st);
     assert_eq!(r.code, 0, "{}", r.env);
     assert_eq!(r.env["data"]["permissions"], json!([]), "{}", r.env);
-    assert_eq!(r.env["data"]["share_uid"], json!(6), "{}", r.env);
+    assert_eq!(r.env["data"]["share_uid"], json!(12), "{}", r.env);
     let r = doc
         .take("nas share permission effective media --user alice --json")
         .run(&st);
@@ -1183,7 +1203,7 @@ fn up_walkthrough(doc: &mut Doc) {
     assert_eq!(
         r.env["data"],
         json!({"access": "rw", "name": "media", "principal": "alice",
-               "principal_kind": "user", "principal_uid": 4, "share_uid": 6}),
+               "principal_kind": "user", "principal_uid": 10, "share_uid": 12}),
         "{}",
         r.env
     );
@@ -1237,7 +1257,7 @@ fn up_walkthrough(doc: &mut Doc) {
     let r = add.with_token(&st, &tok);
     assert_eq!(r.code, 0, "{}", r.env);
     assert_example(&add_ok, &r, "group member add");
-    assert_eq!(group_members(&st, "editors"), vec![4]);
+    assert_eq!(group_members(&st, "editors"), vec![10]);
     add.with_token(&st, &tok)
         .assert_refused("E_PLAN_INVALID", "replayed");
     // Already a member: a no-change plan that still needs approval and
@@ -1435,7 +1455,7 @@ fn up_walkthrough(doc: &mut Doc) {
 /// mock root.
 fn up_passwords(doc: &mut Doc) {
     const SECRET: &str = "H23-dummy-Pass-7f3a";
-    let root = Root::v2("h23up-pw", &[]);
+    let root = Root::current("h23up-pw", &[]);
     let st = root.state();
     user_create(&st, "alice");
     let input = format!("{SECRET}\n");
@@ -1528,7 +1548,7 @@ fn up_passwords(doc: &mut Doc) {
 
 /// The MCP section and the MCP membership example.
 fn up_mcp(doc: &mut Doc) {
-    let root = Root::v2("h23up-mcp", &[]);
+    let root = Root::current("h23up-mcp", &[]);
     let st = root.state();
     user_create(&st, "alice");
     group_create(&st, "editors");
@@ -1536,7 +1556,7 @@ fn up_mcp(doc: &mut Doc) {
     for (ceiling, count, adds) in [
         (
             "read",
-            11,
+            20,
             &[
                 "nas_user_list",
                 "nas_user_get",
@@ -1546,11 +1566,12 @@ fn up_mcp(doc: &mut Doc) {
                 "nas_share_permission_effective",
             ][..],
         ),
-        ("write", 15, &["nas_user_create", "nas_group_create"]),
-        ("destructive", 17, &["nas_user_delete"]),
+        // ADR-003 §8, M3-1 counts (batch 2: 11 / 15 / 17 / 21).
+        ("write", 27, &["nas_user_create", "nas_group_create"]),
+        ("destructive", 29, &["nas_user_delete"]),
         (
             "admin",
-            21,
+            33,
             &[
                 "nas_group_delete",
                 "nas_group_member_add",

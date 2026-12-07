@@ -203,8 +203,8 @@ fn tree_from_registry() {
     assert_eq!(
         top,
         [
-            "approve", "audit", "doctor", "help", "init", "key", "migrate", "share", "system",
-            "version"
+            "approve", "audit", "doctor", "help", "init", "job", "key", "migrate", "share",
+            "system", "version"
         ]
     );
     let share = cmd.find_subcommand("share").expect("share");
@@ -233,7 +233,7 @@ fn empty_registry_still_has_builtins() {
     assert_eq!(
         top,
         [
-            "approve", "audit", "doctor", "help", "init", "key", "migrate", "version"
+            "approve", "audit", "doctor", "help", "init", "job", "key", "migrate", "version"
         ]
     );
     let audit = cmd.find_subcommand("audit").expect("audit");

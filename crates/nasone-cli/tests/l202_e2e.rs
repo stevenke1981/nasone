@@ -44,6 +44,8 @@ fn nas(state: &Path, args: &[&str]) -> Run {
         .args(args)
         .env("NASONE_STATE_DIR", state)
         .env_remove("NASONE_PROFILE")
+        .env_remove("NASONE_MOCK_JOB_SECS")
+        .env_remove("NASONE_MOCK_FAULT")
         .stdin(Stdio::null())
         .output()
         .expect("spawn nas");
@@ -111,7 +113,25 @@ fn terminal_commands_refuse_without_a_terminal_and_write_nothing() {
     assert_eq!(snapshot(&s), before, "nothing written");
 }
 
-/// A v2 profile created directly through the mock's C2-01 entry point.
+/// A profile of the current schema (v3 since ADR-003 §4.4), as `nas init`
+/// creates it.
+fn init_current(state: &Path) {
+    let r = nas(state, &["init", "--seed", "home-4bay"]);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(schema(state), 3);
+}
+
+fn schema(state: &Path) -> u64 {
+    let doc: Value = serde_json::from_slice(
+        &std::fs::read(state.join("profiles/default/state.json")).expect("state.json"),
+    )
+    .expect("state JSON");
+    doc["schema_version"].as_u64().expect("schema_version")
+}
+
+/// A real, unmigrated v2 profile created through the mock's v2 entry point
+/// (the batch-2 writer; `cargo xtask accept` also builds v2 profiles with
+/// the batch-2 `nas`).
 fn init_v2(state: &Path) {
     nasone_backend_mock::MockBackend::new(state, "default")
         .expect("mock")
@@ -147,17 +167,23 @@ fn migrate_upgrades_a_v1_profile_with_the_cli_request_identity() {
     let r = nas(&s, &["migrate"]);
     assert_eq!(r.code, 0, "{}", r.env);
     assert_eq!(r.env["capability"], "cli.migrate");
-    assert_eq!(r.env["data"]["schema_version"], 2);
+    // ADR-003 §5.2: v1→v2→v3 in one call, each step with its own line.
+    assert_eq!(r.env["data"]["schema_version"], 3);
     let dir = s.join("profiles").join("default");
     assert!(
         dir.join("token.key").is_file(),
         "first migrate creates the key"
     );
     let lines = audit_lines(&s);
-    let start = lines.last().expect("chain_start");
+    let [.., start, step] = &lines[..] else {
+        panic!("chain_start and migrate: {lines:?}");
+    };
     assert_eq!(start["kind"], "chain_start", "{start}");
-    assert_eq!(start["request_id"], r.env["request_id"], "{start}");
-    assert_eq!(start["actor"]["via"], "cli", "{start}");
+    assert_eq!(step["kind"], "migrate", "{step}");
+    for line in [start, step] {
+        assert_eq!(line["request_id"], r.env["request_id"], "{line}");
+        assert_eq!(line["actor"]["via"], "cli", "{line}");
+    }
     let after = snapshot(&s);
     // Re-running a complete migration changes nothing.
     let r = nas(&s, &["migrate"]);
@@ -170,10 +196,10 @@ fn migrate_upgrades_a_v1_profile_with_the_cli_request_identity() {
 }
 
 #[test]
-fn maintenance_commands_on_a_v2_profile() {
+fn maintenance_commands_on_a_current_profile() {
     let t = Tmp::new("maint");
     let s = t.state();
-    init_v2(&s);
+    init_current(&s);
     let lines = audit_lines(&s);
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["kind"], "chain_start");
@@ -183,7 +209,7 @@ fn maintenance_commands_on_a_v2_profile() {
     assert_eq!(
         snapshot(&s),
         before,
-        "migrating a healthy v2 profile writes nothing"
+        "migrating a healthy current profile writes nothing"
     );
     let r = nas(&s, &["audit", "verify"]);
     assert_eq!(r.code, 0, "{}", r.env);
@@ -201,6 +227,45 @@ fn maintenance_commands_on_a_v2_profile() {
     assert_eq!(r.env["data"]["repaired"], false);
     assert_eq!(r.env["data"]["appended_bytes"], 0);
     assert_eq!(snapshot(&s), before);
+}
+
+/// ADR-003 §5.1 on an unmigrated v2 profile: `audit verify` reads as before,
+/// `audit repair` is `older` and writes nothing, `nas migrate` takes the one
+/// v2→v3 step (revision + 1, one `migrate` line) and a re-run is a no-op.
+#[test]
+fn maintenance_commands_on_an_unmigrated_v2_profile() {
+    let t = Tmp::new("maint2");
+    let s = t.state();
+    init_v2(&s);
+    assert_eq!(schema(&s), 2);
+    let before = snapshot(&s);
+    let r = nas(&s, &["audit", "verify"]);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(r.env["data"]["status"], "complete");
+    let r = nas(&s, &["audit", "repair"]);
+    assert_eq!((r.code, code(&r)), (8, "E_STATE_VERSION"), "{}", r.env);
+    assert_eq!(r.env["error"]["details"]["direction"], "older");
+    let r = nas(&s, &["init", "--seed", "empty"]);
+    assert_ne!(r.code, 0, "{}", r.env);
+    assert_eq!(snapshot(&s), before, "nothing written on v2");
+
+    let r = nas(&s, &["migrate"]);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(r.env["data"]["schema_version"], 3);
+    assert_eq!(r.env["data"]["revision"], 1, "v2→v3 adds one revision");
+    assert_eq!(schema(&s), 3);
+    let lines = audit_lines(&s);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[1]["kind"], "migrate", "{}", lines[1]);
+    assert_eq!(lines[1]["from"], 2);
+    assert_eq!(lines[1]["to"], 3);
+    let after = snapshot(&s);
+    let r = nas(&s, &["migrate"]);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(snapshot(&s), after, "a second migrate writes nothing");
+    let r = nas(&s, &["audit", "verify"]);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(r.env["data"]["status"], "complete");
 }
 
 #[test]
@@ -223,7 +288,7 @@ fn audit_verify_exits_7_on_a_broken_mock_chain() {
 fn audit_repair_on_the_mock() {
     let t = Tmp::new("repair");
     let s = t.state();
-    init_v2(&s);
+    init_current(&s);
     let before = snapshot(&s);
     let r = nas(&s, &["audit", "repair"]);
     assert_eq!(r.code, 0, "{}", r.env);
@@ -254,7 +319,7 @@ fn help_text_names_the_new_commands() {
 fn share_delete_without_a_terminal_needs_token_and_approval() {
     let t = Tmp::new("delete");
     let s = t.state();
-    init_v2(&s);
+    init_current(&s);
     // `share.delete` is destructive: above the default `max_risk = "write"`.
     std::fs::write(
         s.join("config.toml"),

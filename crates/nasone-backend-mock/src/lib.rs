@@ -2,19 +2,23 @@
 
 mod fault;
 mod files;
+mod job_txn;
 mod state;
 mod transaction;
 mod txn;
 mod view;
 
 #[cfg(all(test, windows))]
+mod job_tests;
+#[cfg(all(test, windows))]
 mod transaction_tests;
 
 use std::path::{Path, PathBuf};
 
 use nasone_core::backend::{
-    AuditReanchor, AuditRepair, Backend, BackendInfo, Refusal, RefusalOutcome, StateProbe,
-    V2WriteAttempt, V2WriteOutcome, View, WriteAttempt, WriteError, WriteOutcome,
+    AuditReanchor, AuditReanchorPreview, AuditRepair, Backend, BackendInfo, MigrationError,
+    Refusal, RefusalOutcome, StateProbe, V2WriteAttempt, V2WriteOutcome, V3WriteAttempt,
+    V3WriteOutcome, View, WriteAttempt, WriteError, WriteOutcome, require_v3,
     v1_migration_required,
 };
 use nasone_core::domain::{Revision, name_key};
@@ -26,8 +30,8 @@ use serde_json::{Map, Value, json};
 
 use self::fault::Faults;
 use self::files::{FileKind, LockMode, STATE_FILE, acquire_lock, open_lock, path_metadata};
-use self::state::{LoadError, ProfileState, State};
-use self::view::{LockedProfile, V2View};
+use self::state::{ChainedSchema, LoadError, ProfileState, State};
+use self::view::{ChainedView, LockedProfile};
 
 /// A mock backend using an explicit state root and one case-insensitive profile.
 ///
@@ -76,6 +80,18 @@ impl MockBackend {
             "group.member.remove",
             "doctor.run",
             "audit.verify",
+            "job.cancel",
+            "job.get",
+            "job.list",
+            "job.settle",
+            "storage.disk.get",
+            "storage.disk.list",
+            "storage.pool.get",
+            "storage.pool.list",
+            "storage.smart.get",
+            "storage.smart.test",
+            "storage.volume.get",
+            "storage.volume.list",
         ],
     };
 
@@ -113,18 +129,29 @@ impl MockBackend {
         risk: Risk,
         input: Value,
     ) -> Result<Map<String, Value>, WriteError> {
+        self.maintenance_record_at(capability, risk, input, SystemClock.now_unix_ms())
+            .map_err(WriteError::Uncommitted)
+    }
+
+    fn maintenance_record_at(
+        &self,
+        capability: &str,
+        risk: Risk,
+        input: Value,
+        now_ms: u64,
+    ) -> Result<Map<String, Value>, NasError> {
         let fallback;
         let request = if let Some(request) = &self.maintenance_request {
             request
         } else {
             fallback = MaintenanceRequest {
-                request_id: token::new_nonce().map_err(WriteError::Uncommitted)?,
+                request_id: token::new_nonce()?,
                 actor: Actor::new(ActorKind::Agent, "mock-backend", Via::Cli),
             };
             &fallback
         };
         Ok(AuditEntry {
-            unix_ms: SystemClock.now_unix_ms(),
+            unix_ms: now_ms,
             request_id: &request.request_id,
             actor: &request.actor,
             profile: &self.profile,
@@ -135,6 +162,30 @@ impl MockBackend {
             revision: 0,
         }
         .to_record())
+    }
+
+    /// Reads the current on-disk schema under the existing shared profile lock.
+    pub fn read_consistent(
+        &self,
+        f: &mut dyn FnMut(&dyn View) -> Result<(), NasError>,
+    ) -> Result<(), NasError> {
+        self.read_locked_impl(ReadSchema::Any, f)
+    }
+
+    /// Records an eligible refusal only for an existing valid v3 chain.
+    pub fn append_refusal_v3(&self, refusal: &Refusal) -> RefusalOutcome {
+        self.record_refusal(ChainedSchema::V3, refusal)
+    }
+
+    /// Replays only audit bytes already committed by a v3 profile.
+    pub fn repair_audit_v3(&self) -> Result<AuditRepair, WriteError> {
+        self.repair(ChainedSchema::V3)
+    }
+
+    /// Rotates a protected key after requiring v3 inside the exclusive lock.
+    pub fn rotate_key_v3(&self) -> Result<Revision, WriteError> {
+        let record = self.maintenance_record("cli.key.rotate", Risk::Admin, json!({}))?;
+        files::rotate_key_for_schema(&self.profile_dir, ChainedSchema::V3, record, self.faults)
     }
 
     fn load_state(&self) -> Result<ProfileState, LoadError> {
@@ -215,6 +266,20 @@ impl Backend for MockBackend {
         files::init_v2(&self.profile_dir, seed, record, self.faults)
     }
 
+    fn init_v3(&self, seed: &str) -> Result<Revision, WriteError> {
+        let record = self.maintenance_record("cli.init", Risk::Write, json!({"seed": seed}))?;
+        files::init_v3(&self.profile_dir, seed, record, self.faults)
+    }
+
+    fn migrate_v3(&self) -> Result<Revision, MigrationError> {
+        files::migrate_v3(
+            &self.profile_dir,
+            |now_ms| self.maintenance_record_at("cli.migrate", Risk::Write, json!({}), now_ms),
+            self.faults,
+            &SystemClock,
+        )
+    }
+
     fn migrate(&self) -> Result<Revision, WriteError> {
         let record = self.maintenance_record("cli.migrate", Risk::Write, json!({}))?;
         files::migrate_v2(&self.profile_dir, record, self.faults)
@@ -228,7 +293,8 @@ impl Backend for MockBackend {
     fn read(&self, f: &mut dyn FnMut(&dyn View) -> Result<(), NasError>) -> Result<(), NasError> {
         match self.load_state().map_err(LoadError::into_error)? {
             ProfileState::V1(state) => f(&state),
-            ProfileState::V2(state) => f(&V2View::new(state.as_ref(), None)),
+            ProfileState::V2(state) => f(&ChainedView::new(state.as_ref(), None)),
+            ProfileState::V3(state) => f(&ChainedView::new(state.as_ref(), None)),
         }
     }
 
@@ -236,41 +302,76 @@ impl Backend for MockBackend {
         &self,
         f: &mut dyn FnMut(&dyn View) -> Result<(), NasError>,
     ) -> Result<(), NasError> {
-        let _lock = files::lock_existing(&self.profile_dir, LockMode::Shared, self.faults)?;
+        self.read_locked_impl(ReadSchema::Chained, f)
+    }
 
-        match ProfileState::load(&self.profile_dir.join(STATE_FILE))
-            .map_err(LoadError::into_error)?
-        {
-            ProfileState::V1(_) => Err(v1_migration_required()),
-            ProfileState::V2(state) => f(&V2View::new(
-                state.as_ref(),
-                Some(LockedProfile {
-                    path: &self.profile_dir,
-                    faults: self.faults,
-                    audit: None,
-                }),
-            )),
-        }
+    fn read_v3(
+        &self,
+        f: &mut dyn FnMut(&dyn View) -> Result<(), NasError>,
+    ) -> Result<(), NasError> {
+        self.read_locked_impl(ReadSchema::V3, f)
     }
 
     fn write_v2(&self, attempt: V2WriteAttempt<'_>) -> Result<V2WriteOutcome, WriteError> {
-        self.execute_v2(attempt)
+        self.execute_chained(ChainedSchema::V2, attempt)
+    }
+
+    fn write_v3(&self, attempt: V3WriteAttempt<'_>) -> Result<V3WriteOutcome, WriteError> {
+        self.execute_chained(ChainedSchema::V3, attempt)
     }
 
     fn append_refusal(&self, refusal: &Refusal) -> RefusalOutcome {
-        self.record_refusal(refusal)
+        self.append_refusal_v3(refusal)
     }
 
     fn repair_audit(&self) -> Result<AuditRepair, WriteError> {
-        self.repair()
+        self.repair(ChainedSchema::V2)
     }
 
     fn reanchor_audit(&self) -> Result<AuditReanchor, WriteError> {
-        self.reanchor()
+        self.reanchor(None)
+    }
+
+    fn reanchor_audit_checked(
+        &self,
+        preview: &AuditReanchorPreview,
+    ) -> Result<AuditReanchor, WriteError> {
+        self.reanchor(Some(preview))
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadSchema {
+    Any,
+    Chained,
+    V3,
+}
+
 impl MockBackend {
+    fn read_locked_impl(
+        &self,
+        schema: ReadSchema,
+        f: &mut dyn FnMut(&dyn View) -> Result<(), NasError>,
+    ) -> Result<(), NasError> {
+        let _lock = files::lock_existing(&self.profile_dir, LockMode::Shared, self.faults)?;
+        let locked = Some(LockedProfile {
+            path: &self.profile_dir,
+            faults: self.faults,
+            audit: None,
+        });
+        let state = ProfileState::load(&self.profile_dir.join(STATE_FILE))
+            .map_err(LoadError::into_error)?;
+        if schema == ReadSchema::V3 {
+            require_v3(state.schema_version())?;
+        }
+        match state {
+            ProfileState::V1(state) if schema == ReadSchema::Any => f(&state),
+            ProfileState::V1(_) => Err(v1_migration_required()),
+            ProfileState::V2(state) => f(&ChainedView::new(state.as_ref(), locked)),
+            ProfileState::V3(state) => f(&ChainedView::new(state.as_ref(), locked)),
+        }
+    }
+
     fn init_with_state_write(
         &self,
         seed: &str,

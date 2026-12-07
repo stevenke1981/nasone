@@ -9,7 +9,9 @@
 #[path = "../../../nasone-core/tests/support/mem_v2.rs"]
 pub mod mem_v2;
 
+use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nasone_cli::Compose;
@@ -17,8 +19,10 @@ use nasone_cli::compose::{
     Maintenance, MaintenanceRequest, ReanchorOutcome, RegistryEnv, RepairOutcome,
 };
 use nasone_core::audit::{self, Anchor};
-use nasone_core::backend::{Backend, BackendInfo, Txn, View, WriteError};
-use nasone_core::canon;
+use nasone_core::backend::{
+    AuditReanchorPreview, Backend, BackendInfo, MigrationError, Txn, View, WriteError,
+};
+use nasone_core::canon::{self, Basis};
 use nasone_core::domain::{Name, Revision, ShareV2};
 use nasone_core::envelope::{DataLoss, Plan, PlanStep, ResourceRef};
 use nasone_core::error::NasError;
@@ -39,6 +43,15 @@ pub const V2_SUPPORTED: &[&str] = &[
     "account.password.set",
     "share.permission.set",
     "audit.verify",
+];
+
+pub const V2_SUPPORTED_WIPE: &[&str] = &[
+    "share.list",
+    "share.delete",
+    "account.password.set",
+    "share.permission.set",
+    "audit.verify",
+    "storage.fixture.wipe",
 ];
 
 const fn spec(
@@ -126,6 +139,68 @@ impl WriteCapability for ShareDelete {
             reversible: false,
             fingerprint: canon::fingerprint("share.delete", &json!(share), &json!(acl))
                 .unwrap_or_default(),
+        })
+    }
+    fn apply(&self, _: &Ctx<'_>, txn: &mut dyn Txn, i: NameInput) -> Result<Deleted, NasError> {
+        let share = find(&*txn, &i.name)?;
+        txn.delete_share(share.uid)?;
+        Ok(Deleted {
+            deleted: share.name.to_string(),
+            uid: share.uid,
+        })
+    }
+}
+
+/// Fact keys of [`StorageWipe`].
+pub const WIPE_KEYS: &[&str] = &["target.name", "dependents.shares.name", "semantics.note"];
+
+/// What `storage.fixture.wipe` says it means: contains a control sequence
+/// and a line break that a terminal must not interpret.
+pub const WIPE_NOTE: &str = "all data on the share is lost\u{1b}[2J\nsecond line";
+
+/// A destructive capability with a plan basis (the shape of the ADR-003 §7
+/// storage capabilities; not registered in the product): its `summary.facts`
+/// list the target, then every share (a list that can be made long), then
+/// its meaning. Deletes the named share.
+pub struct StorageWipe;
+impl WriteCapability for StorageWipe {
+    type Input = NameInput;
+    type Output = Deleted;
+    const SPEC: CapabilitySpec = spec(
+        "storage.fixture.wipe",
+        Risk::Destructive,
+        NAME_ARGS,
+        &["name"],
+    );
+    const FACT_KEYS: &'static [&'static str] = WIPE_KEYS;
+    fn plan(&self, _: &Ctx<'_>, view: &dyn View, i: &NameInput) -> Result<Plan, NasError> {
+        let share = find(view, &i.name)?;
+        Ok(Plan {
+            steps: vec![PlanStep {
+                action: "delete".into(),
+                target: ResourceRef::new("share", share.name.as_str()),
+                description: format!("wipe share {}", share.name),
+            }],
+            affected: vec![ResourceRef::new("share", share.name.as_str())],
+            data_loss: DataLoss::Certain,
+            reversible: false,
+            // Core seals the basis; a capability never sets it.
+            fingerprint: String::new(),
+        })
+    }
+    fn basis(&self, _: &Ctx<'_>, view: &dyn View, i: &NameInput) -> Result<Basis, NasError> {
+        let share = find(view, &i.name)?;
+        let shares: Vec<_> = view
+            .shares_v2()?
+            .iter()
+            .map(|s| json!({"uid": s.uid, "name": s.name.as_str()}))
+            .collect();
+        let mut dependents = serde_json::Map::new();
+        dependents.insert("shares".into(), json!(shares));
+        Ok(Basis {
+            target: json!({"uid": share.uid, "name": share.name.as_str()}),
+            dependents,
+            semantics: json!({"note": WIPE_NOTE}),
         })
     }
     fn apply(&self, _: &Ctx<'_>, txn: &mut dyn Txn, i: NameInput) -> Result<Deleted, NasError> {
@@ -282,8 +357,11 @@ impl WriteCapability for PermissionSetCap {
 }
 
 /// Registry of the v2 composition (plus `audit.verify` from the doctor).
-pub fn v2_registry(env: Option<&RegistryEnv>) -> Registry {
+pub fn v2_registry(env: Option<&RegistryEnv>, wipe: bool) -> Registry {
     let mut r = Registry::new();
+    if wipe {
+        r.register_write(StorageWipe).expect("storage.fixture.wipe");
+    }
     r.register_read(ShareList).expect("share.list");
     r.register_write(ShareDelete).expect("share.delete");
     r.register_write(AccountPasswordSet)
@@ -309,6 +387,16 @@ pub struct FakeMaint {
     /// If set, `reanchor_audit` appends a `reanchor` line carrying this
     /// `break` (what the backend re-verified and recorded).
     pub reanchor_break: Mutex<Option<serde_json::Value>>,
+    /// Scripted answers of `migrate_v3`, in order; with none left the entry
+    /// point is unsupported (a backend without the v3 contract).
+    pub v3: Mutex<VecDeque<Result<Revision, MigrationError>>>,
+    /// Scripted answers of `init_v3`; none left is unsupported.
+    pub init_v3: Mutex<VecDeque<Result<Revision, WriteError>>>,
+    /// Whether `reanchor_audit_checked` is supported (records the preview
+    /// and does what `reanchor_audit` does).
+    pub checked: AtomicBool,
+    /// Previews passed to `reanchor_audit_checked`.
+    pub previews: Mutex<Vec<AuditReanchorPreview>>,
 }
 
 impl FakeMaint {
@@ -318,6 +406,10 @@ impl FakeMaint {
             calls: Mutex::new(Vec::new()),
             fail_next: Mutex::new(None),
             reanchor_break: Mutex::new(None),
+            v3: Mutex::new(VecDeque::new()),
+            init_v3: Mutex::new(VecDeque::new()),
+            checked: AtomicBool::new(false),
+            previews: Mutex::new(Vec::new()),
         }
     }
 
@@ -367,6 +459,45 @@ impl Maintenance for Handle {
         Err(WriteError::Uncommitted(NasError::already_exists(
             "state already exists",
         )))
+    }
+
+    fn init_v3(&self, _seed: &str) -> Result<Revision, WriteError> {
+        match self.0.init_v3.lock().unwrap().pop_front() {
+            Some(answer) => {
+                self.0
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .push(("init_v3".to_owned(), self.1.clone()));
+                answer
+            }
+            None => Err(WriteError::Uncommitted(NasError::unsupported("no v3"))),
+        }
+    }
+
+    fn migrate_v3(&self) -> Result<Revision, MigrationError> {
+        match self.0.v3.lock().unwrap().pop_front() {
+            Some(answer) => {
+                self.0
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .push(("migrate_v3".to_owned(), self.1.clone()));
+                answer
+            }
+            None => Err(MigrationError::Uncommitted(NasError::unsupported("no v3"))),
+        }
+    }
+
+    fn reanchor_audit_checked(
+        &self,
+        preview: &AuditReanchorPreview,
+    ) -> Result<ReanchorOutcome, WriteError> {
+        if !self.0.checked.load(Ordering::SeqCst) {
+            return Err(WriteError::Uncommitted(NasError::unsupported("no v3")));
+        }
+        self.0.previews.lock().unwrap().push(preview.clone());
+        self.reanchor_audit()
     }
 
     fn migrate(&self) -> Result<Revision, WriteError> {
@@ -419,6 +550,8 @@ impl Maintenance for Handle {
 pub struct V2Compose {
     pub mem: Arc<MemV2>,
     pub maint: Arc<FakeMaint>,
+    /// Also register the `storage.fixture.wipe` capability with a basis.
+    pub wipe: bool,
 }
 
 impl Compose for V2Compose {
@@ -426,7 +559,7 @@ impl Compose for V2Compose {
         self.mem.info()
     }
     fn registry(&self, env: Option<&RegistryEnv>) -> Result<Registry, NasError> {
-        Ok(v2_registry(env))
+        Ok(v2_registry(env, self.wipe))
     }
     fn backend(&self, _state_dir: &Path, _profile: &str) -> Result<Arc<dyn Backend>, NasError> {
         Ok(self.mem.clone())
@@ -446,7 +579,23 @@ pub fn world() -> V2Compose {
     let mem = Arc::new(MemV2::new(V2_SUPPORTED));
     mem.seed_share("media", Vec::new());
     let maint = Arc::new(FakeMaint::new(mem.clone()));
-    V2Compose { mem, maint }
+    V2Compose {
+        mem,
+        maint,
+        wipe: false,
+    }
+}
+
+/// [`world`] with `storage.fixture.wipe` registered (and supported).
+pub fn world_with_wipe() -> V2Compose {
+    let mem = Arc::new(MemV2::new(V2_SUPPORTED_WIPE));
+    mem.seed_share("media", Vec::new());
+    let maint = Arc::new(FakeMaint::new(mem.clone()));
+    V2Compose {
+        mem,
+        maint,
+        wipe: true,
+    }
 }
 
 /// `config.toml` that lets the default profile run admin capabilities.

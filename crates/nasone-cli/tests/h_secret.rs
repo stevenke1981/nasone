@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 const CAP: &str = "user.password.set";
 
 fn root() -> Root {
-    let r = Root::v2("h16", &[]);
+    let r = Root::current("h16", &[]);
     user_create(&r.state(), "alice");
     r
 }

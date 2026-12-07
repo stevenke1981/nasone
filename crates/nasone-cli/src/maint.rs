@@ -19,8 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use nasone_core::audit::{self, Anchor, VerifyReport, VerifyStatus};
 use nasone_core::backend::{
-    ApprovalRecord, Backend, CommitKind, Txn, V2WriteAttempt, V2WriteDecision, V2WriteOutcome,
-    View, WriteError,
+    ApprovalRecord, AuditReanchorPreview, Backend, CommitKind, MigrationError, Txn, V2WriteAttempt,
+    V2WriteDecision, V2WriteOutcome, View, WriteError,
 };
 use nasone_core::envelope::Envelope;
 use nasone_core::error::{ErrorCode, NasError, reason};
@@ -55,7 +55,7 @@ pub const CAP_AUDIT_REANCHOR: &str = "cli.audit.reanchor";
 
 /// Rejects the global flags a built-in does not take, resolves the profile
 /// and requires a writable, valid configuration (like `nas init`).
-fn prepare(
+pub(crate) fn prepare(
     s: &mut Session<'_, '_>,
     cap: &str,
     command: &str,
@@ -287,13 +287,33 @@ fn check_token(
     Ok((payload, now, existing))
 }
 
+/// Whether `backend` has the v3 write contract, judged on a preview under
+/// the exclusive lock (ADR-003 §5.1). `Ok(false)`: the backend has no v3
+/// contract at all (it is a v2 backend: use `write_v2`). A v3-capable backend
+/// refusing an older state answers `E_STATE_VERSION` (`older`), which is the
+/// error to return; nothing is written either way.
+fn writes_v3(backend: &dyn Backend) -> Result<bool, NasError> {
+    let invoked = std::cell::Cell::new(false);
+    let outcome = backend.write_v3(V2WriteAttempt::DryRun(&mut |_: &dyn View| {
+        invoked.set(true);
+        Ok(())
+    }));
+    match outcome {
+        Ok(_) => Ok(true),
+        Err(WriteError::Uncommitted(e)) if !invoked.get() && e.code == ErrorCode::Unsupported => {
+            Ok(false)
+        }
+        Err(WriteError::Uncommitted(e) | WriteError::Committed { source: e, .. }) => Err(e),
+    }
+}
+
 fn approval_data(
     payload: &TokenPayload,
     profile: &str,
     record: &ApprovalRecord,
     already: bool,
 ) -> Json {
-    obj([
+    let mut data = obj([
         ("approved", Json::from(true)),
         ("already_approved", Json::from(already)),
         ("capability", Json::from(payload.cap.as_str())),
@@ -323,7 +343,17 @@ fn approval_data(
             "expires_at",
             Json::from(format_rfc3339_ms(record.exp.saturating_mul(1000))),
         ),
-    ])
+    ]);
+    // The facts of the verified token, in order (ADR-003 §7.2); absent for
+    // a capability without a basis, like in its token.
+    if !payload.summary.facts.is_empty() {
+        crate::json::insert(
+            &mut data,
+            "facts",
+            serde_json::to_value(&payload.summary.facts).unwrap_or(Value::Null),
+        );
+    }
+    data
 }
 
 /// `nas approve <token>` (ADR-002 §4.5(b)).
@@ -354,6 +384,9 @@ fn approve_inner(
     let registry = s.rt.compose.registry(Some(&env))?;
     let supported = backend.info().supported;
     let profile_name = resolved.profile.name.clone();
+    // ADR-003 §5.1: `nas approve` writes the approval line, so a v1/v2
+    // state is `older` before anything is shown or asked.
+    let v3 = writes_v3(&*backend)?;
 
     // 1. Verify and show (shared lock snapshot, no write).
     let mut found = None;
@@ -411,7 +444,7 @@ fn approve_inner(
     let approved_by = os_user_from_env();
     let actor = s.actor();
     let mut result: Option<(TokenPayload, ApprovalRecord, bool)> = None;
-    let outcome = backend.write_v2(V2WriteAttempt::Commit(&mut |txn: &mut dyn Txn| {
+    let mut commit = |txn: &mut dyn Txn| {
         // The policy is re-read for the commit (ADR-002 §4.4 step 1).
         let current = resolve_profile(&profile_name, load_profiles_config(&state_dir))?;
         let (payload, now, existing) = {
@@ -455,7 +488,13 @@ fn approve_inner(
             kind: CommitKind::Approval,
             audit,
         })
-    }));
+    };
+    let attempt = V2WriteAttempt::Commit(&mut commit);
+    let outcome = if v3 {
+        backend.write_v3(attempt)
+    } else {
+        backend.write_v2(attempt)
+    };
     let revision = match outcome {
         Ok(V2WriteOutcome::Committed(r) | V2WriteOutcome::Unchanged(r)) => r,
         Ok(V2WriteOutcome::Refused { error, .. }) => return Err(error),
@@ -490,24 +529,83 @@ fn now_ms() -> u64 {
 // nas migrate
 // ---------------------------------------------------------------------------
 
-/// `nas migrate` (ADR-002 §7): no terminal, adds data only.
+/// `E_PARTIAL` of a migration that committed at least one schema step
+/// (ADR-003 §5.2): `details.schema_version` is the version it stopped at,
+/// `details.reason` is `key_missing` when only the key is absent.
+fn migration_partial(
+    schema_version: u32,
+    revision: u64,
+    source: &NasError,
+    request_id: &str,
+) -> NasError {
+    let mut e = NasError::partial(
+        format!(
+            "the profile is at schema v{schema_version} (revision {revision}); a follow-up step failed: {}",
+            source.message
+        ),
+        revision,
+        request_id,
+    )
+    .with_detail("schema_version", schema_version)
+    .with_detail(
+        "cause",
+        serde_json::to_value(source).unwrap_or(Value::Null),
+    );
+    e = if source.reason() == Some(reason::KEY_MISSING) {
+        e.with_reason(reason::KEY_MISSING).with_hint(
+            "the state is migrated but the key is missing: a person runs `nas key rotate` at a terminal; `nas migrate` never creates a key from v2 on",
+        )
+    } else if schema_version < 3 {
+        e.with_hint(
+            "the committed steps stay; run `nas migrate` again to complete the audit tail and continue to v3",
+        )
+    } else {
+        e.with_hint(
+            "the profile is v3; run `nas migrate` again (or `nas audit repair`) to complete the audit tail",
+        )
+    };
+    e
+}
+
+/// `nas migrate` (ADR-003 §5.2): no terminal, adds data only. One call
+/// advances through every schema step, each with its own commit point; an
+/// `E_PARTIAL` stops at the committed version.
 pub(crate) fn migrate(s: &mut Session<'_, '_>, err: &mut dyn Write) -> Output {
     let request_id = s.request_id();
     let mut run = || -> Result<(Json, u64), NasError> {
         let (state_dir, resolved) = prepare(s, CAP_MIGRATE, "migrate", err)?;
         let m = maintenance(s, &state_dir, &resolved.profile.name, &request_id)?;
-        let revision = m.migrate().map_err(|e| {
-            write_error(
-                e,
-                &request_id,
-                "the profile is v2 now; run `nas migrate` again to complete the audit tail, and \
-                 `nas key rotate` at a terminal if the key is missing",
-            )
-        })?;
+        let (revision, schema_version) = match m.migrate_v3() {
+            Ok(revision) => (revision, 3),
+            // A backend without the v3 contract: the v1 -> v2 step only.
+            Err(MigrationError::Uncommitted(e)) if e.code == ErrorCode::Unsupported => {
+                let revision = m.migrate().map_err(|e| {
+                    write_error(
+                        e,
+                        &request_id,
+                        "the profile is v2 now; run `nas migrate` again to complete the audit tail, and `nas key rotate` at a terminal if the key is missing",
+                    )
+                })?;
+                (revision, 2)
+            }
+            Err(MigrationError::Uncommitted(e)) => return Err(e),
+            Err(MigrationError::Committed {
+                schema_version,
+                revision,
+                source,
+            }) => {
+                return Err(migration_partial(
+                    schema_version,
+                    revision,
+                    &source,
+                    &request_id,
+                ));
+            }
+        };
         Ok((
             obj([
                 ("profile", Json::from(resolved.profile.name.as_str())),
-                ("schema_version", Json::from(2)),
+                ("schema_version", Json::from(schema_version)),
                 ("revision", Json::from(revision)),
             ]),
             revision,
@@ -543,6 +641,9 @@ fn rotate_inner(
         .map_err(|why| terminal_required("key rotate", why))?;
     let profile = resolved.profile.name.clone();
     let backend = s.rt.compose.backend(&state_dir, &profile)?;
+    // ADR-003 §5.1: a v1/v2 profile is `older` before anything is asked;
+    // the rotation itself rechecks the version under the exclusive lock.
+    writes_v3(&*backend)?;
     let mut generation = None;
     backend.read_locked(&mut |view: &dyn View| {
         generation = Some(view.key_generation()?);
@@ -647,20 +748,34 @@ fn reanchor_inner(
     let profile = resolved.profile.name.clone();
     let backend = s.rt.compose.backend(&state_dir, &profile)?;
     let mut report: Option<VerifyReport> = None;
+    let mut preview: Option<AuditReanchorPreview> = None;
     backend.read_locked(&mut |view: &dyn View| {
         let head = view.audit_head()?.clone();
         // A missing audit file is verified as empty history (the anchor
         // then reports the break); other read errors pass through.
         let bytes = match view.audit_bytes() {
-            Ok(bytes) => bytes,
-            Err(e) if e.code == ErrorCode::NotFound => Vec::new(),
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.code == ErrorCode::NotFound => None,
             Err(e) => return Err(e),
         };
-        report = Some(audit::verify_chain(&bytes, &anchor_of(&head)));
+        report = Some(audit::verify_chain(
+            bytes.as_deref().unwrap_or_default(),
+            &anchor_of(&head),
+        ));
+        // The snapshot the person is about to confirm (ADR-003 §5.1): the
+        // backend revalidates it under the exclusive lock. It works for a
+        // broken v2 chain too, which stays v2.
+        preview = Some(AuditReanchorPreview::new(
+            view.schema_version(),
+            &head,
+            bytes.as_deref(),
+        ));
         Ok(())
     })?;
     let report =
         report.ok_or_else(|| NasError::internal("backend did not call the read callback"))?;
+    let preview =
+        preview.ok_or_else(|| NasError::internal("backend did not call the read callback"))?;
     let status = serde_json::to_value(report.status).unwrap_or(Value::Null);
     let Some(brk) = report
         .first_break
@@ -696,9 +811,13 @@ fn reanchor_inner(
         return Err(not_confirmed("audit reanchor", &profile));
     }
     let m = maintenance(s, &state_dir, &profile, request_id)?;
-    let outcome = m
-        .reanchor_audit()
-        .map_err(|e| write_error(e, request_id, "run `nas audit verify`"))?;
+    // A backend without `reanchor_audit_checked` (no v3 contract) gets the
+    // plain call, which rechecks the chain under its own lock.
+    let outcome = match m.reanchor_audit_checked(&preview) {
+        Err(WriteError::Uncommitted(e)) if e.code == ErrorCode::Unsupported => m.reanchor_audit(),
+        other => other,
+    }
+    .map_err(|e| write_error(e, request_id, "run `nas audit verify`"))?;
     // The backend re-verifies under its lock, so the break it records can
     // differ from the one shown before the confirmation. `break` is the one
     // in the written `reanchor` line, read back under the shared state lock;

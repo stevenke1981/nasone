@@ -19,11 +19,11 @@ use crate::{Output, Session, tree};
 pub const CAP_HELP: &str = "cli.help";
 
 /// Built-in commands: (name, usage, summary).
-const BUILTINS: [(&str, &str, &str); 8] = [
+const BUILTINS: [(&str, &str, &str); 9] = [
     (
         "init",
-        "nas init --seed <empty|home-4bay>",
-        "Create the initial state for a profile (the only command that creates files)",
+        "nas init --seed <empty|bare-4bay|home-4bay|home-4bay-degraded>",
+        tree::INIT_ABOUT,
     ),
     ("version", "nas version", "Show the version"),
     (
@@ -36,11 +36,17 @@ const BUILTINS: [(&str, &str, &str); 8] = [
     ("key rotate", "nas key rotate", tree::ROTATE_ABOUT),
     ("audit repair", "nas audit repair", tree::REPAIR_ABOUT),
     ("audit reanchor", "nas audit reanchor", tree::REANCHOR_ABOUT),
+    (
+        "job wait",
+        "nas job wait <ID> [--timeout SECS]",
+        tree::WAIT_ABOUT,
+    ),
 ];
 
-/// ADR-002 §1, verbatim: what the plan token and human approval do and do
-/// not protect. Must appear unchanged in `nas help`, `nas help agent` and
-/// the skills.
+/// ADR-002 §1 and ADR-003 §1, verbatim: what the plan token and human
+/// approval do and do not protect, and that storage and Jobs are simulated.
+/// The ADR-002 block, a blank line, then the ADR-003 block; it appears
+/// unchanged in `nas help`, `nas help agent` and the high-risk help.
 pub const LIMITS: &str = "\
 第二批沒有 daemon。`nas` 與 `nas-mcp` 以同一個 OS 帳號直接讀寫 `state_dir`。
 
@@ -51,6 +57,11 @@ pub const LIMITS: &str = "\
 - 本批的 backend 是 mock：`share.delete` 只移除模擬的 share metadata 與權限項目。
 
 使用者已核定（2026-12-07）：在上述限制下於第二批公開 `share.delete`，並在 ADR、`nas help`、skill 明載。
+
+ADR-002 §1 全文繼續有效：沒有 daemon；保證範圍是受控的 `nas`／`nas-mcp` 入口上的計畫、權限與核准檢查；同一 OS 帳號下能直接操作檔案或終端的程式不在保護範圍。本批新增兩條：
+
+- `storage.*` 只讀寫模擬的 metadata。不開啟、不探測、不寫入任何實體磁碟或磁碟區；`data_loss` 描述的是操作語意，`meta.simulated` 標示它是模擬。
+- Job 沒有背景行程。Job 的進度是 mock 依時間模擬出來的；Job 的結果只在有人執行 `job.settle`（或 `nas job wait`）時才寫入狀態。
 ";
 
 /// How a destructive/admin capability runs (ADR-002 §4.1, §4.5).
@@ -221,7 +232,7 @@ fn write_high_risk(t: &mut String) {
     for line in HIGH_RISK {
         let _ = writeln!(t, "  {line}");
     }
-    let _ = writeln!(t, "\nLimits (ADR-002 §1):");
+    let _ = writeln!(t, "\nLimits (ADR-002 §1, ADR-003 §1):");
     for line in LIMITS.lines() {
         let _ = writeln!(t, "  {line}");
     }
@@ -622,7 +633,7 @@ fn capability(cap: &CatalogCapability, catalog: &Catalog) -> Page {
         let _ = writeln!(
             t,
             "
-Limits (ADR-002 §1):"
+Limits (ADR-002 §1, ADR-003 §1):"
         );
         for line in LIMITS.lines() {
             let _ = writeln!(t, "  {line}");

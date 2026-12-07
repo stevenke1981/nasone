@@ -13,6 +13,7 @@ mod capability;
 mod check;
 mod checks;
 mod checks_v2;
+mod checks_v3;
 mod snapshot;
 mod verify;
 

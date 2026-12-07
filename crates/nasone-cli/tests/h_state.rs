@@ -36,7 +36,7 @@ fn update(state: &std::path::Path, name: &str, description: &str) -> acc::Run {
 
 #[test]
 fn h6_changing_the_target_after_issue_is_state_changed() {
-    let root = Root::v2("h6a", &["media"]);
+    let root = Root::current("h6a", &["media"]);
     let tok = ready_token(&root.state(), "media");
     let u = update(&root.state(), "media", "edited after the plan");
     assert_eq!(u.code, 0, "{}", u.env);
@@ -62,7 +62,7 @@ fn h6_changing_the_target_after_issue_is_state_changed() {
 
 #[test]
 fn h6_unrelated_commits_do_not_invalidate_a_token() {
-    let root = Root::v2("h6b", &["media", "other"]);
+    let root = Root::current("h6b", &["media", "other"]);
     let tok = ready_token(&root.state(), "media");
 
     // Unrelated share created and updated, another plan approved and
@@ -88,7 +88,7 @@ fn h6_unrelated_commits_do_not_invalidate_a_token() {
 
 #[test]
 fn h6_delete_and_recreate_with_the_same_content_rejects_the_old_token() {
-    let root = Root::v2("h6c", &["media"]);
+    let root = Root::current("h6c", &["media"]);
     let old = ready_token(&root.state(), "media");
     let again = ready_token(&root.state(), "media");
     let d = redeem(&root.state(), "media", &again);
@@ -124,7 +124,7 @@ fn h6_delete_and_recreate_with_the_same_content_rejects_the_old_token() {
 
 #[test]
 fn h7_a_long_lived_mcp_sees_max_risk_lowered_after_issue() {
-    let root = Root::v2("h7a", &["media"]);
+    let root = Root::current("h7a", &["media"]);
     let mut p = mcp_destructive(&root);
     let tok = mcp_issue(&mut p, "media");
     approve_ok(&root.state(), &tok);
@@ -158,7 +158,7 @@ fn h7_a_long_lived_mcp_sees_max_risk_lowered_after_issue() {
 
 #[test]
 fn h7_changing_only_deny_is_policy_changed_when_the_capability_is_still_allowed() {
-    let root = Root::v2("h7b", &["media"]);
+    let root = Root::current("h7b", &["media"]);
     let mut p = mcp_destructive(&root);
     let tok = mcp_issue(&mut p, "media");
     approve_ok(&root.state(), &tok);
@@ -214,7 +214,7 @@ fn settle_busy(first: std::process::Child, again: impl Fn() -> acc::Run) -> acc:
 
 #[test]
 fn h8_two_processes_redeeming_one_approved_token_exactly_one_wins() {
-    let root = Root::v2("h8a", &["media", "keep"]);
+    let root = Root::current("h8a", &["media", "keep"]);
     let tok = ready_token(&root.state(), "media");
     let audit0 = root.audit_lines().len();
 
@@ -250,7 +250,7 @@ fn h8_two_processes_redeeming_one_approved_token_exactly_one_wins() {
 
 #[test]
 fn h8_approve_and_execute_started_together_leave_no_middle_state() {
-    let root = Root::v2("h8b", &["media"]);
+    let root = Root::current("h8b", &["media"]);
     let tok = issue(&root.state(), "media");
     let audit0 = root.audit_lines().len();
 
@@ -322,7 +322,7 @@ fn h8_approve_and_execute_started_together_leave_no_middle_state() {
 
 #[test]
 fn h9_a_returned_token_without_approval_is_pending_over_cli_and_mcp() {
-    let root = Root::v2("h9", &["media"]);
+    let root = Root::current("h9", &["media"]);
     let tok = issue(&root.state(), "media");
 
     let before = root.files();
@@ -362,7 +362,7 @@ fn h9_a_returned_token_without_approval_is_pending_over_cli_and_mcp() {
 
 #[test]
 fn h9_no_token_at_all_is_token_missing() {
-    let root = Root::v2("h9m", &["media"]);
+    let root = Root::current("h9m", &["media"]);
     let before = root.files();
     let r = nas(&root.state(), &["share", "delete", "media"]);
     r.assert_refused("E_CONFIRMATION_REQUIRED", "token_missing");
@@ -396,7 +396,7 @@ fn h9_no_token_at_all_is_token_missing() {
 
 #[test]
 fn h10_yes_nasone_yes_and_piped_answers_never_approve() {
-    let root = Root::v2("h10a", &["media"]);
+    let root = Root::current("h10a", &["media"]);
     let state = root.state();
     let tok = issue(&state, "media");
 
@@ -468,7 +468,7 @@ fn h10_yes_nasone_yes_and_piped_answers_never_approve() {
 
 #[test]
 fn h10_approval_and_actor_in_the_input_are_validation_errors() {
-    let root = Root::v2("h10b", &["media"]);
+    let root = Root::current("h10b", &["media"]);
     let state = root.state();
     let before = root.snapshot();
     for field in ["approval", "actor"] {

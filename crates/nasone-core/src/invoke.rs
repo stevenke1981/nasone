@@ -20,11 +20,11 @@ use serde_json::{Map, Value, json};
 use crate::audit::{Anchor, classify_tail};
 use crate::backend::{
     AuditTailStatus, Backend, CommitKind, ConsumedNonce, Refusal, RefusalContext, RefusalOutcome,
-    Txn, V2WriteAttempt, V2WriteDecision, V2WriteOutcome, View, WriteAttempt, WriteError,
-    WriteOutcome,
+    Txn, V2WriteAttempt, V2WriteDecision, V2WriteOutcome, V3WriteAttempt, View, WriteAttempt,
+    WriteError, WriteOutcome, require_v3,
 };
 use crate::canon::{self, Fact};
-use crate::domain::Revision;
+use crate::domain::{Job, JobApproval, Revision};
 use crate::envelope::{Confirmation, Envelope, EnvelopePlan, Meta, Plan, Warning, warning};
 use crate::error::{ErrorCode, NasError, reason};
 use crate::policy::{
@@ -32,10 +32,15 @@ use crate::policy::{
     profile_dir, resolve_profile,
 };
 use crate::registry::{
-    ErasedWrite, Handler, RegisteredCapability, Registry, Risk, TransportFields,
+    ErasedWrite, Handler, JobTransition, RegisteredCapability, Registry, Risk, TransportFields,
     strip_transport_fields,
 };
 use crate::token::{self, Binding, Caller, TokenKey, TokenPayload, TokenSummary};
+
+mod job;
+
+pub use job::{JobDraft, ensure_unclaimed, resource_busy};
+use job::{JobGuard, Role, Shortcut, StartRecord};
 
 /// Who is acting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -283,7 +288,8 @@ pub trait Invoker {
     fn invoke(&self, req: InvokeRequest) -> Envelope;
 
     /// The read-only verdict for redeeming a high-risk plan token
-    /// (ADR-002 §4.4 steps 0–7) under the shared state lock, without
+    /// (ADR-002 §4.4 steps 0–7) under the state lock (the shared lock, or
+    /// the read-only preview of a v3 backend, ADR-003 §5.1), without
     /// writing anything: the stateless checks, then the tail, the profile and
     /// policy re-read inside the lock, the effective time read inside the
     /// lock, the key, the token and its binding (policy hash recomputed), the
@@ -724,6 +730,27 @@ fn broken_tail_error(view: &dyn View) -> NasError {
 /// `E_UNSUPPORTED` without running the callback) keep the first-batch write
 /// path for write-level capabilities; high-risk capabilities then fail
 /// closed (policy denial first, otherwise `E_UNSUPPORTED`).
+///
+/// **State v3** (ADR-003 §5.1). Every write, dry-run and plan-token verdict
+/// goes through [`Backend::write_v3`] first; its gate (and the invoker,
+/// again, on the snapshot it gets) answers `E_STATE_VERSION`
+/// `direction = "older"` on a v1/v2 state, before any plan, token or refusal
+/// line. Only a backend without the v3 contract falls back to `write_v2`.
+/// Queries of the `storage` and `job` groups read through
+/// [`Backend::read_v3`]; the other queries read as before, so the
+/// second-batch reads keep working on an unmigrated profile. `nas migrate`
+/// and the v2 `nas audit reanchor` are front-end paths, not capabilities.
+///
+/// **Jobs** (ADR-003 §6). A capability reaches the transaction only through
+/// a guard that checks the Job calls: a start (`job` tag) records the
+/// invoker's caller, approval, request, revision and `started_at = now_eff`,
+/// with its claims re-verified on the same transaction (`resource_busy`);
+/// `job.settle` / `job.cancel` run the §6.3 order inside the lock — the
+/// policy re-read, the Job lookup, for a cancel the origin check
+/// ([`check_job_origin`], K25), then the terminal/due shortcuts at the one
+/// `now_eff` of the lock — before the capability stages the effects and the
+/// terminal record. Each transition is one commit with `job: { id, event }`
+/// on its audit line; a terminal reply writes nothing.
 pub struct LocalInvoker {
     registry: Arc<Registry>,
     backend: Arc<dyn Backend>,
@@ -898,6 +925,19 @@ impl LocalInvoker {
         observed.profile = Some(resolved.profile.name.clone());
         self.check_policy(cap, &resolved)?;
         Ok(resolved.profile)
+    }
+
+    /// Step 1 of ADR-003 §6.3 for a write-level Job start: inside the lock,
+    /// the policy is re-read and checked again, and the start plans and
+    /// applies under that profile. `None` for a write that starts no Job,
+    /// which keeps the profile checked before the lock.
+    fn start_profile(&self, cap: &RegisteredCapability) -> Result<Option<Profile>, NasError> {
+        if !cap.starts_job() {
+            return Ok(None);
+        }
+        let resolved = self.current_profile()?;
+        self.check_policy(cap, &resolved)?;
+        Ok(Some(resolved.profile))
     }
 
     fn caller(&self, actor: &Actor) -> Caller {
@@ -1141,14 +1181,24 @@ impl LocalInvoker {
             }
             Handler::Read(h) => {
                 let profile = self.resolve_and_check(cap, observed)?;
+                let needs_v3 = cap.requires_state_v3();
                 let mut out = None;
-                self.backend.read(&mut |view: &dyn View| {
+                let mut read = |view: &dyn View| {
+                    // ADR-003 §5.1: the version is judged on this snapshot.
+                    if needs_v3 {
+                        require_v3(view.schema_version())?;
+                    }
                     let clock = self.sample();
                     let cx = self.ctx(&profile, &req.actor, request_id, &clock);
                     observed.revision = Some(view.revision());
                     out = Some(h.read(&cx, view, &input)?);
                     Ok(())
-                })?;
+                };
+                if needs_v3 {
+                    self.backend.read_v3(&mut read)?;
+                } else {
+                    self.backend.read(&mut read)?;
+                }
                 out.map(Outcome::Data)
                     .ok_or_else(|| NasError::internal("backend did not call the read callback"))
             }
@@ -1160,9 +1210,19 @@ impl LocalInvoker {
                 }
             }
             Handler::Write(h) => {
-                let profile = self.resolve_and_check(cap, observed)?;
+                // A Job start, settle or cancel makes its first policy
+                // decision inside the lock, after step 0 (ADR-003 §6.3): an
+                // older state or a broken chain is reported before a deny.
+                // Not even `config.toml` is read before the lock: the bound
+                // profile names the call until the lock re-resolves it.
+                let profile = if is_job_op(cap) {
+                    observed.profile = Some(self.profile.name.clone());
+                    self.profile.clone()
+                } else {
+                    self.resolve_and_check(cap, observed)?
+                };
                 if transport.is_dry_run() {
-                    self.plan_write(h, &input, &profile, req, request_id, observed)
+                    self.plan_write(cap, h, &input, &profile, req, request_id, observed)
                 } else {
                     self.commit_write(cap, h, &input, &profile, req, request_id, observed)
                 }
@@ -1170,9 +1230,13 @@ impl LocalInvoker {
         }
     }
 
-    /// Write-level dry-run: plan under the lock, never write.
+    /// Write-level dry-run: plan under the lock, never write. A Job
+    /// transition first runs its find and origin steps and reports the
+    /// errors its commit would report (ADR-003 §6.3).
+    #[allow(clippy::too_many_arguments)]
     fn plan_write(
         &self,
+        cap: &RegisteredCapability,
         h: &Arc<dyn ErasedWrite>,
         input: &Value,
         profile: &Profile,
@@ -1183,20 +1247,32 @@ impl LocalInvoker {
         let invoked = Cell::new(false);
         let mut plan = None;
         let mut tail = AuditTailStatus::Valid;
-        let result = self
-            .backend
-            .write_v2(V2WriteAttempt::DryRun(&mut |view: &dyn View| {
-                invoked.set(true);
-                let clock = self.sample();
-                let cx = self.ctx(profile, &req.actor, request_id, &clock);
-                tail = view.audit_tail_status()?;
+        let result = self.preview_chained(&mut |view: &dyn View| {
+            invoked.set(true);
+            let clock = self.sample();
+            tail = view.audit_tail_status()?;
+            if let Some(kind) = cap.job_transition() {
+                let resolved = self.current_profile()?;
+                let (found, time) =
+                    self.transition_prelude(cap, kind, &resolved, input, &clock, view)?;
+                job::shortcut(kind, &found, &time)?;
+                let cx = self.ctx(&resolved.profile, &req.actor, request_id, &clock);
                 plan = Some(h.plan(&cx, view, input)?);
-                Ok(())
-            }));
+                return Ok(());
+            }
+            let fresh = self.start_profile(cap)?;
+            let profile = fresh.as_ref().unwrap_or(profile);
+            let cx = self.ctx(profile, &req.actor, request_id, &clock);
+            plan = Some(h.plan(&cx, view, input)?);
+            Ok(())
+        });
         match result {
             Ok(V2WriteOutcome::Planned(r)) => observed.revision = Some(r),
             Ok(_) => return Err(NasError::internal("backend wrote during a dry-run")),
             Err(e) if is_v2_unsupported(&e, invoked.get()) => {
+                if is_job_op(cap) {
+                    return Err(self.legacy_high_risk(cap, observed, e));
+                }
                 return self.legacy_plan(h, input, profile, req, request_id, observed);
             }
             Err(e) => return Err(self.write_error(e, request_id, observed)),
@@ -1224,36 +1300,56 @@ impl LocalInvoker {
     ) -> Result<Outcome, NasError> {
         let invoked = Cell::new(false);
         let mut output = None;
-        let result = self
-            .backend
-            .write_v2(V2WriteAttempt::Commit(&mut |txn: &mut dyn Txn| {
-                invoked.set(true);
-                // Step 0: the one clock sample of this lock and the effective
-                // time, as on the high-risk path (ADR-003 K33).
-                let clock = self.sample();
-                let cx = self.ctx(profile, &req.actor, request_id, &clock);
-                let now = effective_now(&clock, &*txn)?;
-                let plan = h.plan(&cx, &*txn, input)?;
-                output = Some(h.apply(&cx, txn, input)?);
-                if plan.steps.is_empty() {
-                    // Idempotent and already satisfied: no commit, no
-                    // revision, no audit line (staged changes discarded).
-                    return Ok(V2WriteDecision::Unchanged);
-                }
-                // Step 8 (ADR-002 §4.4): the time floor and the purge of
-                // expired nonces and approvals commit with the change.
-                txn.advance_time_floor(now)?;
-                Ok(V2WriteDecision::Commit {
-                    kind: CommitKind::Change,
-                    audit: self.commit_record(cap, req, &cx, input, None),
-                })
-            }));
+        let result = self.commit_chained(&mut |txn: &mut dyn Txn| {
+            invoked.set(true);
+            // Step 0: the one clock sample of this lock and the effective
+            // time, as on the high-risk path (ADR-003 K33).
+            let clock = self.sample();
+            if let Some(kind) = cap.job_transition() {
+                let (out, decision) =
+                    self.transition_commit(cap, h, kind, input, req, request_id, &clock, txn)?;
+                output = Some(out);
+                return Ok(decision);
+            }
+            let fresh = self.start_profile(cap)?;
+            let profile = fresh.as_ref().unwrap_or(profile);
+            let cx = self.ctx(profile, &req.actor, request_id, &clock);
+            let now = effective_now(&clock, &*txn)?;
+            let plan = h.plan(&cx, &*txn, input)?;
+            let role = if cap.starts_job() {
+                Role::Start(self.start_record(cap, req, request_id, input, None))
+            } else {
+                Role::Plain
+            };
+            let mut guard = JobGuard::new(txn, role, now);
+            output = Some(h.apply(&cx, &mut guard, input)?);
+            let started = guard.finish()?;
+            if plan.steps.is_empty() && started.is_none() {
+                // Idempotent and already satisfied: no commit, no
+                // revision, no audit line (staged changes discarded).
+                return Ok(V2WriteDecision::Unchanged);
+            }
+            // Step 8 (ADR-002 §4.4): the time floor and the purge of
+            // expired nonces and approvals commit with the change.
+            txn.advance_time_floor(now)?;
+            let mut audit = self.commit_record(cap, req, &cx, input, None);
+            if let Some(started) = started {
+                started.insert_into(&mut audit);
+            }
+            Ok(V2WriteDecision::Commit {
+                kind: CommitKind::Change,
+                audit,
+            })
+        });
         match result {
             Ok(V2WriteOutcome::Committed(r) | V2WriteOutcome::Unchanged(r)) => {
                 observed.revision = Some(r);
             }
             Ok(_) => return Err(NasError::internal("backend did not commit the write")),
             Err(e) if is_v2_unsupported(&e, invoked.get()) => {
+                if is_job_op(cap) {
+                    return Err(self.legacy_high_risk(cap, observed, e));
+                }
                 return self.legacy_commit(cap, h, input, profile, req, request_id, observed);
             }
             Err(e) => return Err(self.write_error(e, request_id, observed)),
@@ -1377,33 +1473,31 @@ impl LocalInvoker {
         let invoked = Cell::new(false);
         let mut issued = None;
         let mut profile_name = None;
-        let result = self
-            .backend
-            .write_v2(V2WriteAttempt::DryRun(&mut |view: &dyn View| {
-                invoked.set(true);
-                // Step 0 (the backend loaded a healthy v2 snapshot): the one
-                // clock sample of this lock.
-                let clock = self.sample();
-                let now = effective_now(&clock, view)?;
-                let tail = view.audit_tail_status()?;
-                // Step 1.
-                let resolved = self.current_profile()?;
-                profile_name = Some(resolved.profile.name.clone());
-                self.check_policy(cap, &resolved)?;
-                // Step 2.
-                let key = Self::checked_key(view)?;
-                let cx = self.ctx(&resolved.profile, &req.actor, request_id, &clock);
-                let (plan, facts) = plan_with_basis(cap, h, &cx, view, input)?;
-                issued = Some(Issued {
-                    plan,
-                    facts,
-                    key,
-                    now,
-                    tail,
-                    profile: resolved.profile,
-                });
-                Ok(())
-            }));
+        let result = self.preview_chained(&mut |view: &dyn View| {
+            invoked.set(true);
+            // Step 0 (the backend loaded a healthy snapshot of the current
+            // schema, ADR-003 §5.1): the one clock sample of this lock.
+            let clock = self.sample();
+            let now = effective_now(&clock, view)?;
+            let tail = view.audit_tail_status()?;
+            // Step 1.
+            let resolved = self.current_profile()?;
+            profile_name = Some(resolved.profile.name.clone());
+            self.check_policy(cap, &resolved)?;
+            // Step 2.
+            let key = Self::checked_key(view)?;
+            let cx = self.ctx(&resolved.profile, &req.actor, request_id, &clock);
+            let (plan, facts) = plan_with_basis(cap, h, &cx, view, input)?;
+            issued = Some(Issued {
+                plan,
+                facts,
+                key,
+                now,
+                tail,
+                profile: resolved.profile,
+            });
+            Ok(())
+        });
         if profile_name.is_some() {
             observed.profile = profile_name;
         }
@@ -1482,32 +1576,30 @@ impl LocalInvoker {
         let invoked = Cell::new(false);
         let mut output = None;
         let mut profile_name = None;
-        let result = self
-            .backend
-            .write_v2(V2WriteAttempt::Commit(&mut |txn: &mut dyn Txn| {
-                invoked.set(true);
-                let resolved = self.current_profile()?;
-                profile_name = Some(resolved.profile.name.clone());
-                match self.verdict(
-                    cap, h, input, token, &caller, &resolved, req, request_id, txn,
-                ) {
-                    Ok((out, decision)) => {
-                        output = Some(out);
-                        Ok(decision)
-                    }
-                    Err(e) => {
-                        let ctx = self.refusal_context(
-                            cap,
-                            req,
-                            &caller,
-                            request_id,
-                            &resolved.profile.name,
-                            input,
-                        );
-                        Refusal::new(ctx, e).map(V2WriteDecision::Refuse)
-                    }
+        let result = self.commit_chained(&mut |txn: &mut dyn Txn| {
+            invoked.set(true);
+            let resolved = self.current_profile()?;
+            profile_name = Some(resolved.profile.name.clone());
+            match self.verdict(
+                cap, h, input, token, &caller, &resolved, req, request_id, txn,
+            ) {
+                Ok((out, decision)) => {
+                    output = Some(out);
+                    Ok(decision)
                 }
-            }));
+                Err(e) => {
+                    let ctx = self.refusal_context(
+                        cap,
+                        req,
+                        &caller,
+                        request_id,
+                        &resolved.profile.name,
+                        input,
+                    );
+                    Refusal::new(ctx, e).map(V2WriteDecision::Refuse)
+                }
+            }
+        });
         if profile_name.is_some() {
             observed.profile = profile_name;
         }
@@ -1574,13 +1666,30 @@ impl LocalInvoker {
         // Step 8: stage the change with the nonce and the time floor.
         // An empty plan stages no resource change; the commit below still
         // consumes the nonce (no `Unchanged` shortcut for a redeemed token).
-        let output = h.apply(&cx, txn, input)?;
+        // A Job start records this caller and this approval, and its record
+        // and claims commit with the consumed nonce (ADR-003 §6.4).
+        let (output, started) = {
+            let role = if cap.starts_job() {
+                let mut record = self.start_record(cap, req, request_id, input, None);
+                record.caller = caller.clone();
+                record.approval = Some(JobApproval::from(&approval));
+                Role::Start(record)
+            } else {
+                Role::Plain
+            };
+            let mut guard = JobGuard::new(txn, role, now);
+            let output = h.apply(&cx, &mut guard, input)?;
+            (output, guard.finish()?)
+        };
         txn.consume_nonce(ConsumedNonce {
             nonce: payload.nonce.clone(),
             exp: payload.exp,
         })?;
         txn.advance_time_floor(now)?;
-        let record = self.commit_record(cap, req, &cx, input, Some((&approval, caller)));
+        let mut record = self.commit_record(cap, req, &cx, input, Some((&approval, caller)));
+        if let Some(started) = started {
+            started.insert_into(&mut record);
+        }
         Ok((
             output,
             V2WriteDecision::Commit {
@@ -1709,7 +1818,7 @@ impl LocalInvoker {
         let request_id = self.next_request_id();
         let invoked = Cell::new(false);
         let mut verdict = None;
-        let result = self.backend.read_locked(&mut |view: &dyn View| {
+        let result = self.verdict_snapshot(&mut |view: &dyn View| {
             invoked.set(true);
             // Step 0: a broken tail refuses a commit before anything else,
             // exactly as `Backend::write_v2` does; a pending tail would be
@@ -1744,6 +1853,181 @@ impl LocalInvoker {
             ),
             Err(e) => Err(e),
         }
+    }
+
+    /// A chained preview under the exclusive lock, on the newest state
+    /// contract the backend has (ADR-003 §5.1): [`Backend::write_v3`], whose
+    /// gate answers `E_STATE_VERSION` (`older`) for a v1/v2 state before
+    /// `f` runs, so no write-level plan and no plan token is ever made on an
+    /// old state; the version is judged again on the snapshot `f` gets. A
+    /// backend without the v3 contract (`E_UNSUPPORTED`, `f` not run) gets
+    /// [`Backend::write_v2`] as before.
+    fn preview_chained(
+        &self,
+        f: &mut dyn FnMut(&dyn View) -> Result<(), NasError>,
+    ) -> Result<V2WriteOutcome, WriteError> {
+        let invoked = Cell::new(false);
+        let result = self
+            .backend
+            .write_v3(V3WriteAttempt::DryRun(&mut |view: &dyn View| {
+                invoked.set(true);
+                require_v3(view.schema_version())?;
+                f(view)
+            }));
+        match result {
+            Err(e) if is_v2_unsupported(&e, invoked.get()) => {
+                self.backend.write_v2(V2WriteAttempt::DryRun(f))
+            }
+            other => other,
+        }
+    }
+
+    /// [`preview_chained`](Self::preview_chained) for a commit attempt:
+    /// every write, Job transitions included, goes through
+    /// [`Backend::write_v3`] and its version gate first.
+    fn commit_chained(
+        &self,
+        f: &mut dyn FnMut(&mut dyn Txn) -> Result<V2WriteDecision, NasError>,
+    ) -> Result<V2WriteOutcome, WriteError> {
+        let invoked = Cell::new(false);
+        let result = self
+            .backend
+            .write_v3(V3WriteAttempt::Commit(&mut |txn: &mut dyn Txn| {
+                invoked.set(true);
+                require_v3(txn.schema_version())?;
+                f(txn)
+            }));
+        match result {
+            Err(e) if is_v2_unsupported(&e, invoked.get()) => {
+                self.backend.write_v2(V2WriteAttempt::Commit(f))
+            }
+            other => other,
+        }
+    }
+
+    /// The locked snapshot of [`Invoker::approval_verdict`]: on a backend
+    /// with the v3 contract, the preview of [`Backend::write_v3`] (read-only,
+    /// any tail; `older` on a v1/v2 state, as the redemption would answer);
+    /// otherwise the shared lock of [`Backend::read_locked`].
+    fn verdict_snapshot(
+        &self,
+        f: &mut dyn FnMut(&dyn View) -> Result<(), NasError>,
+    ) -> Result<(), NasError> {
+        let invoked = Cell::new(false);
+        let result = self
+            .backend
+            .write_v3(V3WriteAttempt::DryRun(&mut |view: &dyn View| {
+                invoked.set(true);
+                require_v3(view.schema_version())?;
+                f(view)
+            }));
+        match result {
+            Ok(_) => Ok(()),
+            Err(e) if is_v2_unsupported(&e, invoked.get()) => self.backend.read_locked(f),
+            Err(WriteError::Uncommitted(e) | WriteError::Committed { source: e, .. }) => Err(e),
+        }
+    }
+
+    /// The fields of a Job record the invoker owns (ADR-003 §6.1): the
+    /// registered id, the redacted input, this process's caller and request
+    /// id; `approval` is set by the high-risk path.
+    fn start_record(
+        &self,
+        cap: &RegisteredCapability,
+        req: &InvokeRequest,
+        request_id: &str,
+        input: &Value,
+        approval: Option<JobApproval>,
+    ) -> StartRecord {
+        StartRecord {
+            capability: cap.id(),
+            input: Self::audit_input(cap, input),
+            caller: self.caller(&req.actor),
+            request_id: request_id.to_owned(),
+            approval,
+        }
+    }
+
+    /// The steps of a Job transition before its shortcuts (ADR-003 §6.3,
+    /// K25), on the locked snapshot `view` with this lock's clock sample:
+    /// the transition's own policy re-read inside the lock, the Job lookup
+    /// (`E_NOT_FOUND`), and for `job.cancel` the origin check against the
+    /// same re-read policy and this caller's `--max-risk`
+    /// (`job_origin_not_permitted`, never a refusal line). The origin check
+    /// comes before any terminal shortcut, so a cancel without the start
+    /// permission is refused even for an already cancelled Job.
+    fn transition_prelude(
+        &self,
+        cap: &RegisteredCapability,
+        kind: JobTransition,
+        resolved: &ResolvedProfile,
+        input: &Value,
+        clock: &SampledClock,
+        view: &dyn View,
+    ) -> Result<(Job, EffectiveTime), NasError> {
+        self.check_policy(cap, resolved)?;
+        let time = EffectiveTime::read(clock, view)?;
+        let id = job::job_id(input)?;
+        let found = view
+            .job(id)?
+            .cloned()
+            .ok_or_else(|| job::job_not_found(id))?;
+        if kind == JobTransition::Cancel {
+            let base = PolicyRequest {
+                capability: cap.id(),
+                risk: cap.spec().risk,
+                profile: &resolved.profile,
+                config_degraded: resolved.config_error.is_some(),
+                backend_supported: self.backend.info().supported,
+                process_max_risk: self.process_max_risk,
+            };
+            check_job_origin(&self.registry, &found.capability, &base)?;
+        }
+        Ok((found, time))
+    }
+
+    /// `job.settle` / `job.cancel` inside the exclusive lock (ADR-003
+    /// §6.3): [`transition_prelude`](Self::transition_prelude), then the
+    /// terminal and due shortcuts judged at this lock's `now_eff` (a
+    /// terminal reply writes nothing and keeps `revision`), then the
+    /// capability's `plan` and `apply` on a [`JobGuard`] that admits only
+    /// this transition's calls, and one commit with `time_floor = now_eff`
+    /// and the audit `job: { id, event }` (§6.4).
+    #[allow(clippy::too_many_arguments)]
+    fn transition_commit(
+        &self,
+        cap: &RegisteredCapability,
+        h: &Arc<dyn ErasedWrite>,
+        kind: JobTransition,
+        input: &Value,
+        req: &InvokeRequest,
+        request_id: &str,
+        clock: &SampledClock,
+        txn: &mut dyn Txn,
+    ) -> Result<(Value, V2WriteDecision), NasError> {
+        let resolved = self.current_profile()?;
+        let (found, time) = self.transition_prelude(cap, kind, &resolved, input, clock, &*txn)?;
+        if job::shortcut(kind, &found, &time)? == Shortcut::Unchanged {
+            return Ok((job::job_reply(&found), V2WriteDecision::Unchanged));
+        }
+        let cx = self.ctx(&resolved.profile, &req.actor, request_id, clock);
+        h.plan(&cx, &*txn, input)?;
+        let role = Role::Transition { kind, id: found.id };
+        let mut guard = JobGuard::new(txn, role, time.now_eff);
+        let output = h.apply(&cx, &mut guard, input)?;
+        let event = guard
+            .finish()?
+            .ok_or_else(|| NasError::internal("a Job transition commits one Job event"))?;
+        txn.advance_time_floor(time.now_eff)?;
+        let mut audit = self.commit_record(cap, req, &cx, input, None);
+        event.insert_into(&mut audit);
+        Ok((
+            output,
+            V2WriteDecision::Commit {
+                kind: CommitKind::Change,
+                audit,
+            },
+        ))
     }
 
     fn write_error(&self, e: WriteError, request_id: &str, observed: &mut Observed) -> NasError {
@@ -1831,6 +2115,12 @@ pub fn plan_with_basis(
     })?;
     plan.fingerprint = sealed.fingerprint;
     Ok((plan, sealed.facts))
+}
+
+/// A write-level capability whose policy is judged inside the lock: a Job
+/// start, `job.settle` or `job.cancel` (ADR-003 §6.3).
+fn is_job_op(cap: &RegisteredCapability) -> bool {
+    cap.starts_job() || cap.job_transition().is_some()
 }
 
 /// The origin check of `job.cancel` (ADR-003 K25, §6.3 cancel step 2):
@@ -2171,6 +2461,9 @@ mod tests {
             fn time_floor(&self) -> Result<u64, NasError> {
                 Ok(self.floor)
             }
+            fn schema_version(&self) -> u32 {
+                3
+            }
         }
 
         const SUPPORTED: &[&str] = &[
@@ -2206,11 +2499,24 @@ mod tests {
             fn write(&self, _: WriteAttempt<'_>) -> Result<WriteOutcome, WriteError> {
                 Err(WriteError::Uncommitted(NasError::internal("unused")))
             }
+            fn read_locked(
+                &self,
+                f: &mut dyn FnMut(&dyn View) -> Result<(), NasError>,
+            ) -> Result<(), NasError> {
+                f(&StubView { floor: self.floor })
+            }
         }
 
         #[derive(Deserialize, JsonSchema)]
         #[serde(deny_unknown_fields)]
         struct NoIn {}
+
+        #[derive(Deserialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct IdIn {
+            id: u64,
+        }
 
         #[derive(Deserialize, JsonSchema)]
         #[serde(deny_unknown_fields)]
@@ -2308,9 +2614,12 @@ mod tests {
 
         macro_rules! write_cap {
             ($name:ident, $spec:expr, $starts:expr, $keys:expr, $fp:expr) => {
+                write_cap!($name, NameIn, $spec, $starts, $keys, $fp);
+            };
+            ($name:ident, $input:ident, $spec:expr, $starts:expr, $keys:expr, $fp:expr) => {
                 struct $name;
                 impl WriteCapability for $name {
-                    type Input = NameIn;
+                    type Input = $input;
                     type Output = JobOut;
                     const SPEC: CapabilitySpec = $spec;
                     const STARTS_JOB: bool = $starts;
@@ -2319,7 +2628,7 @@ mod tests {
                         &self,
                         _: &Ctx<'_>,
                         _: &dyn View,
-                        _: &NameIn,
+                        _: &$input,
                     ) -> Result<Plan, NasError> {
                         Ok(plan($fp))
                     }
@@ -2327,7 +2636,7 @@ mod tests {
                         &self,
                         _: &Ctx<'_>,
                         _: &mut dyn Txn,
-                        _: NameIn,
+                        _: $input,
                     ) -> Result<JobOut, NasError> {
                         Err(NasError::internal("unused"))
                     }
@@ -2335,7 +2644,7 @@ mod tests {
                         &self,
                         _: &Ctx<'_>,
                         _: &dyn View,
-                        _: &NameIn,
+                        _: &$input,
                     ) -> Result<Basis, NasError> {
                         Ok(basis())
                     }
@@ -2369,9 +2678,15 @@ mod tests {
             &[],
             "fp-own"
         );
+        const EX_ID: &[Example] = &[Example {
+            title: "t",
+            args: r#"{"id":7}"#,
+            note: "",
+        }];
         write_cap!(
             Cancel,
-            spec("job.cancel", Risk::Write, EX_NAME, &[]),
+            IdIn,
+            spec("job.cancel", Risk::Write, EX_ID, &[]),
             false,
             &[],
             ""

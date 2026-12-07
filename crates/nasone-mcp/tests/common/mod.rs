@@ -66,10 +66,13 @@ impl McpProc {
     }
 
     /// Like [`spawn`](Self::spawn) with extra environment variables for this
-    /// child only (e.g. `NASONE_MOCK_FAULT`).
+    /// child only (e.g. `NASONE_MOCK_FAULT`). The mock's simulation controls
+    /// are never inherited from the test process: only `env` sets them.
     pub fn spawn_env(exe: &str, args: &[&str], env: &[(&str, &str)]) -> Self {
         let mut child = Command::new(exe)
             .args(args)
+            .env_remove("NASONE_MOCK_JOB_SECS")
+            .env_remove("NASONE_MOCK_FAULT")
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -278,5 +281,91 @@ pub fn assert_risk_projection(tools: &[Value], allow_high_risk: bool) {
         assert_eq!(props.get("confirm_token").is_some(), high, "{t}");
         assert!(!(read_only && high), "{t}");
         assert!(allow_high_risk || !high, "high-risk tool listed: {t}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Staged tools/list (ADR-003 section 8)
+// ---------------------------------------------------------------------------
+
+/// Every tool `nas-mcp` lists at M3-1 with the lowest `--max-risk` that lists
+/// it (0 read, 1 write, 2 destructive, 3 admin): the batch-2 base (11 / 15 /
+/// 17 / 21) plus the twelve M3-1 capabilities. ADR-003 §8 lists the tool
+/// counts as an allowed difference of the G and H gates.
+pub const M31_TOOLS: &[(&str, u8)] = &[
+    ("nas_audit_verify", 0),
+    ("nas_doctor_run", 0),
+    ("nas_group_get", 0),
+    ("nas_group_list", 0),
+    ("nas_job_get", 0),
+    ("nas_job_list", 0),
+    ("nas_share_get", 0),
+    ("nas_share_list", 0),
+    ("nas_share_permission_effective", 0),
+    ("nas_share_permission_get", 0),
+    ("nas_storage_disk_get", 0),
+    ("nas_storage_disk_list", 0),
+    ("nas_storage_pool_get", 0),
+    ("nas_storage_pool_list", 0),
+    ("nas_storage_smart_get", 0),
+    ("nas_storage_volume_get", 0),
+    ("nas_storage_volume_list", 0),
+    ("nas_system_info", 0),
+    ("nas_user_get", 0),
+    ("nas_user_list", 0),
+    ("nas_group_create", 1),
+    ("nas_job_cancel", 1),
+    ("nas_job_settle", 1),
+    ("nas_share_create", 1),
+    ("nas_share_update", 1),
+    ("nas_storage_smart_test", 1),
+    ("nas_user_create", 1),
+    ("nas_share_delete", 2),
+    ("nas_user_delete", 2),
+    ("nas_group_delete", 3),
+    ("nas_group_member_add", 3),
+    ("nas_group_member_remove", 3),
+    ("nas_share_permission_set", 3),
+];
+
+/// The five M3-2 capabilities, which must not exist at M3-1 (K34).
+pub const M32_TOOLS: &[&str] = &[
+    "nas_storage_volume_create",
+    "nas_storage_pool_create",
+    "nas_storage_pool_delete",
+    "nas_storage_pool_repair",
+    "nas_storage_volume_delete",
+];
+
+/// ADR-003 §8 M3-1 counts per `--max-risk` read / write / destructive / admin.
+pub const M31_COUNTS: [usize; 4] = [20, 27, 29, 33];
+
+/// The sorted tool names of M3-1 at `--max-risk <max_risk>`.
+pub fn m31_tools(max_risk: &str) -> Vec<&'static str> {
+    let rank = match max_risk {
+        "read" => 0,
+        "write" => 1,
+        "destructive" => 2,
+        "admin" => 3,
+        other => panic!("unknown max-risk {other}"),
+    };
+    let mut names: Vec<&str> = M31_TOOLS
+        .iter()
+        .filter(|(_, r)| *r <= rank)
+        .map(|(n, _)| *n)
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names.len(), M31_COUNTS[rank as usize], "{max_risk}");
+    names
+}
+
+/// Asserts `names` is exactly the M3-1 list at `max_risk` and holds none of
+/// the M3-2 tools.
+pub fn assert_m31_tools<S: AsRef<str>>(names: &[S], max_risk: &str) {
+    let mut got: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    got.sort_unstable();
+    assert_eq!(got, m31_tools(max_risk), "--max-risk {max_risk}");
+    for absent in M32_TOOLS {
+        assert!(!got.contains(absent), "{absent} is listed at M3-1");
     }
 }

@@ -846,15 +846,42 @@ fn adr_limits_block() -> String {
     body[..end].trim_end().to_owned()
 }
 
+/// ADR-003 §1 body exactly as written: from after the heading's blank line
+/// to the end of the last bullet, LF line endings.
+fn adr3_limits_block() -> String {
+    let adr = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/design/ADR-003-batch3.md"
+    ))
+    .expect("ADR-003")
+    .replace("\r\n", "\n");
+    let start = adr.find("## 1.").expect("section 1");
+    let body = &adr[start..];
+    let body = &body[body.find("\n\n").unwrap() + 2..];
+    let end = body.find("\n## 2.").expect("end of section 1");
+    body[..end].trim_end().to_owned()
+}
+
 #[test]
 fn limits_constant_is_the_adr_block_byte_for_byte() {
     let block = adr_limits_block();
+    let block3 = adr3_limits_block();
     assert!(block.ends_with("明載。"), "{block}");
+    assert!(block3.contains("`storage.*`") && block3.contains("Job 沒有背景行程"));
     let h = Harness::v2("limits-block");
     for topic in [&["help"][..], &["help", "agent"]] {
         let o = h.run(topic);
         let limits = o.json()["data"]["limits"].as_str().unwrap().to_owned();
-        assert_eq!(limits.trim_end(), block, "{topic:?}");
+        // The ADR-002 §1 block, a blank line, the ADR-003 §1 block.
+        assert_eq!(
+            limits.trim_end(),
+            format!(
+                "{block}
+
+{block3}"
+            ),
+            "{topic:?}"
+        );
     }
     for skill in ["nasone-basics", "nasone-shares", "nasone-users-permissions"] {
         let path = format!(
@@ -880,6 +907,10 @@ fn limits_appear_verbatim_in_help() {
             assert!(o.stdout.contains(l.as_str()), "{topic:?} lacks {l}");
         }
         assert!(o.stdout.contains(approval), "{topic:?} lacks approval note");
+        // ADR-003 §1: the two new limits are in every limits page too.
+        for l in adr3_limits_block().lines().filter(|l| !l.is_empty()) {
+            assert!(o.stdout.contains(l), "{topic:?} lacks {l}");
+        }
     }
     h.tty = false;
     let o = h.run(&["help"]);
@@ -888,6 +919,15 @@ fn limits_appear_verbatim_in_help() {
         assert!(limits.contains(l.as_str()));
     }
     assert!(limits.contains(approval));
+    let adr3: Vec<String> = adr3_limits_block()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(adr3.len(), 3, "{adr3:?}");
+    for l in &adr3 {
+        assert!(limits.contains(l.as_str()), "{l}");
+    }
     let o = h.run(&["help", "agent"]);
     assert_eq!(o.json()["data"]["view"], "agent");
     assert_eq!(

@@ -43,6 +43,8 @@ fn nas(state: &Path, args: &[&str]) -> Run {
         .args(args)
         .env("NASONE_STATE_DIR", state)
         .env_remove("NASONE_PROFILE")
+        .env_remove("NASONE_MOCK_JOB_SECS")
+        .env_remove("NASONE_MOCK_FAULT")
         .output()
         .expect("spawn nas");
     let stdout = String::from_utf8(out.stdout).expect("utf8");

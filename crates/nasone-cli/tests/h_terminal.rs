@@ -19,7 +19,7 @@ use serde_json::json;
 const CAP: &str = "share.delete";
 
 fn media() -> Root {
-    Root::v2("h11", &["media", "keep"])
+    Root::current("h11", &["media", "keep"])
 }
 
 fn last_line(root: &Root) -> serde_json::Value {

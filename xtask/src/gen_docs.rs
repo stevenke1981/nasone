@@ -336,7 +336,14 @@ pub fn render_errors(catalog: &Catalog) -> String {
 const SKILL_TAGS: &[(&str, &[&str])] = &[
     ("nasone-shares", &["share"]),
     ("nasone-users-permissions", &["user", "group", "permission"]),
+    // ADR-003 §11 (L3-06 writes the skill itself): the `storage` tag.
+    ("nasone-storage", &["storage"]),
 ];
+
+/// Capabilities a skill gets by id prefix in addition to its tags. The Job
+/// capabilities carry no tag of their own (only Job starters carry `job`),
+/// and `nasone-storage` documents the whole Job flow (ADR-003 §11).
+const SKILL_ID_PREFIXES: &[(&str, &[&str])] = &[("nasone-storage", &["job."])];
 
 /// Capabilities relevant to a skill: `nasone-basics` gets all of them,
 /// `nasone-<tag>` those tagged `<tag>` (or the tags given in `SKILL_TAGS`).
@@ -348,10 +355,17 @@ fn skill_capabilities<'a>(catalog: &'a Catalog, skill: &str) -> Vec<&'a CatalogC
         Some((_, tags)) => tags.to_vec(),
         None => vec![skill.strip_prefix("nasone-").unwrap_or(skill)],
     };
+    let prefixes: &[&str] = SKILL_ID_PREFIXES
+        .iter()
+        .find(|(name, _)| *name == skill)
+        .map_or(&[], |(_, p)| p);
     catalog
         .capabilities
         .iter()
-        .filter(|c| c.tags.iter().any(|t| tags.contains(&t.as_str())))
+        .filter(|c| {
+            c.tags.iter().any(|t| tags.contains(&t.as_str()))
+                || prefixes.iter().any(|p| c.id.starts_with(p))
+        })
         .collect()
 }
 
@@ -584,6 +598,70 @@ mod tests {
         }
         assert!(!block.contains("share create"), "{block}");
         assert!(!block.contains("No capabilities"), "{block}");
+    }
+
+    /// ADR-003 §11: `nasone-storage` (written by L3-06) gets the storage
+    /// commands and the Job commands, nothing else, and only what the
+    /// registry holds (§11: a skill never shows an unregistered command; at
+    /// M3-1 that excludes the five M3-2 capabilities).
+    #[test]
+    fn storage_skill_block_lists_the_registered_storage_and_job_capabilities() {
+        let c = build_catalog().expect("catalog");
+        let block = render_skill_block(&c, "nasone-storage");
+        for cmd in [
+            "`nas storage disk list`",
+            "`nas storage smart test",
+            "`nas storage pool get",
+            "`nas storage volume list`",
+            "`nas job list",
+            "`nas job get",
+            "`nas job settle",
+            "`nas job cancel",
+        ] {
+            assert!(block.contains(cmd), "{cmd}: {block}");
+        }
+        for other in ["share create", "user list", "doctor run", "audit verify"] {
+            assert!(!block.contains(other), "{other}: {block}");
+        }
+        let registered = |id: &str| c.capabilities.iter().any(|x| x.id == id);
+        for (id, cmd) in [
+            ("storage.volume.create", "storage volume create"),
+            ("storage.pool.create", "storage pool create"),
+            ("storage.pool.delete", "storage pool delete"),
+            ("storage.pool.repair", "storage pool repair"),
+            ("storage.volume.delete", "storage volume delete"),
+        ] {
+            assert_eq!(block.contains(cmd), registered(id), "{id}: {block}");
+        }
+    }
+
+    #[test]
+    fn a_storage_skill_file_is_generated_like_the_others() {
+        let root = temp_root(SKILL);
+        let dir = root.join("skills/nasone-storage");
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(
+            dir.join("SKILL.md"),
+            SKILL.replace("nasone-basics", "nasone-storage"),
+        )
+        .expect("write");
+        let catalog = build_catalog().expect("catalog");
+        let out = outputs(&root, &catalog).expect("outputs");
+        let (_, text) = out
+            .iter()
+            .find(|(rel, _)| rel == "skills/nasone-storage/SKILL.md")
+            .expect("nasone-storage is generated");
+        assert!(text.contains("`nas job settle"), "{text}");
+        assert!(
+            text.contains(
+                "before
+"
+            ) && text.contains(
+                "after
+"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

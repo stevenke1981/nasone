@@ -82,7 +82,7 @@ fn membership(root: &Root, verb: &str, group: &str, user: &str) -> acc::Run {
 
 #[test]
 fn group_member_add_and_remove_run_through_the_binary() {
-    let root = Root::v2("gm-e2e", &[]);
+    let root = Root::current("gm-e2e", &[]);
     let s = root.state();
     let c = nas(&s, &["user", "create", "alice", "--json"]);
     assert_eq!(c.code, 0, "{}", c.env);
@@ -112,7 +112,7 @@ fn group_member_add_and_remove_run_through_the_binary() {
 
 #[test]
 fn group_member_positionals_parse_and_reject_extras() {
-    let root = Root::v2("gm-args", &[]);
+    let root = Root::current("gm-args", &[]);
     let s = root.state();
     // Positionals and flags give the same input.
     let a = nas(

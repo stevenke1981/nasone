@@ -48,7 +48,7 @@ fn mcp_args(access: &str) -> Value {
 /// `docs` with user `admin` at `ro`, committed through dry-run, approve,
 /// redeem: the starting point where `ro` again is a no-change plan.
 fn world(tag: &str) -> Root {
-    let root = Root::v2(tag, &["docs"]);
+    let root = Root::current(tag, &["docs"]);
     let dry = cli(&root, &set_args("ro"), &["--dry-run"]);
     assert_eq!(dry.code, 0, "{}", dry.env);
     let tok = token_of(&dry.env);
@@ -118,7 +118,7 @@ fn cli_no_change_redeem_spends_the_token() {
 
 #[test]
 fn cli_no_change_remove_of_a_missing_entry_spends_the_token() {
-    let root = Root::v2("nochg-none", &["docs"]);
+    let root = Root::current("nochg-none", &["docs"]);
     let entries = permissions(&root);
     let dry = cli(&root, &set_args("none"), &["--dry-run"]);
     assert_eq!(dry.code, 0, "{}", dry.env);

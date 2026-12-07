@@ -536,6 +536,14 @@ impl Harness {
         h
     }
 
+    /// [`Harness::v2`] with the basis fixture `storage.fixture.wipe`
+    /// registered (destructive; its token carries `summary.facts`).
+    pub fn v2_wipe(tag: &str) -> Self {
+        let mut h = Self::v2(tag);
+        h.v2 = Some(v2::world_with_wipe());
+        h
+    }
+
     /// An interactive session: stdout and stderr are terminals and the
     /// controlled terminal answers `answers`.
     pub fn interactive(mut self, answers: &[&str]) -> Self {

@@ -129,7 +129,7 @@ fn issue(p: &mut McpProc) -> String {
 
 #[test]
 fn h21_accept_runs_the_delete_with_an_elicitation_approval() {
-    let root = Root::v2("h21a", &["media", "keep"]);
+    let root = Root::current("h21a", &["media", "keep"]);
     let mut p = start(&root, json!({"elicitation": {}}));
     let tok = issue(&mut p);
 
@@ -191,7 +191,7 @@ fn h21_accept_runs_the_delete_with_an_elicitation_approval() {
 #[test]
 fn h21_decline_and_cancel_approve_nothing_and_are_not_resent() {
     for (answer, outcome) in [("decline", "declined"), ("cancel", "cancelled")] {
-        let root = Root::v2(&format!("h21-{answer}"), &["media"]);
+        let root = Root::current(&format!("h21-{answer}"), &["media"]);
         let mut p = start(&root, json!({"elicitation": {}}));
         let tok = issue(&mut p);
         let before = root.files();
@@ -228,7 +228,7 @@ fn h21_decline_and_cancel_approve_nothing_and_are_not_resent() {
 
 #[test]
 fn h21_a_client_that_did_not_declare_elicitation_is_never_asked() {
-    let root = Root::v2("h21n", &["media"]);
+    let root = Root::current("h21n", &["media"]);
     let mut p = start(&root, json!({}));
     let tok = issue(&mut p);
     let before = root.files();
@@ -318,7 +318,7 @@ fn call_tool_start(p: &mut McpProc, id: u64, tool: &str, args: Value) {
 
 #[test]
 fn h21_timeout_approves_nothing_a_late_accept_is_dropped_and_the_token_then_expires() {
-    let root = Root::v2("h21t", &["media"]);
+    let root = Root::current("h21t", &["media"]);
     root.config(TTL5);
     let mut p = start(&root, json!({"elicitation": {}}));
     let tok = issue(&mut p);
@@ -374,7 +374,7 @@ fn h21_timeout_approves_nothing_a_late_accept_is_dropped_and_the_token_then_expi
 
 #[test]
 fn h21_disconnect_while_the_prompt_is_open_executes_nothing() {
-    let root = Root::v2("h21d", &["media"]);
+    let root = Root::current("h21d", &["media"]);
     let mut p = start(&root, json!({"elicitation": {}}));
     let tok = issue(&mut p);
     let before = root.files();
@@ -407,7 +407,7 @@ fn h21_disconnect_while_the_prompt_is_open_executes_nothing() {
 
 #[test]
 fn h21_an_error_answer_approves_nothing() {
-    let root = Root::v2("h21e", &["media"]);
+    let root = Root::current("h21e", &["media"]);
     let mut p = start(&root, json!({"elicitation": {}}));
     let tok = issue(&mut p);
     let before = root.files();
@@ -450,7 +450,7 @@ fn accept_after(p: &mut McpProc, tok: &str, during: impl FnOnce()) -> Value {
 #[test]
 fn h21_a_policy_change_during_the_wait_is_refused_after_the_accept() {
     // (1) the profile no longer allows the risk.
-    let root = Root::v2("h21p1", &["media"]);
+    let root = Root::current("h21p1", &["media"]);
     let mut p = start(&root, json!({"elicitation": {}}));
     let tok = issue(&mut p);
     let before = root.files();
@@ -477,7 +477,7 @@ fn h21_a_policy_change_during_the_wait_is_refused_after_the_accept() {
 
     // (2) the policy changed but still allows it (an unrelated deny): the
     // token was issued under the old policy.
-    let root = Root::v2("h21p2", &["media"]);
+    let root = Root::current("h21p2", &["media"]);
     let mut p = start(&root, json!({"elicitation": {}}));
     let tok = issue(&mut p);
     let before = root.files();
@@ -497,7 +497,7 @@ fn h21_a_policy_change_during_the_wait_is_refused_after_the_accept() {
     finish_expecting_prompts(p, 1);
 
     // (3) the policy forbids exactly this capability.
-    let root = Root::v2("h21p3", &["media"]);
+    let root = Root::current("h21p3", &["media"]);
     let mut p = start(&root, json!({"elicitation": {}}));
     let tok = issue(&mut p);
     let before = root.files();
@@ -524,7 +524,7 @@ fn h21_a_policy_change_during_the_wait_is_refused_after_the_accept() {
 
 #[test]
 fn h21_a_state_change_during_the_wait_is_refused_after_the_accept() {
-    let root = Root::v2("h21s", &["media"]);
+    let root = Root::current("h21s", &["media"]);
     let mut p = start(&root, json!({"elicitation": {}}));
     let tok = issue(&mut p);
     let before = root.files();
@@ -677,7 +677,7 @@ fn h21_a_large_plan_shows_every_affected_and_removed_item_in_the_prompt() {
     // removals; the human must see all of them, the last one included.
     use acc::ident::{perm_set, share_create, user_create};
     const N: usize = 25;
-    let root = Root::v2("h21l", &[]);
+    let root = Root::current("h21l", &[]);
     let st = root.state();
     user_create(&st, "alice");
     let shares: Vec<String> = (0..N).map(|i| format!("s{i:02}")).collect();

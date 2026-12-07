@@ -240,7 +240,7 @@ fn damaged_and_newer_state_are_distinct_and_preserved_with_or_without_a_lock() {
         br#"{"schema_version":1,"revision":3,"volumes":["volume1"],"shares":[{"name":"NUL","volume":"volume1"}]}"#,
         br#"{"schema_version":1,"revision":3,"volumes":["volume1"],"shares":[{"name":"Photos","volume":"volume1"},{"name":"photos","volume":"volume1"}]}"#,
     ];
-    let newer = br#"{"schema_version":3,"future_layout":{"data":[1,2,3]}}"#;
+    let newer = br#"{"schema_version":4,"future_layout":{"data":[1,2,3]}}"#;
     for with_lock in [true, false] {
         if !with_lock {
             fs::remove_file(temp.profile().join("state.lock")).unwrap();
@@ -255,8 +255,8 @@ fn damaged_and_newer_state_are_distinct_and_preserved_with_or_without_a_lock() {
             match backend.probe() {
                 StateProbe::Corrupt { .. } => assert_eq!(code, ErrorCode::StateCorrupt),
                 StateProbe::NewerVersion {
-                    found: 3,
-                    supported: 2,
+                    found: 4,
+                    supported: 3,
                 } => assert_eq!(code, ErrorCode::StateVersion),
                 probe => panic!("Unexpected state probe: {probe:?}"),
             }

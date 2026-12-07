@@ -10,6 +10,9 @@ use serde_json::{Value, json};
 use crate::audit::analyze;
 use crate::check::{Check, CheckResult, CheckStatus, DoctorCtx};
 use crate::checks_v2::{AuditChain, ClockRegression, TokenKey};
+use crate::checks_v3::{
+    AuditSize, DiskHealthCheck, JobUnsettled, PoolHealth, ShareVolume, VolumeUsage,
+};
 
 /// The check registry: every check, in report order. Single owner: this crate.
 pub fn default_checks() -> Vec<Box<dyn Check>> {
@@ -23,8 +26,14 @@ pub fn default_checks() -> Vec<Box<dyn Check>> {
         Box::new(RegistrySelfcheck),
         Box::new(AuditGap),
         Box::new(AuditChain),
+        Box::new(AuditSize),
         Box::new(TokenKey),
         Box::new(ClockRegression),
+        Box::new(DiskHealthCheck),
+        Box::new(PoolHealth),
+        Box::new(VolumeUsage),
+        Box::new(ShareVolume),
+        Box::new(JobUnsettled),
     ]
 }
 
