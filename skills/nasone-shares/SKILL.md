@@ -1,6 +1,6 @@
 ---
 name: nasone-shares
-description: Use when listing, reading, creating, updating or deleting NASone shares with `nas share` or the share MCP tools (share.list, share.get, share.create, share.update, share.delete), when share.delete needs a plan token and a human approval, when an update must be idempotent, or when a share call fails with E_ALREADY_EXISTS, E_NOT_FOUND, E_VALIDATION or E_PLAN_STALE. Read nasone-basics first.
+description: Use when listing, reading, creating, updating or deleting NASone shares with `nas share` or the share MCP tools (share.list, share.get, share.create, share.update, share.delete), when share.delete needs a plan token and a human approval, when an update must be idempotent, when a share sits on a volume that is degraded or crashed, or when a share call fails with E_ALREADY_EXISTS, E_NOT_FOUND, E_VALIDATION, E_PRECONDITION (volume_unavailable) or E_PLAN_STALE. Read nasone-basics first; volumes and pools are in nasone-storage.
 ---
 
 # NASone shares
@@ -18,6 +18,11 @@ A share is a folder that NASone exposes, and it belongs to one volume. On the mo
 - 本批的 backend 是 mock：`share.delete` 只移除模擬的 share metadata 與權限項目。
 
 使用者已核定（2026-12-07）：在上述限制下於第二批公開 `share.delete`，並在 ADR、`nas help`、skill 明載。
+
+ADR-002 §1 全文繼續有效：沒有 daemon；保證範圍是受控的 `nas`／`nas-mcp` 入口上的計畫、權限與核准檢查；同一 OS 帳號下能直接操作檔案或終端的程式不在保護範圍。本批新增兩條：
+
+- `storage.*` 只讀寫模擬的 metadata。不開啟、不探測、不寫入任何實體磁碟或磁碟區；`data_loss` 描述的是操作語意，`meta.simulated` 標示它是模擬。
+- Job 沒有背景行程。Job 的進度是 mock 依時間模擬出來的；Job 的結果只在有人執行 `job.settle`（或 `nas job wait`）時才寫入狀態。
 
 ## Capabilities
 
@@ -69,8 +74,16 @@ nas share create CON --volume volume1 --dry-run --json
 | Example | Exit | Code | Meaning |
 |---|---|---|---|
 | second create of `media` | 4 | `E_ALREADY_EXISTS` | Name is taken (names compare case-insensitively). Do not retry; use `share get`. |
-| `--volume volume9` | 3 | `E_NOT_FOUND` | The volume does not exist. The `home-4bay` seed provides `volume1`. No volume-listing command exists yet, so ask the user when unsure. |
+| `--volume volume9` | 3 | `E_NOT_FOUND` | The volume does not exist. The `home-4bay` seed provides `volume1`. Look the names up with `nas storage volume list --json`. |
 | `CON` | 2 | `E_VALIDATION` | Windows device names are rejected. Choose another name. |
+
+### Volumes
+
+A share lives on one volume, and a volume belongs to one storage pool (`nasone-storage` covers pools and volumes). Three rules follow from that:
+
+- `share.create` checks the volume's `status`. A `degraded` volume (its pool is degraded or being repaired) still takes shares. A `crashed` volume (its pool has failed) refuses the create with `E_PRECONDITION`, `details.reason = "volume_unavailable"` (exit 7). Input and output do not change; wait for the pool to be repaired, or tell the user.
+- The volume name is matched case-insensitively and stored as the spelling of the volume, as with `share.create` above.
+- A volume that still holds shares cannot be deleted (`volume_in_use`). Delete the shares first (the delete flow below), then the volume. Check `share_count` with `nas storage volume get <NAME> --json`.
 
 ## Update and idempotency
 
@@ -193,8 +206,7 @@ Elicitation is only used when the person started the server with `--approval eli
 | `E_CONFIRMATION_REQUIRED` | 6 | Delete without token (`token_missing`) or before approval (`approval_pending`) |
 | `E_PLAN_STALE` | 6 | `expired`, `state_changed`, `policy_changed`; dry-run again |
 | `E_PLAN_INVALID` | 6 | `replayed`, `input`, `caller`, `capability`, `signature`, `malformed`; dry-run again |
-| `E_PRECONDITION` | 7 | `key_missing` or `audit_chain_broken`; a person must repair the state |
-| `E_STATE_VERSION` | 8 | Profile is still v1: run `nas migrate` (see `nasone-basics`) |
+| `E_PRECONDITION` | 7 | `volume_unavailable` on create (the volume's pool failed; wait or tell the user); `key_missing` or `audit_chain_broken` (a person must repair the state) || `E_STATE_VERSION` | 8 | Profile is still v1: run `nas migrate` (see `nasone-basics`) |
 | `E_NOT_INITIALIZED` | 8 | No state yet: `nas init` |
 
 Discover the full detail for any of these with `nas help share.delete --json` or `nas help errors E_PLAN_STALE --json`.
