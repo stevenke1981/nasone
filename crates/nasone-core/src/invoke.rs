@@ -534,7 +534,6 @@ struct Issued {
 struct Checked {
     payload: TokenPayload,
     digest: String,
-    plan: Plan,
     now: u64,
 }
 
@@ -1431,8 +1430,13 @@ impl LocalInvoker {
     /// [`Invoker::approval_verdict`] runs under the shared lock.
     ///
     /// A re-planned plan with no steps (an idempotent change that already
-    /// holds) is `Unchanged` once the token and its approval verified: no
-    /// commit, so the nonce is not consumed and nothing is audited.
+    /// holds) still commits once the token and its approval verified: step 8
+    /// has no exception for an empty plan, and ADR-001 §5.4 makes the nonce
+    /// single-use with its consumption in the redeeming commit. The commit
+    /// changes no resource, but consumes the nonce, removes the ledger
+    /// record, advances `time_floor`, increments `revision` and appends a
+    /// `commit` line, so a second redeem of the same token is `replayed`
+    /// (step 5). The output is the handler's own (`changed: false`).
     #[allow(clippy::too_many_arguments)]
     fn verdict(
         &self,
@@ -1455,14 +1459,11 @@ impl LocalInvoker {
                 .ok_or_else(|| approval_pending(cap))?;
             (checked, approval)
         };
-        let Checked {
-            payload, plan, now, ..
-        } = checked;
+        let Checked { payload, now, .. } = checked;
         // Step 8: stage the change with the nonce and the time floor.
+        // An empty plan stages no resource change; the commit below still
+        // consumes the nonce (no `Unchanged` shortcut for a redeemed token).
         let output = h.apply(&cx, txn, input)?;
-        if plan.steps.is_empty() {
-            return Ok((output, V2WriteDecision::Unchanged));
-        }
         txn.consume_nonce(ConsumedNonce {
             nonce: payload.nonce.clone(),
             exp: payload.exp,
@@ -1555,7 +1556,6 @@ impl LocalInvoker {
         Ok(Checked {
             digest: token::token_digest(token),
             payload,
-            plan,
             now,
         })
     }
