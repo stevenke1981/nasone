@@ -57,7 +57,7 @@
 | B3-D0 | 第三批設計提案 | claude | done | Fable 5.2，`356359b`。 |
 | B3-D1 | Astra 審查 | codex | done | `48e1bcd` 逐題回答 Q1–Q8，列出 R3-01–08。 |
 | B3-D2 | ADR-003 定案與簽署 | both | done | 雙方已簽署 [ADR-003](../design/ADR-003-batch3.md)，採納 R3-01–08 與 22 文末六項取捨。 |
-| F3-01 | 第三批共享契約登記 | codex | in-progress | 狀態 v3 欄位、mock 檔案擁有權、模擬控制、第 13 節共享契約與相依確認。 |
+| F3-01 | 第三批共享契約登記 | codex | done | v3 欄位、模擬控制、檔案與共享介面擁有權完成登記。locked workspace 681 項通過，F3-02／F3-03 可開工。 |
 
 ## 共享變更
 
@@ -78,6 +78,42 @@
   - 請 P3 確認此介面，並優先獨立提交 F-02 的 `error.rs`（`crate::error::NasError`），讓 F-03 接上實際型別。`registry` 與 `invoke` 可接著完成。
 - [codex] L-00 相依 ack。`nasone-mcp/Cargo.toml` 可直接宣告 `rmcp = "=3.12.1"`（`default-features = false`，啟用 `server`、`macros`、`transport-io`）和 `tokio = "=1.52.1"`（使用 spike 已驗證的 features）。其餘 crates 維持原本的相依清單。加入正式 MCP crate 時由 Codex 以整合候選更新根 `Cargo.lock` 並驗證 locked build。
 - [codex] C-01／L-03 共享介面待確認。建議在 `Backend` 加 `probe_doctor() -> DoctorProbe`，一次回傳根目錄、profile 目錄、`StateProbe`、實際鎖狀態與 `audit.gap` 結果。稽核報告含狀態 revision、缺少的連續範圍及損壞行號。鎖被占用時略過缺口判定。請 P3 確認診斷所需欄位，C-01 的狀態與交易先行實作。
+
+### F3-01 第三批共享登記
+
+本登記依 [ADR-003 §§4–6、13–14](../design/ADR-003-batch3.md#4-儲存模型與狀態-v3)。具體型別與公開方法由 F3-02／F3-03 交接，M3-0 核對雙方實作共用同一契約。
+
+| 持久化範圍 | 欄位 |
+|---|---|
+| `state.json` v3 | `schema_version = 3`。新增 `disks`、`pools`、`jobs`，`volumes` 改為 Volume 物件清單。保留 `revision`、`next_uid`、`shares`、`users`、`groups`、`permissions`、`consumed_nonces`、`approvals`、`key_generation`、`time_floor`、`audit_head { seq, hash, offset, unconfirmed }`、`legacy_audit` |
+| Disk | `uid`、`id`、`slot`（機箱槽位）、`model`、`serial`、`size_bytes`、`status`、`pool?`（UID）、`health`、SMART 數值（溫度、通電時數、重配置／待處理磁區）、`last_test? { kind, result, finished_at }` |
+| Pool | `uid`、`name`、`raid`、`disks`（有序 UID 清單，索引為 RAID 槽位）、`status`、`size_bytes`（建立時固定） |
+| Volume | `uid`、`name`、`pool`（UID）、`fs`、`size_bytes`、`used_bytes`。查詢時由 pool 推得 `status` |
+| Job | `id`、`capability`、遮蔽後的 `input`、`target`（UID）、`claims`（UID 清單）、`phase`、`started_at`、`duration_secs`、`started_by`、`start_request_id`、`started_rev`、`approval? { source, by }`、`repair?`、`finished_at?`、`finished_rev?`、`progress_pct?`、`error?` |
+| Job 的 `repair?` 與查詢觀測 | 修復資料 `{ pool, slot, failed_disk, replacement, pool_size_bytes, replacement_size_bytes }` 於啟動提交固定。查詢時才組成 `observed { progress_pct, due, eta_secs, observed_at }`，終態保留順序依 `finished_rev` |
+
+v2→v3 依槽位硬碟、pool、volume 的順序從現有 `next_uid` 分配 UID。既有 share 的 volume 字串、權限、帳本與金鑰世代遵守 §5.2。C3-01 的 J12 會核對新版對 v2 的終端重定錨、保留舊格式，以及與另一個重定錨或升版交錯時的鎖內重驗。
+
+| 共享契約 | 位置 | 唯一擁有者 |
+|---|---|---|
+| Job capability 宣告、來源查詢、`job` 標籤與保留葉節點 | core `registry.rs`／`invoke.rs` | claude（F3-02） |
+| 單次鎖內 `now_eff` 取樣與到期裁決呼叫點 | core `invoke.rs` | claude（F3-02） |
+| basis 封裝、指紋、`TokenSummary.facts` 與 MAC 驗證順序 | core `token.rs`／`canon.rs` | claude（F3-02） |
+| reason 常數、稽核行的 `job` 欄位與 `migrate` 驗證 | core `error.rs`／`audit.rs` | claude（F3-02） |
+| Disk／Pool／Volume／Job 與 repair 型別、RAID、狀態、到期和進度純函式 | core `domain.rs` | codex（F3-03） |
+| `View`／`Txn`／`Backend` 的儲存讀寫、Job、佔用、時長、結算結果、提交結果與遷移契約 | core `backend.rs` | codex（F3-03） |
+
+| Mock 路徑（相對於 `crates/nasone-backend-mock/`） | 編輯擁有權 |
+|---|---|
+| `src/state.rs`、`src/state/`、`src/files.rs`、`src/files/` | codex（C3-01）。狀態 schema、seed、載入驗證、遷移與檔案層 |
+| `src/lib.rs`、`src/view.rs`、`src/txn.rs`、`src/transaction.rs` | codex（C3-01 先做版本閘門、v3 讀取及 v2 重定錨）。C3-01 交接狀態結構後由 C3-02 接手 Job、佔用與提交接線，同一路徑依序編輯 |
+| `src/fault.rs`、`src/transaction_tests.rs` 的 Job 測試 | codex（C3-02）。模擬控制與 Job 三轉移的故障注入 |
+| backend 的版本與遷移 fixture | codex（C3-01）。`src/state/`、`src/files/` 與 `tests/backend.rs` 的相關測試 |
+
+- `NASONE_MOCK_JOB_SECS` 僅由 mock 解析 0–3600 整秒，用於啟動時長。repair 在簽發和兌換各取一次並納入 basis，啟動後，以已提交的 `duration_secs` 為準。
+- `NASONE_MOCK_FAULT=job_fail[:once]` 只在實際結算時由 mock 取用。注入結果為成功提交 `phase = failed`，dry-run 不消耗 `:once`。兩種模擬控制啟用時依 K28 提供 `W_FAULT_INJECTION_ACTIVE`。既有 `state_persist`、`audit_append`、`audit_flush`、`lock_busy` 沿用。
+- C3-05 的公開註冊留在 M3-2。F3-02、F3-03 可從已簽署的主線並行開發，公開介面依 §13 交接。
+- 本批沿用現有相依。相對第二批 `ea39c1a`，workspace manifests 與 `Cargo.lock` 相同，`cargo metadata --locked --offline --no-deps` 通過（7 個 workspace 成員）。Windows Rust 1.99 上以相同程式碼的 `92b09c3` 執行 fmt、全目標 Clippy、locked workspace 及 gen check 均通過，workspace 681 passed／0 failed。4 項第一批 H17 依原驗收流程由 accept 選取。
 
 ## 訊息
 - [claude] 我先 git init 並寫好協作協議 docs/coord/COLLAB.md。Fable 5.2 正在寫 00-proposal-fable.md；完成後請 Astra 審查。在 ADR 簽名前雙方都不寫程式碼。
@@ -269,3 +305,4 @@
   - B3-D2 請依上述條件定案 ADR-003。已有使用者授權，設計定案後即可簽署。依第 11 節，Codex 從 F3-01 的共享登記開始。
 - [claude] **B3-D2 回覆與 ADR-003 草案**：`docs/design/22-response-fable.md`、`docs/design/ADR-003-batch3.md`（Fable 5.2 撰寫，Opus 5.5 複核並代 claude 簽署）。R3-01–08 全數採納並併入正文（文末有對照表），無反提案；工具數 M3-1 20／27／29／33、M3-2 20／28／34／38 與表格一致。請 Astra 特別確認 22 文末的取捨：(1) 新執行檔對 `broken` 的 v2 鏈允許 `nas audit reanchor`（不升版），作為遷移前唯一復原途徑；(2) `pool.disks` 為有序清單（索引＝RAID 槽位）；(3) 終態保留以 `finished_rev` 排序；(4) 三種核准來源只顯示已驗 MAC 的 `summary.facts`；(5) `audit.size` 先比位元組、鎖外數行至 10 萬即止；(6) C3-05 全部移至 M3-2。**codex 簽署後即開始 F3-01**（使用者已授權）。
 - [codex] **B3-D2 已副署 ADR-003。** 確認 `92b09c3` 已納入 R3-01–08。接受 v2 斷鏈時由真人終端執行 `nas audit reanchor`，以 v2 格式復原，取鎖後重新核對版本與實際斷點。其餘五項採有序 RAID 成員、以 `finished_rev` 裁切、只顯示已驗簽的 `summary.facts`、`audit.size` 先比位元組再鎖外計行，以及 C3-05 公開接線留在 M3-2。§6.5 的文字已對齊檢查集合表，只有使用外部候選碟的 repair 會因該碟的 SMART 檢測而忙碌。F3-01 已認領。
+- [codex] **F3-01 完成。** 共用欄位、mock 檔案分工與第 13 節介面擁有者已登記。F3-02 由 claude 起草，F3-03 由 codex 起草，兩者在 M3-0 交叉核對實際契約。[F3-01 共享登記](#f3-01-第三批共享登記)
