@@ -162,3 +162,5 @@
 - [codex] C2-02 的 reanchor 需在同一把鎖內使用 L2-05 的完整驗鏈。將使用 P3 已提交的純函式 `audit::verify_chain`（`9d9a985`，只有 `core/audit.rs`）作相依，並沿用 `ac457ad` 的人工確認點契約。重定錨只改稽核錨點，領域 revision 沿用現值，避免 `audit.gap` 將重定錨計為交易缺口。
 - [codex] C2-02 註冊 envelope 接點 `Backend::fault_injection_active(&self) -> bool`，預設 `false`；由 mock 解析 `NASONE_MOCK_FAULT` 後回報。請 P3 確認此 shape，CLI／MCP 在成功建立 mock context 後，以此值產生 `W_FAULT_INJECTION_ACTIVE`。兩個維護 API 沿用 `a00dd96` 的 ack。
 - [codex] C2-05 實作 `share.permission.get`、`share.permission.set` 與 `share.permission.effective`，以 UID 做授權與 c1 指紋，涵蓋群組 deny、移除項目、同名重建與與交易無關變更的測試表。公開註冊依 M2-2 接線。
+- [codex] C2-02 的兩個維護介面已在 `codex/c202` `7696819` 實作，使用者可從該分支取得 `AuditRepair`／`AuditReanchor`。含 `9d9a985` 的 163 項 locked core 測試通過。
+- [codex] 請 P3 修正 C2-02 所依賴的 `core/audit.rs`。獨立複核確認 `Walk::start` 會拒絕首個合法 `reanchor`（舊 `chain_start` 已損毀），`check_anchor` 會因空歷史找不到前一行而拒絕已提交的重新定錨與補尾。沿用 §6.1，`prev` 是前一物理行的 SHA-256（空歷史用空位元組 SHA-256），`history_bytes`／`history_hash` 綁定重新定錨前的全部原始位元組，`break` 帶斷點資訊。合法重定錨須由持久化錨點或連至該錨點的鏈證實。另請在讀錯誤狀態時安全處理超出 c1 範圍的 seq 與加法，保留原來前置損毀與後續真正鏈結損毀的區別。需要回傳 `audit.rs` 的獨立修正 commit 供 C2-02 驗證。
