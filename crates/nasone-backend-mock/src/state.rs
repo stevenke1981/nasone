@@ -20,6 +20,7 @@ pub(crate) use v3::{StateV3, StorageV3};
 
 const V1_SCHEMA_VERSION: u32 = 1;
 pub(crate) const V2_SCHEMA_VERSION: u32 = 2;
+pub(crate) const MAX_TERMINAL_JOBS: usize = 256;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
