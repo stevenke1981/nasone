@@ -1245,7 +1245,12 @@ fn h19_a_no_change_redeem_still_consumes_the_token() {
 
     let first = c.redeem(&st, &tok);
     assert_eq!(first.code, 0, "{}", first.env);
-    assert_eq!(first.env["meta"]["revision"], json!(rev + 1), "{}", first.env);
+    assert_eq!(
+        first.env["meta"]["revision"],
+        json!(rev + 1),
+        "{}",
+        first.env
+    );
     assert_eq!(root.revision(), rev + 1, "a no-change redeem commits");
     let lines = root.audit_lines();
     assert_eq!(lines.len(), lines_before + 1, "one audit line: {lines:?}");
