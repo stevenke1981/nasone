@@ -201,3 +201,100 @@ Remove-Item -LiteralPath $resolvedFixture -Recurse -ErrorAction Stop
 ```
 
 [C2-01 Windows ACL 測試](https://github.com/stevenke1981/nasone/blob/b985b1150e6f794dbc051e9a7b15044202615592/crates/nasone-backend-mock/src/files/key/windows_tests.rs) · [C2-01 遷移與輪替測試](https://github.com/stevenke1981/nasone/blob/b985b1150e6f794dbc051e9a7b15044202615592/crates/nasone-backend-mock/src/files/v2_tests.rs) · [C2-02 金鑰故障注入測試](https://github.com/stevenke1981/nasone/blob/e6d408b7b84a55431cebbddb62d5b2a0810dcb9f/crates/nasone-backend-mock/src/transaction_tests.rs#L790)
+
+## Claude 側獨立重現
+
+這是 ADR-002 §10 要求的「另一方」重現（X2-02、M2-1 門檻）。上文為 Codex 的原始記錄，未更動。
+
+### 環境與候選版本
+
+| 項目 | 內容 |
+|---|---|
+| 候選 | `claude/dev` `36e0f8d`（M2-1 候選：main 加 C2-01／C2-02／C2-03／C2-05，`nas init` 直接建立 v2 與金鑰）。獨立 worktree `claude/h13-repro` |
+| 系統 | Windows 11 Pro build 22631，非提升權限的 PowerShell 7，cargo 1.99（`x86_64-pc-windows-gnu`），皆以 `--locked` 建置 |
+| 檔案系統 | fixture 位於系統暫存目錄下新建的 `<fixture>`，磁碟 C 為 NTFS。C、D、F、G 均為 NTFS |
+| fixture | 全部在 `<fixture>` 內。結束後刪除。未改動 fixture 以外任何 ACL，也未使用使用者的真實 state 目錄 |
+
+### 與原文程序的調整
+
+1. 本候選不含 Codex 當時用的 `bb04370`／`b985b11`／`e6d408b7` 三個 worktree。這三個版本的後端程式已併入候選，故所有 `cargo test` 都在候選的同一個 worktree 執行，測試名稱相同，只是模組路徑不同（`files::key::platform::tests::...`、`files::v2::tests::...`、`transaction_tests::...`）。
+2. 本文件本身不在候選分支（它在 main `4f217e3`）。以 `git show 4f217e3:docs/design/H13-key-protection-evidence.md` 取入，本次提交只新增此檔並附上本節。
+3. `init` 在候選上直接建立 v2：`init` 後 profile 內已有 `token.key`、`state.json`、`audit.jsonl`、`state.lock`。接著執行 `migrate` 為無操作，exit 0，`schema_version=2`、`revision=0`。其餘步驟照原順序執行，不另行等價改寫。
+4. 不另建 Codex 的三個 worktree，也不用 `--offline`。
+5. 主控台輪替的測試支援（`tests/acc/pty.rs`、`tests/support/conpty_ffi.rs`、`h_terminal.rs`）只在 `claude/x201a`（`cb9f4e6`，相對候選僅新增測試與 `xtask/src/accept.rs`）。執行時暫時將 `crates/nasone-cli/tests` 取自 `cb9f4e6`，跑完已還原，工作樹沒有留下該測試檔。
+
+### 結果
+
+| 情境 | 結果 | 實測 |
+|---|---|---|
+| A 寬鬆父目錄下建立金鑰 | PASS | 父目錄含繼承的 `Everyone:(F)`；`token.key` 只有目前帳號與 SYSTEM，`AreAccessRulesProtected=True`。`doctor` exit 20（其他檢查的警告），`token.key` `status=ok`、`protection=ok`、`key_generation=1`、`state_key_generation=1`、`generation_match=true` |
+| B 建立後加入其他主體 | PASS | `icacls /grant *S-1-1-0:R` 後，`doctor` exit 21，`token.key` `status=fail`、`E_PRECONDITION`／`key_unprotected`、`protection=failed`。`state.json` 與 `audit.jsonl` 的 SHA-256 前後相同 |
+| C 不支援持久 ACL | PASS（旗標注入）、NOT_RUN（實體磁碟區） | `unsupported_volume_classification_uses_injected_flags` 通過。實體磁碟區見下方手動步驟 |
+| D 金鑰消失 | PASS | 刪除 `token.key` 後：`doctor` exit 21，`file_present=false`、`protection=not_checked`、`E_PRECONDITION`／`key_missing`。`migrate` exit 7，`E_PRECONDITION`、`details.reason=key_missing`。`init` exit 4，`E_ALREADY_EXISTS`。`share list` exit 0。profile 內沒有 `token.key*`、`.token-key-*`。狀態與稽核 SHA-256 不變 |
+| E 輪替與中斷續跑（後端） | PASS | `real_ntfs_migrate_rerun_restores_only_committed_bytes_and_leaves_key_creation_to_rotate`、`real_ntfs_rotation_resumes_a_committed_generation_after_rename_sharing_violation` 各 1 通過 |
+| E 輪替（真實 CLI 與控制終端） | PASS | 見下方「控制終端輪替」 |
+| E 輪替中斷（真實 CLI，持有 handle 後改名失敗） | NOT_RUN | 無法在無控制終端的 shell 驅動；現有 ConPTY 測試不含此情境。以後端測試為準，見上列 |
+| F 發布失敗 | PASS | `real_ntfs_publish_error_leaves_the_existing_file_and_deletes_the_temporary_file` 通過 |
+| F 建立失敗與金鑰故障注入 | PASS | `key_faults_do_not_publish_new_key_bytes_or_modify_a_read_snapshot` 通過。CLI 層 `h17_ii_b_a_key_failure_after_commit_needs_rotate_and_migrate_never_makes_a_key` 通過 |
+| 整批 | PASS | `cargo test --locked -p nasone-backend-mock --lib files::` 11 項通過。整個 `--lib` 30 項通過 |
+
+`icacls` 摘錄（帳號與路徑已匿名）：
+
+```text
+# 新金鑰的直接父目錄
+<fixture>\wide\profiles\default Everyone:(I)(OI)(CI)(F)
+                                NT AUTHORITY\SYSTEM:(I)(OI)(CI)(F)
+                                <CURRENT_USER>:(I)(OI)(CI)(F)
+
+# 建立後
+<fixture>\wide\profiles\default\token.key <CURRENT_USER>:(F)
+                                          NT AUTHORITY\SYSTEM:(F)
+
+# 增加 Everyone 讀取權後
+<fixture>\wide\profiles\default\token.key Everyone:(R)
+                                          <CURRENT_USER>:(F)
+                                          NT AUTHORITY\SYSTEM:(F)
+```
+
+### 控制終端輪替（原 NOT_RUN 項目 1）
+
+使用 X2-01a 的 ConPTY 支援（`tests/support/conpty_ffi.rs`、`tests/acc/pty.rs`），在 `cb9f4e6` 的測試上對候選的 `nas.exe` 執行。Codex 環境的控制終端啟動回 Windows error 5；本次在非提升權限下 ConPTY 正常啟動，無此錯誤。
+
+`cargo test --locked -p nasone-cli -- rotate h13 --include-ignored --test-threads=1`：
+
+| 測試 | 結果 |
+|---|---|
+| `h13_key_rotate_replaces_the_key_and_old_tokens_stop_verifying` | PASS。無主控台回 `E_CONFIRMATION_REQUIRED`／`approval_pending` 且狀態不變。輸入錯誤名稱 `nope` 回 exit 6、不變。輸入 `default` 回 exit 0。世代加 1、金鑰位元組改變、無 `.next`、末行 `kind=rekey`、`audit verify` exit 0。舊世代 token 回 `reason signature` |
+| `h13_rotate_invalidates_pending_tokens_and_approvals` | PASS |
+| `h13_a_missing_key_closes_high_risk_only_and_rotate_recovers` | PASS |
+| `h13_a_key_readable_by_other_principals_is_key_unprotected` | PASS（授 `Users:(R)` 後高風險回 `E_PRECONDITION`／`key_unprotected`，write 層不受影響） |
+| `key_rotate_needs_a_terminal_and_the_profile_name`（l202） | PASS |
+| `h17_ii_b_a_key_failure_after_commit_needs_rotate_and_migrate_never_makes_a_key` | PASS |
+
+另以管線執行 `nas --json key rotate`：exit 6，`E_CONFIRMATION_REQUIRED`、`reason=approval_pending`、`terminal=stderr_not_terminal`，profile 檔案不變。
+
+註記：`h_terminal.rs` 上述 H13 測試在 `cb9f4e6` 仍標 `#[ignore = "needs C2-02 + C2-03"]`，需加 `--include-ignored` 才會執行。候選已含 C2-02／C2-03，建議移除標記。同檔 `h11_password_stdin_and_console_confirmation_combine` 失敗（標記為 needs C2-04，`user.create` 等尚未接入），與 H13 無關，另行追蹤。
+
+### 與 Codex 結果的差異
+
+1. `init` 已建立金鑰，`migrate` 為無操作（版本差異，非行為退化）。檢查結果與 Codex 的 `init` 後 `migrate` 一致。
+2. 控制終端輪替從 NOT_RUN 變 PASS。
+3. 輪替中斷的真實 CLI 路徑仍為 NOT_RUN，後端 PASS 與 Codex 相同。
+4. 所有 A／B／D 的錯誤碼、reason、`doctor` exit 20／21、`migrate` exit 7、`init` exit 4 與 Codex 完全一致。
+5. 測試模組路徑與先前不同（見調整第 1 點）；未見失敗或警告導致的行為差異。
+
+### 手動步驟：實體不支援 ACL 的磁碟區（原 NOT_RUN 項目 2）
+
+本機沒有 FAT32／exFAT 磁碟區，也未建立。自動化替代是上述旗標注入測試。有條件的人請在非提升權限下：
+
+1. 將 USB 隨身碟格式化為 exFAT（`Get-Volume -DriveLetter X` 確認 `FileSystemType` 為 `exFAT`）。
+2. 在其上建立新子目錄當 state dir，例如 `X:\h13-fixture`。
+3. 執行 `nas --state-dir X:\h13-fixture --profile default --json init --seed home-4bay`。預期因金鑰建立階段判定磁碟區不支援持久 ACL，`init` 回 exit 10／`E_PARTIAL`，`error.details.cause` 帶 `E_PRECONDITION`／`key_unprotected`。profile 內只有狀態與稽核檔，沒有 `token.key`、`token.key.next`、`.token-key-*.tmp`。
+4. 執行 `nas ... doctor`，預期 `token.key` 為 `fail`，reason `key_missing`；高風險操作回 `E_PRECONDITION`／`key_missing`；`nas key rotate` 同樣不能產生金鑰。
+5. 記錄磁碟區檔案系統、實際 envelope 與 exit code，刪除該子目錄。
+
+若 exFAT 回的不是上述碼，而是 `E_UNSUPPORTED`／`platform_not_verified`，表示該磁碟區的旗標與檔案系統名稱未被判定函式辨識，應回報（判定函式測試已涵蓋兩條分支）。
+
+### 清理
+
+fixture 根目錄與本次測試在系統暫存目錄建立的 `nasone-cli-test-*` 目錄已刪除；worktree 的 `target/` 建置快取於結束時刪除。
