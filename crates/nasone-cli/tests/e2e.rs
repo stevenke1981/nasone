@@ -188,7 +188,7 @@ fn doctor_exit_codes_and_forms() {
         .filter(|c| c["status"] == "warn")
         .map(|c| c["id"].as_str().unwrap())
         .collect();
-    assert_eq!(warns, ["backend.mode"]);
+    assert_eq!(warns, ["backend.mode"], "`nas init` creates a v2 profile");
     let again = nas(&s, &["doctor", "run"]);
     assert_eq!(again.code, 20);
     assert_eq!(again.env["data"]["summary"], r.env["data"]["summary"]);

@@ -41,3 +41,9 @@ pub fn build_registry(
 pub fn share_registry(handle: &nasone_doctor::RegistryHandle, registry: &Arc<Registry>) {
     let _ = handle.set(Arc::clone(registry));
 }
+
+/// Whether the opened backend injects faults (`NASONE_MOCK_FAULT`, ADR-002
+/// §9); see `Backend::fault_injection_active`.
+pub fn fault_injection_active(backend: &dyn Backend) -> bool {
+    backend.fault_injection_active()
+}

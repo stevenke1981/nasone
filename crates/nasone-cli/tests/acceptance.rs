@@ -81,11 +81,13 @@ fn g2_duplicate_cli_then_mcp_and_reverse_have_equal_errors() {
         second_mcp["error"]["retryable"]
     );
 
-    // Exactly one share and one audit line in each root.
+    // Exactly one share and one commit in each root; the duplicate is not
+    // a commit (the log is `chain_start` + that commit).
     for r in [&a, &b] {
         let l = nas(&r.state(), &["share", "list"]);
         assert_eq!(shares_of(&l.env), ["media"]);
-        assert_eq!(r.audit_lines().len(), 1);
+        assert_eq!(r.commit_lines().len(), 1);
+        assert_eq!(r.audit_lines().len(), 2);
     }
 }
 
@@ -159,8 +161,15 @@ fn g3_concurrent_different_names_both_kept() {
         let before = nas(&root.state(), &["share", "list"]).env["meta"]["revision"]
             .as_u64()
             .expect("revision");
-        let cx = nas_create_spawn(&root.state(), &x);
-        let cy = nas_create_spawn(&root.state(), &y);
+        // Sync point: the test holds the real state.lock, so both children
+        // are queued on it before either can commit.
+        let held = root.hold_state_lock();
+        let mut kids = [
+            nas_create_spawn(&root.state(), &x),
+            nas_create_spawn(&root.state(), &y),
+        ];
+        held.release_after_children_queue(&mut kids, std::time::Duration::from_millis(300));
+        let [cx, cy] = kids;
         let (rx, ry) = (nas_wait(cx), nas_wait(cy));
         assert_eq!(rx.code, 0, "pair {i}: {}", rx.env);
         assert_eq!(ry.code, 0, "pair {i}: {}", ry.env);
@@ -180,8 +189,13 @@ fn g3_concurrent_different_names_both_kept() {
     assert_eq!(shares_of(&l.env).len(), pairs * 2);
     assert_eq!(l.env["meta"]["revision"], json!(pairs * 2));
 
-    let audit = root.audit_lines();
+    let audit = root.commit_lines();
     assert_eq!(audit.len(), pairs * 2, "one audit line per commit");
+    assert_eq!(
+        root.audit_lines().len(),
+        pairs * 2 + 1,
+        "only chain_start besides"
+    );
     let mut revs: Vec<u64> = audit
         .iter()
         .map(|a| a["revision"].as_u64().expect("revision"))
@@ -202,9 +216,12 @@ fn g4_concurrent_same_name_exactly_one_wins() {
     let rounds = 3;
     for round in 0..rounds {
         let name = format!("dup{round}");
-        let children: Vec<_> = (0..procs)
+        // Sync point: the real state.lock is held until all are queued.
+        let held = root.hold_state_lock();
+        let mut children: Vec<_> = (0..procs)
             .map(|_| nas_create_spawn(&root.state(), &name))
             .collect();
+        held.release_after_children_queue(&mut children, std::time::Duration::from_millis(300));
         let runs: Vec<Run> = children.into_iter().map(nas_wait).collect();
         let ok = runs.iter().filter(|r| r.code == 0).count();
         assert_eq!(ok, 1, "round {round}: exactly one success");
@@ -223,9 +240,14 @@ fn g4_concurrent_same_name_exactly_one_wins() {
         assert_eq!(l.env["meta"]["revision"], json!(round + 1));
     }
     assert_eq!(
-        root.audit_lines().len(),
+        root.commit_lines().len(),
         rounds,
         "one audit line per winner"
+    );
+    assert_eq!(
+        root.audit_lines().len(),
+        rounds + 1,
+        "only chain_start besides"
     );
 }
 
@@ -243,9 +265,12 @@ fn g5_smoke_through_acceptance_harness() {
     assert_eq!(
         names,
         [
+            "nas_audit_verify",
             "nas_doctor_run",
             "nas_share_create",
+            "nas_share_get",
             "nas_share_list",
+            "nas_share_update",
             "nas_system_info"
         ]
     );
@@ -627,11 +652,22 @@ fn g11_deleted_middle_audit_line() {
         .lines()
         .filter(|l| !l.contains("\"revision\":2,") && !l.contains("\"revision\":2}"))
         .collect();
-    assert_eq!(kept.len(), 3);
+    assert_eq!(kept.len(), 4, "chain_start and commits 1, 3, 4");
     std::fs::write(root.audit(), kept.join("\n") + "\n").unwrap();
 
+    // On a v2 chain a deleted line also breaks the hash chain: doctor fails
+    // (`audit.chain`) and still reports the revision gap (`audit.gap`).
     let d = nas(&root.state(), &["doctor", "--json"]);
-    assert_eq!(d.code, 20, "{}", d.env);
+    assert_eq!(d.code, 21, "{}", d.env);
+    let chain = doctor_check(&d.env, "audit.chain");
+    assert_eq!(chain["status"], json!("fail"), "{chain}");
+    let codes: Vec<&str> = chain["evidence"]["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .filter_map(|f| f["code"].as_str())
+        .collect();
+    assert!(codes.contains(&"prev_mismatch"), "{chain}");
     let ev = audit_evidence(&d.env);
     assert_eq!(ev["state_revision"], json!(4));
     assert_eq!(
@@ -657,13 +693,6 @@ fn g11_deleted_middle_audit_line() {
     );
 }
 
-/// Makes the audit append fail for real: `audit.jsonl` is a directory.
-fn break_audit(root: &Root) {
-    let p = root.audit();
-    let _ = std::fs::remove_file(&p);
-    std::fs::create_dir(&p).expect("mkdir audit.jsonl");
-}
-
 fn assert_partial(env: &Value, revision: u64) {
     assert_eq!(env["ok"], json!(false), "{env}");
     let e = &env["error"];
@@ -676,10 +705,15 @@ fn assert_partial(env: &Value, revision: u64) {
 
 #[test]
 fn g11_audit_append_failure_is_e_partial_via_cli() {
+    // The append fails after the state replacement (ADR-002 §9 / K16: the
+    // mock's `audit_append` fault point, not a hand-made broken file).
     let root = Root::with_shares("g11pc", 1);
-    break_audit(&root);
 
-    let r = nas_create(&root.state(), "half");
+    let r = nas_env(
+        &root.state(),
+        &create_args_ref("half"),
+        &[(FAULT, "audit_append")],
+    );
     assert_eq!(r.code, 10, "{}", r.env);
     assert_partial(&r.env, 2);
     assert_eq!(r.env["data"], Value::Null);
@@ -701,12 +735,127 @@ fn g11_audit_append_failure_is_e_partial_via_cli() {
 #[test]
 fn g11_audit_append_failure_is_e_partial_via_mcp() {
     let root = Root::with_shares("g11pm", 1);
-    break_audit(&root);
 
-    let mut p = root.mcp(&[]);
+    let mut p = spawn_mcp_env(&root.state(), &[], &[(FAULT, "audit_append")]);
     let e = mcp_create(&mut p, "half");
     assert_partial(&e, 2);
     let l = mcp_call(&mut p, "nas_share_list", json!({}));
     mcp_finish(p);
     assert_eq!(shares_of(&l), ["s1", "half"]);
+}
+
+// ---------------------------------------------------------------------------
+// Fault injection (ADR-002 §9): NASONE_MOCK_FAULT=<point>[:once], read by the
+// mock (C2-02) and only passed to the child process under test.
+// ---------------------------------------------------------------------------
+
+const FAULT: &str = "NASONE_MOCK_FAULT";
+
+fn has_warning(env: &Value, code: &str) -> bool {
+    env["warnings"]
+        .as_array()
+        .is_some_and(|w| w.iter().any(|x| x["code"] == json!(code)))
+}
+
+#[test]
+fn fault_audit_append_is_e_partial_via_cli() {
+    let root = Root::with_shares("fpc", 1);
+    let r = nas_env(
+        &root.state(),
+        &create_args_ref("half"),
+        &[(FAULT, "audit_append")],
+    );
+    assert_eq!(r.code, 10, "{}", r.env);
+    assert_partial(&r.env, 2);
+    assert!(has_warning(&r.env, "W_FAULT_INJECTION_ACTIVE"), "{}", r.env);
+    // Without the variable the share exists and the revision advanced.
+    let l = nas(&root.state(), &["share", "list"]);
+    assert_eq!(shares_of(&l.env), ["s1", "half"]);
+    assert!(!has_warning(&l.env, "W_FAULT_INJECTION_ACTIVE"));
+}
+
+#[test]
+fn fault_audit_append_is_e_partial_via_mcp() {
+    let root = Root::with_shares("fpm", 1);
+    let mut p = spawn_mcp_env(&root.state(), &[], &[(FAULT, "audit_append")]);
+    let e = mcp_create(&mut p, "half");
+    assert_partial(&e, 2);
+    assert!(has_warning(&e, "W_FAULT_INJECTION_ACTIVE"), "{e}");
+    mcp_finish(p);
+}
+
+#[test]
+fn fault_once_fires_only_for_the_first_matching_point() {
+    let root = Root::with_shares("fonce", 0);
+    let mut p = spawn_mcp_env(&root.state(), &[], &[(FAULT, "audit_append:once")]);
+    assert_partial(&mcp_create(&mut p, "a"), 1);
+    let second = mcp_create(&mut p, "b");
+    assert_eq!(second["ok"], json!(true), "{second}");
+    mcp_finish(p);
+}
+
+#[test]
+fn fault_state_persist_leaves_state_bytes_unchanged() {
+    let root = Root::with_shares("fsp", 1);
+    let before = std::fs::read(root.state_json()).expect("state");
+    let r = nas_env(
+        &root.state(),
+        &create_args_ref("x"),
+        &[(FAULT, "state_persist")],
+    );
+    assert_ne!(r.code, 0, "{}", r.env);
+    assert_ne!(r.err_code(), "E_PARTIAL", "{}", r.env);
+    assert_eq!(std::fs::read(root.state_json()).expect("state"), before);
+}
+
+#[test]
+fn fault_lock_busy_reports_e_busy() {
+    let root = Root::with_shares("flb", 1);
+    let r = nas_env(
+        &root.state(),
+        &create_args_ref("x"),
+        &[(FAULT, "lock_busy")],
+    );
+    assert_eq!(r.err_code(), "E_BUSY", "{}", r.env);
+}
+
+#[test]
+fn fault_unknown_point_is_e_validation() {
+    let root = Root::with_shares("funk", 0);
+    let r = nas_env(
+        &root.state(),
+        &["share", "list"],
+        &[(FAULT, "no_such_point")],
+    );
+    assert_eq!(r.err_code(), "E_VALIDATION", "{}", r.env);
+}
+
+fn create_args_ref(name: &str) -> Vec<&str> {
+    // Leaked on purpose: tiny, test-only, keeps the helper signature simple.
+    let owned: Vec<&'static str> = create_args(name)
+        .into_iter()
+        .map(|s| &*Box::leak(s.into_boxed_str()))
+        .collect();
+    owned
+}
+
+#[test]
+fn fault_warning_is_on_every_envelope_via_both_entries() {
+    let root = Root::with_shares("fwarn", 1);
+    let env = [(FAULT, "state_persist")];
+    // A read that triggers no fault still carries the warning.
+    let r = nas_env(&root.state(), &["share", "list"], &env);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert!(has_warning(&r.env, "W_FAULT_INJECTION_ACTIVE"), "{}", r.env);
+    let mut p = spawn_mcp_env(&root.state(), &[], &env);
+    let l = mcp_call(&mut p, "nas_share_list", json!({}));
+    assert!(has_warning(&l, "W_FAULT_INJECTION_ACTIVE"), "{l}");
+    mcp_finish(p);
+    // A usage error never reaches the backend: no warning.
+    let u = nas_env(&root.state(), &["no-such-command"], &env);
+    assert!(
+        !has_warning(&u.env, "W_FAULT_INJECTION_ACTIVE"),
+        "{}",
+        u.env
+    );
 }

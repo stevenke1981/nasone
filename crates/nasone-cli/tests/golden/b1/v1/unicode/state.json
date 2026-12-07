@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "revision": 2,
+  "volumes": [
+    "volume1"
+  ],
+  "shares": [
+    {
+      "name": "media",
+      "volume": "volume1",
+      "description": "Family photos"
+    },
+    {
+      "name": "backup",
+      "volume": "volume1",
+      "description": "備份"
+    }
+  ]
+}

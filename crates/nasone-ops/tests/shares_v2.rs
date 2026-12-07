@@ -1,6 +1,3 @@
-#[path = "../src/shares.rs"]
-mod shares;
-
 use std::collections::BTreeMap;
 
 use nasone_core::backend::{
@@ -201,7 +198,7 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         let mut registry = Registry::new();
-        shares::register(&mut registry).unwrap();
+        nasone_ops::register_all(&mut registry).unwrap();
         Self {
             registry,
             profile: Profile::builtin_default(),

@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use nasone_core::invoke::LocalInvoker;
 use nasone_core::policy::{load_profiles_config, resolve_profile, resolve_state_dir_from_env};
-use nasone_mcp::args::{self, Command, USAGE};
-use nasone_mcp::{ServeOptions, compose, serve};
+use nasone_mcp::approval::ElicitationApproval;
+use nasone_mcp::args::{self, ApprovalMode, Command, USAGE};
+use nasone_mcp::{NasMcpServer, ServeOptions, compose, is_listed, serve};
 
 const EXIT_USAGE: u8 = 2;
 
@@ -69,16 +70,21 @@ fn main() -> ExitCode {
         Ok(b) => b,
         Err(e) => return fail(e),
     };
-    let invoker =
-        LocalInvoker::new(Arc::clone(&registry), backend, resolved).with_max_risk(opts.max_risk);
+    // Every call re-reads config.toml for its policy (ADR-002 §4.4), so a
+    // long-lived server never keeps using the startup profile.
+    let invoker = LocalInvoker::new(Arc::clone(&registry), Arc::clone(&backend), resolved)
+        .with_max_risk(opts.max_risk)
+        .with_config_dir(&state_dir);
+    let profile_name = invoker.profile().name.clone();
     eprintln!(
-        "nas-mcp: serving {} tool(s) on stdio (profile `{}`, max-risk {})",
+        "nas-mcp: serving {} tool(s) on stdio (profile `{}`, max-risk {}, approval {})",
         registry
             .iter()
-            .filter(|c| c.spec().risk <= opts.max_risk)
+            .filter(|c| is_listed(c, opts.max_risk))
             .count(),
-        invoker.profile().name,
-        opts.max_risk
+        profile_name,
+        opts.max_risk,
+        opts.approval
     );
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -94,7 +100,13 @@ fn main() -> ExitCode {
     let serve_opts = ServeOptions {
         max_risk: opts.max_risk,
     };
-    let result = runtime.block_on(serve(registry, Arc::new(invoker), serve_opts));
+    let fault = compose::fault_injection_active(&*backend);
+    let mut server =
+        NasMcpServer::new(registry, Arc::new(invoker), serve_opts).with_fault_injection(fault);
+    if opts.approval == ApprovalMode::Elicitation {
+        server = server.with_elicitation(ElicitationApproval::new(backend, profile_name));
+    }
+    let result = runtime.block_on(serve(server));
     // Do not wait on a blocking stdin read if the service ended before EOF.
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
     match result {

@@ -12,12 +12,17 @@ mod audit;
 mod capability;
 mod check;
 mod checks;
+mod checks_v2;
+mod snapshot;
+mod verify;
 
 pub use capability::{
-    DOCTOR_RUN_ID, DoctorEnv, DoctorRun, DoctorRunInput, RegistryHandle, register,
+    AUDIT_VERIFY_ID, AuditVerify, AuditVerifyInput, DOCTOR_RUN_ID, DoctorEnv, DoctorRun,
+    DoctorRunInput, RegistryHandle, register,
 };
 pub use check::{
     Check, CheckResult, CheckStatus, DoctorCtx, DoctorFilter, DoctorReport, Suggestion, Summary,
     run_checks,
 };
 pub use checks::{LockProbe, default_checks, probe_lock};
+pub use verify::{AuditVerifyReport, InvalidLegacyLine, PreChainGaps, RevisionRange};

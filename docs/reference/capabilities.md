@@ -8,10 +8,39 @@ Every capability is available as a `nas` CLI command and as an MCP tool with the
 
 | Capability | CLI | MCP tool | Risk |
 |---|---|---|---|
+| [`audit.verify`](#auditverify) | `nas audit verify` | `nas_audit_verify` | read |
 | [`doctor.run`](#doctorrun) | `nas doctor run` | `nas_doctor_run` | read |
 | [`share.create`](#sharecreate) | `nas share create` | `nas_share_create` | write |
+| [`share.delete`](#sharedelete) | `nas share delete` | `nas_share_delete` | destructive |
+| [`share.get`](#shareget) | `nas share get` | `nas_share_get` | read |
 | [`share.list`](#sharelist) | `nas share list` | `nas_share_list` | read |
+| [`share.update`](#shareupdate) | `nas share update` | `nas_share_update` | write |
 | [`system.info`](#systeminfo) | `nas system info` | `nas_system_info` | read |
+
+## audit.verify
+
+Verify the audit hash chain line by line against the state's anchor.
+
+Reads state and audit.jsonl in one shared-lock snapshot and checks every             line: seq continuity, prev hashes, kinds, torn lines and the anchored tail. `status`             is `complete`, `pending_tail` (committed bytes still to be completed; run `nas audit             repair`) or `broken` (`first_break` names the line and seq). Bytes before the chain             start are only hashed and reported as not verified. It cannot detect someone who             rewrites state.json and recomputes the whole chain, refusal lines cut off after the             anchor, or state and audit restored together to an older snapshot. Needs a v2 profile             (`nas migrate`). Never writes.
+
+- CLI: `nas audit verify`
+- MCP tool: `nas_audit_verify`
+- Risk: read
+- Idempotent: yes
+- Dry-run: not applicable (read-only)
+- Errors: `E_NOT_INITIALIZED`, `E_STATE_CORRUPT`, `E_STATE_VERSION`, `E_UNSUPPORTED`, `E_BACKEND`, `E_BUSY`
+
+Example: Verify the whole chain
+
+```sh
+nas audit verify
+```
+
+MCP `nas_audit_verify` arguments:
+
+```json
+{}
+```
 
 ## doctor.run
 
@@ -28,7 +57,7 @@ Checks platform, config, state directory, state file, lock, backend mode, regist
 
 | Field | CLI flag | Type | Required | Description |
 |---|---|---|---|---|
-| `category` | `--category` | string | no | Only run checks of this category (`env`, `config`, `state`, `backend`, `registry`, `audit`). |
+| `category` | `--category` | string | no | Only run checks of this category (`env`, `config`, `state`, `backend`, `registry`, `audit`, `token`, `clock`). |
 | `check` | `--check` | string | no | Only run this check id, e.g. `state.file`. |
 
 Example: Run every check
@@ -66,7 +95,7 @@ Adds share metadata to an existing logical volume. On the mock backend this crea
 - Risk: write
 - Idempotent: no
 - Dry-run: supported
-- Errors: `E_ALREADY_EXISTS`, `E_NOT_FOUND`
+- Errors: `E_ALREADY_EXISTS`, `E_NOT_FOUND`, `E_STATE_VERSION`
 
 | Field | CLI flag | Type | Required | Description |
 |---|---|---|---|---|
@@ -102,6 +131,66 @@ MCP `nas_share_create` arguments:
 {"description":"Family photos","name":"media","volume":"volume1"}
 ```
 
+## share.delete
+
+Delete a share and its permissions
+
+Removes the share and its explicit permission entries. The mock backend removes simulated metadata only.
+
+- CLI: `nas share delete <NAME>`
+- MCP tool: `nas_share_delete`
+- Risk: destructive
+- Idempotent: no
+- Dry-run: supported
+- Errors: `E_NOT_FOUND`, `E_STATE_VERSION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `name` | `--name` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+
+Example: Preview deletion of the media share and its permissions
+
+Inspect the plan before approving it.
+
+```sh
+nas share delete media --dry-run
+```
+
+MCP `nas_share_delete` arguments:
+
+```json
+{"dry_run":true,"name":"media"}
+```
+
+## share.get
+
+Show a share and its permission summary
+
+Reports the share metadata and, on v2 profiles, counts of explicit permission entries by access level.
+
+- CLI: `nas share get <NAME>`
+- MCP tool: `nas_share_get`
+- Risk: read
+- Idempotent: yes
+- Dry-run: not applicable (read-only)
+- Errors: `E_NOT_FOUND`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `name` | `--name` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+
+Example: Inspect the media share
+
+```sh
+nas share get media
+```
+
+MCP `nas_share_get` arguments:
+
+```json
+{"name":"media"}
+```
+
 ## share.list
 
 List shares
@@ -125,6 +214,36 @@ MCP `nas_share_list` arguments:
 
 ```json
 {}
+```
+
+## share.update
+
+Update a share description
+
+Replaces the share description. Supply null in JSON to clear it.
+
+- CLI: `nas share update <NAME> --description <string>`
+- MCP tool: `nas_share_update`
+- Risk: write
+- Idempotent: yes
+- Dry-run: supported
+- Errors: `E_NOT_FOUND`, `E_STATE_VERSION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `description` | `--description` | string | yes | Replacement description, or null to clear it. |
+| `name` | `--name` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+
+Example: Replace the media share description
+
+```sh
+nas share update media --description 'Family photos and videos'
+```
+
+MCP `nas_share_update` arguments:
+
+```json
+{"description":"Family photos and videos","name":"media"}
 ```
 
 ## system.info

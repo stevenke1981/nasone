@@ -12,11 +12,14 @@
 pub mod compose;
 pub mod json;
 pub mod output;
+pub mod terminal;
 pub mod tree;
 
 mod builtin;
+mod confirm;
 mod help;
 pub mod input;
+mod maint;
 
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Write};
@@ -33,10 +36,11 @@ use nasone_core::policy::{
     DEFAULT_PROFILE, PROFILE_ENV, ResolvedProfile, load_profiles_config, resolve_profile,
     resolve_state_dir,
 };
-use nasone_core::registry::Registry;
+use nasone_core::registry::{Registry, Risk};
 
 pub use compose::{Compose, Production};
 pub use json::Json;
+pub use terminal::{NoTerminal, OpenTerminal, Terminal};
 
 /// Process environment as seen by [`run`].
 pub struct Runtime<'a> {
@@ -44,10 +48,16 @@ pub struct Runtime<'a> {
     pub env: &'a dyn Fn(&str) -> Option<OsString>,
     /// Whether stdout is a terminal (decides the `--json` default).
     pub stdout_is_terminal: bool,
+    /// Whether stderr is a terminal (a condition for confirmation prompts,
+    /// ADR-002 §4.5(a)).
+    pub stderr_is_terminal: bool,
     /// Source for `--input -`.
     pub stdin: &'a mut dyn Read,
     /// Registry and backend provider.
     pub compose: &'a dyn Compose,
+    /// Opens the controlled terminal (`CONIN$`/`CONOUT$`, `/dev/tty`) that
+    /// confirmations are typed on; never stdin.
+    pub terminal: &'a OpenTerminal,
 }
 
 /// Runs the `nas` binary in the real process and returns its exit code.
@@ -58,8 +68,10 @@ pub fn main_entry() -> i32 {
     let mut rt = Runtime {
         env: &env,
         stdout_is_terminal: std::io::stdout().is_terminal(),
+        stderr_is_terminal: std::io::stderr().is_terminal(),
         stdin: &mut stdin,
         compose: &production,
+        terminal: &terminal::open_controlled,
     };
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
@@ -83,7 +95,10 @@ where
         other => (other, None),
     };
     match result {
-        Output::Envelope(env) => {
+        Output::Envelope(mut env) => {
+            if rt.compose.fault_injection_active() {
+                note_fault_injection(&mut env);
+            }
             let written = if json_mode {
                 output::write_json(&env, out)
             } else {
@@ -104,6 +119,21 @@ where
             let _ = err.write_all(text.as_bytes());
             code
         }
+    }
+}
+
+/// Adds `W_FAULT_INJECTION_ACTIVE` once (ADR-002 §9).
+pub fn note_fault_injection(env: &mut Envelope) {
+    use nasone_core::envelope::{Warning, warning::W_FAULT_INJECTION_ACTIVE};
+    if !env
+        .warnings
+        .iter()
+        .any(|w| w.code == W_FAULT_INJECTION_ACTIVE)
+    {
+        env.warnings.push(Warning::new(
+            W_FAULT_INJECTION_ACTIVE,
+            "NASONE_MOCK_FAULT is set: the mock backend injects failures",
+        ));
     }
 }
 
@@ -149,6 +179,7 @@ pub(crate) struct Globals {
     pub input: Option<String>,
     pub help: bool,
     pub version: bool,
+    pub confirm_token: Option<String>,
 }
 
 impl Globals {
@@ -162,6 +193,7 @@ impl Globals {
             input: value(tree::global::INPUT),
             help: flag(tree::global::HELP),
             version: flag(tree::global::VERSION),
+            confirm_token: value(tree::ARG_CONFIRM_TOKEN),
         }
     }
 }
@@ -172,6 +204,9 @@ pub(crate) struct Session<'r, 'a> {
     pub started: Instant,
     pub profile_name: String,
     pub globals: Globals,
+    /// The run's request ID: one per `nas` invocation, shared by its
+    /// envelope and any audit line written for it.
+    request_id: String,
 }
 
 impl<'r, 'a> Session<'r, 'a> {
@@ -185,15 +220,12 @@ impl<'r, 'a> Session<'r, 'a> {
             started: Instant::now(),
             profile_name,
             globals: Globals::default(),
+            request_id: new_request_id(),
         }
     }
 
     pub fn request_id(&self) -> String {
-        let ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        format!("cli-{ms:x}-{:x}", std::process::id())
+        self.request_id.clone()
     }
 
     pub fn meta(&self, revision: Option<u64>) -> Meta {
@@ -248,6 +280,21 @@ impl<'r, 'a> Session<'r, 'a> {
         let state_dir = resolve_state_dir(self.globals.state_dir.as_deref(), self.rt.env)?;
         let resolved = resolve_profile(&self.profile_name, load_profiles_config(&state_dir))?;
         Ok((state_dir, resolved))
+    }
+
+    /// The controlled terminal, if a confirmation prompt may be shown
+    /// (ADR-002 §4.5(a)): the controlling console opens, stderr is a
+    /// terminal and JSON mode is off. Whether stdin is redirected does not
+    /// matter.
+    pub fn controlled_terminal(&self) -> Result<Box<dyn Terminal>, NoTerminal> {
+        let term = (self.rt.terminal)().map_err(|_| NoTerminal::Unavailable)?;
+        if !self.rt.stderr_is_terminal {
+            return Err(NoTerminal::StderrNotTerminal);
+        }
+        if self.json_mode {
+            return Err(NoTerminal::JsonMode);
+        }
+        Ok(term)
     }
 
     fn dispatch(&mut self, args: &[OsString], err: &mut dyn Write) -> Output {
@@ -312,6 +359,25 @@ impl<'r, 'a> Session<'r, 'a> {
                     .unwrap_or_default();
                 builtin::init(self, &seed, err)
             }
+            (tree::CMD_APPROVE, _) => {
+                let token = leaf
+                    .try_get_one::<String>(tree::ARG_TOKEN)
+                    .ok()
+                    .flatten()
+                    .cloned()
+                    .unwrap_or_default();
+                maint::approve(self, &token, err)
+            }
+            (tree::CMD_MIGRATE, _) => maint::migrate(self, err),
+            (tree::CMD_KEY, _) if path.get(1).map(String::as_str) == Some(tree::CMD_ROTATE) => {
+                maint::rotate_key(self, err)
+            }
+            (tree::CMD_AUDIT, _) if path.get(1).map(String::as_str) == Some(tree::CMD_REPAIR) => {
+                maint::repair(self, err)
+            }
+            (tree::CMD_AUDIT, _) if path.get(1).map(String::as_str) == Some(tree::CMD_REANCHOR) => {
+                maint::reanchor(self, err)
+            }
             // `nas doctor` alone is `nas doctor run`.
             (tree::CMD_DOCTOR, 1) => {
                 let run = [tree::CMD_DOCTOR.to_owned(), "run".to_owned()];
@@ -344,7 +410,45 @@ impl<'r, 'a> Session<'r, 'a> {
         if let (Some(re), ErrorKind::InvalidSubcommand) = (registry_error, e.kind()) {
             return self.failure("cli.usage", re);
         }
-        let rendered = e.render().to_string();
+        let secret_cap = registry
+            .by_cli_path(&command_path(cmd, args))
+            .filter(|c| c.has_secret_input());
+        // clap quotes the offending argument; for a capability with secret
+        // input that could be the secret itself (`--password=x`, an extra
+        // positional), so its text is replaced by a fixed one (ADR-002 §8).
+        let rendered = match (secret_cap, e.get(ContextKind::InvalidArg)) {
+            (Some(_), Some(clap::error::ContextValue::String(flag))) if flag.starts_with('-') => {
+                format!(
+                    "error: unknown flag `{}`
+",
+                    flag.split('=').next().unwrap_or_default()
+                )
+            }
+            (Some(cap), _) => format!(
+                "error: invalid command line for `{}`; details are withheld because it takes secret input
+",
+                cap.id()
+            ),
+            (None, _) => e.render().to_string(),
+        };
+        if let Some(cap) = secret_cap
+            && !(e.kind() == ErrorKind::UnknownArgument
+                && matches!(e.get(ContextKind::InvalidArg),
+                    Some(clap::error::ContextValue::String(f)) if f.starts_with('-')))
+        {
+            let nas = NasError::usage(first_line(&rendered))
+                .with_detail("capability", cap.id())
+                .with_detail("reason", "usage")
+                .with_hint(format!("see `nas help {}`", cap.cli_path().join(" ")));
+            return if self.json_mode {
+                self.failure(cap.id(), nas)
+            } else {
+                Output::Stderr {
+                    text: rendered,
+                    code: nas.exit_code(),
+                }
+            };
+        }
         // An unknown flag on a known capability is an unknown input field
         // (ADR-001 G7), like an unknown key in MCP input.
         if e.kind() == ErrorKind::UnknownArgument
@@ -414,9 +518,21 @@ impl<'r, 'a> Session<'r, 'a> {
         let id = cap.id();
         let used = input::used_field_args(cap, leaf);
         let raw = match &self.globals.input {
+            // stdin cannot carry both the whole input and a secret.
+            Some(spec)
+                if spec == "-"
+                    && cap.has_secret_input()
+                    && used.iter().any(|u| u.ends_with("-stdin")) =>
+            {
+                Err(
+                    NasError::usage("stdin cannot supply both --input and a secret")
+                        .with_detail("capability", id)
+                        .with_detail("reason", "stdin_used_twice"),
+                )
+            }
             Some(_) if !used.is_empty() => Err(input::input_with_flags(cap, &used)),
-            Some(spec) => input::read_input(spec, self.rt.stdin),
-            None => input::from_args(cap, leaf),
+            Some(spec) => input::read_input_for(cap, spec, self.rt.stdin),
+            None => input::from_args_with(cap, leaf, self.rt.stdin),
         };
         let raw = match raw {
             Ok(v) => v,
@@ -457,9 +573,44 @@ impl<'r, 'a> Session<'r, 'a> {
         // `--dry-run` absent is "not given" (None), never an explicit false,
         // so read capabilities accept the call (ADR-002 §9).
         let dry_run = self.globals.dry_run.then_some(true);
-        let req = InvokeRequest::new(id, raw, self.actor()).with_dry_run(dry_run);
-        let invoker = LocalInvoker::new(registry, backend, resolved);
+        let confirm_token = self.globals.confirm_token.clone();
+        let high_risk = registry.get(id).is_some_and(|c| c.is_high_risk());
+        // Every call re-reads config.toml for its policy (ADR-002 §4.4). The
+        // CLI has no process-wide `--max-risk`: the profile alone limits it.
+        let invoker = LocalInvoker::new(Arc::clone(&registry), Arc::clone(&backend), resolved)
+            .with_config_dir(state_dir)
+            .with_max_risk(Risk::Admin);
+        // A high-risk execution at a controlled terminal is confirmed there
+        // in this process: plan, prompt, redeem (ADR-002 §4.5(a)). Otherwise
+        // the invoker answers `token_missing` / `approval_pending` or finds
+        // the ledger approval.
+        if high_risk
+            && !confirm::is_dry_run(dry_run, &raw)
+            && let Ok(term) = self.controlled_terminal()
+        {
+            let cap = registry.get(id).expect("checked above");
+            return confirm::confirm_and_run(
+                self,
+                confirm::Confirm {
+                    invoker: &invoker,
+                    backend: &*backend,
+                    cap,
+                    raw,
+                    token: confirm_token,
+                },
+                term,
+            );
+        }
+        let mut req = InvokeRequest::new(id, raw, self.actor()).with_dry_run(dry_run);
+        if let Some(t) = confirm_token {
+            req = req.with_confirm_token(t);
+        }
         let envelope = invoker.invoke(req);
+        // `nas audit verify` exits 7 on a break (ADR-002 §6.3); MCP gets the
+        // report as data.
+        if id == nasone_doctor::AUDIT_VERIFY_ID {
+            return Output::Envelope(Box::new(maint::verify_exit(envelope)));
+        }
         // A successful doctor report exits 0/20/21 (ADR-001 §3.3); a failed
         // envelope keeps its normal exit code.
         if id == nasone_doctor::DOCTOR_RUN_ID
@@ -532,6 +683,22 @@ fn suggest(flag: &str, allowed: &[String]) -> Option<String> {
 fn first_line(rendered: &str) -> String {
     let line = rendered.lines().next().unwrap_or("usage error").trim();
     line.strip_prefix("error: ").unwrap_or(line).to_owned()
+}
+
+/// `cli-<ms>-<pid>[-<n>]`: unique per run, also for several runs in one
+/// process (tests).
+fn new_request_id() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if n == 0 {
+        format!("cli-{ms:x}-{:x}", std::process::id())
+    } else {
+        format!("cli-{ms:x}-{:x}-{n:x}", std::process::id())
+    }
 }
 
 fn non_empty(v: Option<OsString>) -> Option<OsString> {

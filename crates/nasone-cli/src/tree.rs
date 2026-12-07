@@ -24,6 +24,21 @@ pub const CMD_VERSION: &str = "version";
 pub const CMD_HELP: &str = "help";
 /// Built-in `doctor` command name (L-03); also the `doctor.*` group.
 pub const CMD_DOCTOR: &str = "doctor";
+/// Built-in `approve <token>` (ADR-002 §4.5(b)).
+pub const CMD_APPROVE: &str = "approve";
+/// Built-in `migrate` (ADR-002 §7).
+pub const CMD_MIGRATE: &str = "migrate";
+/// Built-in `key` group (`key rotate`, ADR-002 §5).
+pub const CMD_KEY: &str = "key";
+/// `key rotate`.
+pub const CMD_ROTATE: &str = "rotate";
+/// The `audit` group: `audit.verify` (a capability) plus the built-in
+/// `audit repair` and `audit reanchor` (ADR-002 §6.2).
+pub const CMD_AUDIT: &str = "audit";
+/// `audit repair`.
+pub const CMD_REPAIR: &str = "repair";
+/// `audit reanchor`.
+pub const CMD_REANCHOR: &str = "reanchor";
 
 /// Seeds accepted by `nas init --seed`.
 pub const SEEDS: [&str; 2] = ["empty", "home-4bay"];
@@ -50,6 +65,10 @@ pub mod global {
 
 /// Arg id of `init --seed`.
 pub const ARG_SEED: &str = "seed";
+/// Arg id of the `approve` token.
+pub const ARG_TOKEN: &str = "token";
+/// Arg id of `--confirm-token` on high-risk capabilities.
+pub const ARG_CONFIRM_TOKEN: &str = "confirm_token";
 /// Arg id of the `help` topic words.
 pub const ARG_TOPIC: &str = "topic";
 
@@ -61,6 +80,16 @@ pub fn field_arg_id(field: &str) -> String {
 /// Arg id of a negated boolean flag (`--no-x`).
 pub fn negated_arg_id(field: &str) -> String {
     format!("no-field:{field}")
+}
+
+/// Arg id of a secret field's `--x-stdin` switch (ADR-002 §8).
+pub fn secret_stdin_arg_id(field: &str) -> String {
+    format!("secret-stdin:{field}")
+}
+
+/// Arg id of a secret field's `--x-file <PATH>` option (ADR-002 §8).
+pub fn secret_file_arg_id(field: &str) -> String {
+    format!("secret-file:{field}")
 }
 
 /// Arg id of a positional field.
@@ -115,7 +144,7 @@ fn global_args() -> Vec<Arg> {
         switch(
             global::YES,
             "yes",
-            "Accepted but has no effect in the first batch",
+            "Accepted but has no effect; never replaces a plan token or human approval",
         ),
         option(
             global::PROFILE,
@@ -184,8 +213,20 @@ pub fn capability_command(name: &str, cap: &RegisteredCapability) -> Command {
     let mut cmd = base(Command::new(name.to_owned()))
         .about(spec.summary)
         .long_about(spec.description);
+    if cap.is_high_risk() {
+        cmd = cmd.arg(
+            Arg::new(ARG_CONFIRM_TOKEN)
+                .long("confirm-token")
+                .value_name("TOKEN")
+                .num_args(1)
+                .action(ArgAction::Set)
+                .help(
+                    "Plan token from `--dry-run` (plan.confirmation.token); runs the plan once                      a human approved it",
+                ),
+        );
+    }
     for (index, pos) in spec.positional.iter().enumerate() {
-        let Some(field) = cap.fields().iter().find(|f| f.name == *pos) else {
+        let Some(field) = cap.fields().iter().find(|f| f.name == *pos && !f.secret) else {
             continue;
         };
         let mut arg = with_values(
@@ -202,6 +243,31 @@ pub fn capability_command(name: &str, cap: &RegisteredCapability) -> Command {
     }
     for field in cap.fields() {
         let long = kebab(&field.name);
+        if field.secret {
+            // No valued flag: the secret never travels on argv (ADR-002 §8).
+            cmd = cmd
+                .arg(
+                    Arg::new(secret_stdin_arg_id(&field.name))
+                        .long(format!("{long}-stdin"))
+                        .action(ArgAction::Count)
+                        .help(format!(
+                            "Read `{}` from stdin: one value, one trailing LF or CRLF removed",
+                            field.name
+                        )),
+                )
+                .arg(
+                    Arg::new(secret_file_arg_id(&field.name))
+                        .long(format!("{long}-file"))
+                        .value_name("PATH")
+                        .num_args(1)
+                        .action(ArgAction::Append)
+                        .help(format!(
+                            "Read `{}` from a file (same rules as stdin)",
+                            field.name
+                        )),
+                );
+            continue;
+        }
         if field.kind == FieldKind::Boolean && !field.array {
             cmd = cmd
                 .arg(
@@ -299,8 +365,55 @@ pub fn build_command(registry: &Registry) -> Command {
         cmd = cmd
             .subcommand(base(Command::new(CMD_DOCTOR)).about("Diagnose configuration and state"));
     }
+    cmd = cmd
+        .subcommand(
+            base(Command::new(CMD_APPROVE)).about(APPROVE_ABOUT).arg(
+                Arg::new(ARG_TOKEN)
+                    .value_name("TOKEN")
+                    .required(true)
+                    .num_args(1)
+                    .help("Plan token from `--dry-run` (plan.confirmation.token)"),
+            ),
+        )
+        .subcommand(base(Command::new(CMD_MIGRATE)).about(MIGRATE_ABOUT))
+        .subcommand(
+            base(Command::new(CMD_KEY))
+                .about("Plan-token key commands")
+                .subcommand_required(true)
+                .subcommand(base(Command::new(CMD_ROTATE)).about(ROTATE_ABOUT)),
+        );
+    let mut audit = None;
     for (name, node) in &root.children {
-        cmd = cmd.subcommand(node_command(name, node, true));
+        let sub = node_command(name, node, true);
+        if name == CMD_AUDIT {
+            audit = Some(sub);
+        } else {
+            cmd = cmd.subcommand(sub);
+        }
     }
-    cmd
+    let audit = audit
+        .unwrap_or_else(|| {
+            base(Command::new(CMD_AUDIT))
+                .about("audit commands")
+                .subcommand_required(true)
+        })
+        .subcommand(base(Command::new(CMD_REPAIR)).about(REPAIR_ABOUT))
+        .subcommand(base(Command::new(CMD_REANCHOR)).about(REANCHOR_ABOUT));
+    cmd.subcommand(audit)
 }
+
+/// `nas approve` summary.
+pub const APPROVE_ABOUT: &str =
+    "Approve a plan token at a terminal (writes the approval ledger; needs a terminal)";
+/// `nas migrate` summary.
+pub const MIGRATE_ABOUT: &str =
+    "Upgrade a profile's state to schema v2 (adds data only; no terminal needed)";
+/// `nas key rotate` summary.
+pub const ROTATE_ABOUT: &str =
+    "Replace the plan-token key; every pending token and approval stops working (needs a terminal)";
+/// `nas audit repair` summary.
+pub const REPAIR_ABOUT: &str =
+    "Append committed audit lines missing from audit.jsonl (no terminal needed)";
+/// `nas audit reanchor` summary.
+pub const REANCHOR_ABOUT: &str =
+    "Acknowledge a broken audit chain and start a new anchor (needs a terminal)";

@@ -3,9 +3,12 @@
 
 use std::io::Write;
 
+use nasone_core::backend::WriteError;
 use nasone_core::envelope::API_VERSION;
 use nasone_core::error::NasError;
 use nasone_core::registry::Risk;
+
+use crate::compose::MaintenanceRequest;
 
 use crate::json::{Json, obj};
 use crate::{Output, Session};
@@ -82,11 +85,39 @@ pub(crate) fn init(s: &mut Session<'_, '_>, seed: &str, err: &mut dyn Write) -> 
             .with_detail("max_risk", resolved.profile.max_risk.as_str()),
         );
     }
-    let backend = match s.rt.compose.backend(&state_dir, &resolved.profile.name) {
-        Ok(b) => b,
+    let request = MaintenanceRequest {
+        request_id: s.request_id(),
+        actor: s.actor(),
+    };
+    let maintenance = match s
+        .rt
+        .compose
+        .maintenance(&state_dir, &resolved.profile.name, &request)
+    {
+        Ok(m) => m,
         Err(e) => return s.failure(CAP_INIT, e),
     };
-    match backend.init(seed) {
+    // v2 init: state, `chain_start`, then the key (ADR-002 §7).
+    let result = match maintenance.init_v2(seed) {
+        Err(WriteError::Uncommitted(e)) => Err(e),
+        Err(WriteError::Committed { revision, source }) => Err(NasError::partial(
+            format!(
+                "state created at revision {revision}, then a follow-up step failed: {}",
+                source.message
+            ),
+            revision,
+            &request.request_id,
+        )
+        .with_detail(
+            "cause",
+            serde_json::to_value(&source).unwrap_or(Json::Null),
+        )
+        .with_hint(
+            "do not run `nas init` again; if the key is missing run `nas key rotate` at a              terminal (see `nas doctor`)",
+        )),
+        Ok(revision) => Ok(revision),
+    };
+    match result {
         Ok(revision) => {
             let data = obj([
                 ("state_dir", Json::from(state_dir.display().to_string())),

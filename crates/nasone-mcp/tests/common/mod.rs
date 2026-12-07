@@ -17,25 +17,42 @@ use serde_json::{Value, json};
 pub struct McpProc {
     child: Child,
     stdin: Option<ChildStdin>,
-    lines: Receiver<Vec<u8>>,
-    stderr: Receiver<Vec<u8>>,
+    lines: Receiver<Chunk>,
+    stderr: Receiver<Chunk>,
+    /// The stdout reader reported end of stream.
+    stdout_eof: bool,
     /// Every raw stdout line seen so far (for G5 "each line is valid JSON" checks).
     pub seen: Vec<Vec<u8>>,
     next_id: u64,
 }
 
-fn pump(r: impl std::io::Read + Send + 'static) -> Receiver<Vec<u8>> {
+/// What a reader thread reports. End of stream and an I/O error are different
+/// outcomes (G5): only `Eof` proves the child closed the pipe cleanly.
+enum Chunk {
+    Line(Vec<u8>),
+    Eof,
+    IoError(String),
+}
+
+fn pump(r: impl std::io::Read + Send + 'static) -> Receiver<Chunk> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut br = BufReader::new(r);
         loop {
             let mut buf = Vec::new();
             match br.read_until(b'\n', &mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => {
+                    let _ = tx.send(Chunk::Eof);
+                    break;
+                }
                 Ok(_) => {
-                    if tx.send(buf).is_err() {
+                    if tx.send(Chunk::Line(buf)).is_err() {
                         break;
                     }
+                }
+                Err(e) => {
+                    let _ = tx.send(Chunk::IoError(e.to_string()));
+                    break;
                 }
             }
         }
@@ -45,8 +62,15 @@ fn pump(r: impl std::io::Read + Send + 'static) -> Receiver<Vec<u8>> {
 
 impl McpProc {
     pub fn spawn(exe: &str, args: &[&str]) -> Self {
+        Self::spawn_env(exe, args, &[])
+    }
+
+    /// Like [`spawn`](Self::spawn) with extra environment variables for this
+    /// child only (e.g. `NASONE_MOCK_FAULT`).
+    pub fn spawn_env(exe: &str, args: &[&str], env: &[(&str, &str)]) -> Self {
         let mut child = Command::new(exe)
             .args(args)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -60,6 +84,7 @@ impl McpProc {
             stdin,
             lines,
             stderr,
+            stdout_eof: false,
             seen: vec![],
             next_id: 1,
         }
@@ -77,15 +102,25 @@ impl McpProc {
         self.send_raw(&json!({"jsonrpc":"2.0","method":method,"params":params}).to_string());
     }
 
-    /// Read next stdout message; validates the line-level G5 rules.
+    /// Read next stdout message; validates the line-level G5 rules. `None` on
+    /// timeout or after a clean end of stream; an I/O error on the pipe fails
+    /// the test (it is not a clean EOF).
     pub fn recv(&mut self, timeout: Duration) -> Option<Value> {
-        let raw = match self.lines.recv_timeout(timeout) {
-            Ok(b) => b,
-            Err(RecvTimeoutError::Timeout) => return None,
-            Err(RecvTimeoutError::Disconnected) => return None,
-        };
-        self.seen.push(raw.clone());
-        Some(check_line(&raw))
+        if self.stdout_eof {
+            return None;
+        }
+        match self.lines.recv_timeout(timeout) {
+            Ok(Chunk::Line(raw)) => {
+                self.seen.push(raw.clone());
+                Some(check_line(&raw))
+            }
+            Ok(Chunk::Eof) | Err(RecvTimeoutError::Disconnected) => {
+                self.stdout_eof = true;
+                None
+            }
+            Ok(Chunk::IoError(e)) => panic!("stdout read failed with an I/O error: {e}"),
+            Err(RecvTimeoutError::Timeout) => None,
+        }
     }
 
     /// Send a request and wait for the response with the same id.
@@ -106,6 +141,10 @@ impl McpProc {
             {
                 return v;
             }
+            assert!(
+                !self.stdout_eof,
+                "stdout closed before the response to id {id}"
+            );
         }
         panic!("timeout waiting for response id {id}");
     }
@@ -124,16 +163,32 @@ impl McpProc {
         self.request("tools/call", json!({"name":name,"arguments":args}))
     }
 
-    /// Close stdin and require the process to exit within 5 s; returns stdout lines
-    /// that arrived afterwards have been validated too.
+    /// Closes stdin and, within ONE 5 s deadline, reads stdout until EOF
+    /// (validating every line, including the last: it must end with LF, so a
+    /// truncated final line fails) and waits for the process to exit. Fails on
+    /// a stdout I/O error, on no EOF, or on no exit before the deadline.
     pub fn close_and_wait_exit(&mut self) -> std::process::ExitStatus {
         drop(self.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            while let Ok(raw) = self.lines.try_recv() {
-                self.seen.push(raw.clone());
-                check_line(&raw);
+        while !self.stdout_eof {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(Chunk::Line(raw)) => {
+                    self.seen.push(raw.clone());
+                    check_line(&raw);
+                }
+                Ok(Chunk::Eof) | Err(RecvTimeoutError::Disconnected) => self.stdout_eof = true,
+                Ok(Chunk::IoError(e)) => panic!("stdout read failed with an I/O error: {e}"),
+                Err(RecvTimeoutError::Timeout) => {
+                    let _ = self.child.kill();
+                    panic!("stdout did not reach EOF within 5s of stdin EOF");
+                }
             }
+        }
+        if let Some(last) = self.seen.last() {
+            assert_eq!(last.last(), Some(&b'\n'), "last stdout line lacks LF");
+        }
+        loop {
             if let Some(st) = self.child.try_wait().unwrap() {
                 return st;
             }
@@ -141,14 +196,16 @@ impl McpProc {
                 let _ = self.child.kill();
                 panic!("process did not exit within 5s of stdin EOF");
             }
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
     pub fn stderr_text(&self) -> String {
         let mut s = Vec::new();
-        while let Ok(b) = self.stderr.try_recv() {
-            s.extend(b);
+        while let Ok(c) = self.stderr.try_recv() {
+            if let Chunk::Line(b) = c {
+                s.extend(b);
+            }
         }
         String::from_utf8_lossy(&s).into_owned()
     }

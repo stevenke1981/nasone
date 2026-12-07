@@ -39,10 +39,12 @@
 | F2-03 | Core 領域型別、名稱驗證與 backend 契約 | codex | done | GPT-6.2 Sol max 實作 `de01857`，`894d594` 保留 `share.create` 的既有 schema 說明。GPT-6.2 Astra 獨立審查同意。 |
 | M2-0 | F2-01–03 core 契約合入 `main` | codex（整合者） | done | 合入已驗證的 `894d594`。Windows GNU Rust 1.99 的 fmt、all-target Clippy、locked 原生建置、291 項 workspace 測試與 7 次 mock 子行程、`cargo xtask gen --check` 均通過。 |
 | C2-01 | Mock 狀態 v2、遷移與金鑰保護 | codex | done | `b985b11` 與 CLI 相容修正 `97eaffd` 已合入 `main`。Windows workspace 閘門通過。 |
-| C2-02 | Mock v2 交易、稽核復原與故障注入 | codex | done | Mock 與介面 `e6d408b`，已推 `codex/c202`。CLI／MCP 接線依 M2-1。 |
-| C2-03 | 共用資料夾操作、輸入輸出與內容指紋 | codex | in-progress | GPT-6.2 Sol high，`codex/c203`，負責 `nasone-ops/src/shares.rs` 與專屬測試。 |
+| C2-02 | Mock v2 交易、稽核復原與故障注入 | codex | done | Mock 與介面 `e6d408b`。CLI／MCP 接線隨 `5cad186` 納入 M2-1。 |
+| C2-03 | 共用資料夾操作、輸入輸出與內容指紋 | codex | done | `a16e1c6` 與公開 CLI／MCP 接線隨 M2-1 合入。`share.get/update/delete` 與 `share.create` 內容指紋皆通過驗收。 |
 | C2-04 | 使用者與群組操作 | codex | in-progress | GPT-6.2 Sol medium，`codex/c204`，負責 `nasone-ops/src/accounts.rs` 與專屬測試。 |
 | C2-05 | `share.permission.*` 與指紋測試表 | codex | done | Handler 與指紋表 `11579e5`，已推 `codex/dev`。公開接線依 M2-2。 |
+| X2-01a | M2-1 真實 CLI／MCP 跨行程驗收 | claude（codex 複核） | done | `5cad186` 的預設 `cargo xtask accept` 四組通過，共 110 項。第四組實跑 H17 四項，包含持鎖見證。 |
+| M2-1 | v2 寫入、共用資料夾操作、遷移、稽核與金鑰 | codex（整合者） | done | `5cad186` 合入 `main`。X2-01a 與 [H13 NTFS 實證及獨立重現](../design/H13-key-protection-evidence.md) 通過。 |
 
 ## 共享變更
 

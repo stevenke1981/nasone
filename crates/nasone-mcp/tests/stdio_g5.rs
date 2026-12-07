@@ -15,7 +15,21 @@ use nasone_backend_mock::MockBackend;
 use nasone_core::backend::Backend;
 use serde_json::{Value, json};
 
-const EXE: &str = env!("CARGO_BIN_EXE_nas-mcp");
+const CARGO_EXE: &str = env!("CARGO_BIN_EXE_nas-mcp");
+
+/// `cargo xtask accept` passes the binary under test in `NASONE_ACC_NAS_MCP`.
+fn exe() -> String {
+    match std::env::var("NASONE_ACC_NAS_MCP") {
+        Ok(p) => {
+            assert!(
+                Path::new(&p).is_file(),
+                "NASONE_ACC_NAS_MCP={p} is not a file"
+            );
+            p
+        }
+        Err(_) => CARGO_EXE.to_owned(),
+    }
+}
 
 /// A temp state root, removed on drop. Not created by `new`.
 struct TempState(PathBuf);
@@ -33,7 +47,8 @@ impl TempState {
     fn initialised(tag: &str) -> Self {
         let s = Self::new(tag);
         let backend = MockBackend::new(&s.0, "default").expect("mock backend");
-        assert_eq!(backend.init("home-4bay").expect("init"), 0);
+        // What `nas init` creates: a v2 profile (ADR-002 §7).
+        assert_eq!(backend.init_v2("home-4bay").expect("init_v2"), 0);
         s
     }
 
@@ -52,7 +67,7 @@ fn spawn(state: &TempState, extra: &[&str]) -> McpProc {
     let dir = state.path().to_str().expect("utf-8 temp path");
     let mut args = vec!["--profile", "default", "--state-dir", dir];
     args.extend_from_slice(extra);
-    McpProc::spawn(EXE, &args)
+    McpProc::spawn(&exe(), &args)
 }
 
 /// Checks the tool-result contract and returns the envelope.
@@ -118,9 +133,12 @@ fn g5_protocol_and_tool_calls_over_stdio() {
     assert_eq!(
         names,
         [
+            "nas_audit_verify",
             "nas_doctor_run",
             "nas_share_create",
+            "nas_share_get",
             "nas_share_list",
+            "nas_share_update",
             "nas_system_info"
         ]
     );
@@ -201,10 +219,14 @@ fn g5_protocol_and_tool_calls_over_stdio() {
 
     finish(p);
 
-    // The committed write left exactly one audit line.
+    // The committed write left exactly one audit line after `chain_start`.
     let audit = std::fs::read_to_string(state.path().join("profiles/default/audit.jsonl"))
         .expect("audit file");
-    assert_eq!(audit.lines().count(), 1, "{audit}");
+    let kinds: Vec<Value> = audit
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("audit line")["kind"].clone())
+        .collect();
+    assert_eq!(kinds, [json!("chain_start"), json!("commit")], "{audit}");
 }
 
 /// Sends `line`, expects one JSON-RPC error `code` with `id: null`, then a
@@ -245,6 +267,8 @@ fn unidentifiable_invalid_request_gets_minus_32600_with_null_id() {
 #[test]
 fn g9_max_risk_read_refuses_direct_write_calls() {
     let state = TempState::initialised("g9");
+    let audit_path = state.path().join("profiles/default/audit.jsonl");
+    let audit_before = std::fs::read(&audit_path).expect("audit");
     let mut p = spawn(&state, &["--max-risk", "read"]);
     p.initialize();
     let names = tool_names(&mut p);
@@ -266,8 +290,9 @@ fn g9_max_risk_read_refuses_direct_write_calls() {
         "nothing was created: {env}"
     );
     finish(p);
-    assert!(
-        !state.path().join("profiles/default/audit.jsonl").exists(),
+    assert_eq!(
+        std::fs::read(&audit_path).expect("audit"),
+        audit_before,
         "refused calls write nothing"
     );
 }
@@ -307,16 +332,122 @@ fn bad_startup_flags_exit_2_without_stdout() {
     let state = TempState::new("bad");
     let dir = state.path().to_str().expect("utf-8");
     for args in [
-        vec!["--max-risk", "destructive", "--state-dir", dir],
-        vec!["--max-risk", "admin", "--state-dir", dir],
+        vec!["--max-risk", "all", "--state-dir", dir],
+        vec!["--max-risk", "Admin", "--state-dir", dir],
+        vec!["--approval", "terminal", "--state-dir", dir],
+        vec!["--approval", "--state-dir", dir],
+        // Elicitation approves high-risk tokens only (ADR-002 §4.5).
+        vec!["--approval", "elicitation", "--state-dir", dir],
+        vec![
+            "--approval",
+            "elicitation",
+            "--max-risk",
+            "write",
+            "--state-dir",
+            dir,
+        ],
         vec!["--bogus", "--state-dir", dir],
         vec!["--profile", "nosuchprofile", "--state-dir", dir],
         vec!["--profile", "../x", "--state-dir", dir],
     ] {
-        let out = Command::new(EXE).args(&args).output().expect("run");
+        let out = Command::new(exe()).args(&args).output().expect("run");
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(out.stdout.is_empty(), "{args:?}: stdout must stay empty");
         assert!(!out.stderr.is_empty(), "{args:?}");
     }
     assert!(!state.path().exists());
+}
+
+// ---------------------------------------------------------------------------
+// L2-04: --max-risk levels, --approval, secret exclusion on the real binary
+// ---------------------------------------------------------------------------
+
+#[test]
+fn help_documents_max_risk_levels_and_approval_modes() {
+    let out = Command::new(exe()).arg("--help").output().expect("run");
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty(), "help goes to stderr");
+    let help = String::from_utf8(out.stderr).expect("utf-8");
+    for needle in [
+        "--max-risk <level>",
+        "read | write | destructive | admin",
+        "--approval <mode>",
+        "ledger",
+        "elicitation",
+        "nas approve <token>",
+        "approval_pending",
+    ] {
+        assert!(
+            help.contains(needle),
+            "help lacks {needle:?}:
+{help}"
+        );
+    }
+}
+
+#[test]
+fn elicitation_error_message_names_the_fix() {
+    let out = Command::new(exe())
+        .args(["--approval", "elicitation"])
+        .output()
+        .expect("run");
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--max-risk destructive"), "{err}");
+}
+
+/// Every flag combination starts; the projection of the real registry
+/// carries no secret field, write tools take `dry_run`, only high-risk tools
+/// take `confirm_token` and carry `destructiveHint`.
+#[test]
+fn high_risk_and_approval_startup_and_projection() {
+    let state = TempState::initialised("l204");
+    for (extra, elicitation) in [
+        (&["--max-risk", "destructive"][..], false),
+        (&["--max-risk", "admin", "--approval", "ledger"][..], false),
+        (
+            &["--max-risk", "admin", "--approval", "elicitation"][..],
+            true,
+        ),
+        (
+            &["--approval=elicitation", "--max-risk=destructive"][..],
+            true,
+        ),
+    ] {
+        let mut p = spawn(&state, extra);
+        let init = p.initialize();
+        let instructions = init["result"]["instructions"].as_str().unwrap_or("");
+        assert!(instructions.contains("confirm_token"), "{init}");
+        assert_eq!(
+            instructions.contains("elicitation"),
+            elicitation,
+            "{extra:?}: {instructions}"
+        );
+        assert!(
+            init["result"]["capabilities"].get("resources").is_none(),
+            "{init}"
+        );
+        let list = p.request("tools/list", json!({}));
+        let text = list.to_string();
+        assert!(!text.contains("x-nasone-secret"), "{text}");
+        assert!(!text.contains("password"), "{text}");
+        for t in list["result"]["tools"].as_array().expect("tools") {
+            let props = &t["inputSchema"]["properties"];
+            let read_only = t["annotations"]["readOnlyHint"] == json!(true);
+            let destructive = t["annotations"]["destructiveHint"] == json!(true);
+            assert_eq!(props.get("dry_run").is_some(), !read_only, "{t}");
+            assert_eq!(props.get("confirm_token").is_some(), destructive, "{t}");
+        }
+        finish(p);
+    }
+    let mut p = spawn(
+        &state,
+        &["--max-risk", "admin", "--approval", "elicitation"],
+    );
+    p.initialize();
+    let status = p.close_and_wait_exit();
+    assert!(status.success());
+    let err = p.stderr_text();
+    assert!(err.contains("approval elicitation"), "{err}");
+    assert!(err.contains("max-risk admin"), "{err}");
 }

@@ -3,12 +3,15 @@
 
 #![allow(dead_code)]
 
+pub mod v2;
+
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use nasone_cli::{Compose, Json, Runtime, run};
+use nasone_cli::{Compose, Json, Runtime, Terminal, run};
 use nasone_core::backend::{
     Backend, BackendInfo, StateProbe, Txn, View, WriteAttempt, WriteError, WriteOutcome,
 };
@@ -16,12 +19,15 @@ use nasone_core::domain::{Revision, Share, ShareName, SystemInfo};
 use nasone_core::envelope::{DataLoss, Plan, PlanStep, ResourceRef};
 use nasone_core::error::NasError;
 use nasone_core::invoke::Ctx;
+use schemars::JsonSchema;
+use serde::Deserialize;
+
 use nasone_core::registry::{
     CapabilitySpec, Example, NoInput, ProbeCapability, ReadCapability, Registry, Risk, Stability,
     WriteCapability,
 };
 
-pub const SUPPORTED: &[&str] = &["system.info", "share.list", "share.create"];
+pub const SUPPORTED: &[&str] = &["system.info", "share.list", "share.create", "secret.set"];
 
 // ---------------------------------------------------------------------------
 // File-backed test backend: <state_dir>/profiles/<profile>/state.txt
@@ -146,6 +152,11 @@ impl Backend for FileBackend {
         f(&self.load()?)
     }
 
+    /// The file backend has one state format; `nas init` reaches it here.
+    fn init_v2(&self, seed: &str) -> Result<Revision, WriteError> {
+        self.init(seed).map_err(WriteError::Uncommitted)
+    }
+
     fn write(&self, attempt: WriteAttempt<'_>) -> Result<WriteOutcome, WriteError> {
         let state = self.load().map_err(WriteError::Uncommitted)?;
         match attempt {
@@ -262,15 +273,72 @@ impl WriteCapability for ShareCreate {
     }
 }
 
+/// Marker that tests plant as a secret and then look for everywhere.
+pub const MARKER: &str = "s3cr3t-marker-7f3a";
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretInput {
+    /// Account name.
+    pub name: String,
+    /// The secret.
+    #[schemars(extend("x-nasone-secret" = true))]
+    pub password: String,
+    /// A second secret, to test two secrets competing for stdin.
+    #[schemars(extend("x-nasone-secret" = true))]
+    pub token: Option<String>,
+}
+
+const SECRET_ARGS: &[Example] = &[Example {
+    title: "set",
+    args: r#"{"name":"admin"}"#,
+    note: "",
+}];
+
+/// Test-only capability with secret input (the real one is `user.password.set`).
+pub struct SecretSet;
+impl WriteCapability for SecretSet {
+    type Input = SecretInput;
+    type Output = NoInput;
+    const SPEC: CapabilitySpec = spec("secret.set", Risk::Write, SECRET_ARGS, &["name"]);
+    fn plan(&self, _: &Ctx<'_>, view: &dyn View, input: &SecretInput) -> Result<Plan, NasError> {
+        let target = ResourceRef::new("account", input.name.as_str());
+        Ok(Plan {
+            steps: vec![PlanStep {
+                action: "set_secret".into(),
+                target: target.clone(),
+                description: format!("set the secret of {}", input.name),
+            }],
+            affected: vec![target],
+            data_loss: DataLoss::None,
+            reversible: true,
+            fingerprint: format!("rev{}:{}", view.revision(), input.name),
+        })
+    }
+    fn apply(&self, _: &Ctx<'_>, _: &mut dyn Txn, input: SecretInput) -> Result<NoInput, NasError> {
+        // Like the real capability: the secret is checked, never stored.
+        assert!(!input.password.is_empty());
+        Ok(NoInput {})
+    }
+}
+
 pub fn test_registry() -> Registry {
+    secret_registry(false)
+}
+
+pub fn secret_registry(secret: bool) -> Registry {
     let mut r = Registry::new();
     r.register_probe(SystemInfoCap).expect("system.info");
     r.register_read(ShareList).expect("share.list");
     r.register_write(ShareCreate).expect("share.create");
+    if secret {
+        r.register_write(SecretSet).expect("secret.set");
+    }
     r
 }
 
 pub struct TestCompose {
+    pub secret: bool,
     pub registry_error: Option<NasError>,
 }
 
@@ -288,7 +356,7 @@ impl Compose for TestCompose {
     ) -> Result<Registry, NasError> {
         match &self.registry_error {
             Some(e) => Err(e.clone()),
-            None => Ok(test_registry()),
+            None => Ok(secret_registry(self.secret)),
         }
     }
     fn backend(&self, state_dir: &Path, profile: &str) -> Result<Arc<dyn Backend>, NasError> {
@@ -336,6 +404,84 @@ pub struct Harness {
     pub tty: bool,
     pub stdin: Vec<u8>,
     pub registry_error: Option<NasError>,
+    /// Also register the test-only secret capability `secret.set`.
+    pub secret: bool,
+    /// Whether stderr is a terminal.
+    pub stderr_tty: bool,
+    /// The controlled terminal: `None` = cannot be opened; otherwise the
+    /// lines a person types there, in order (an exhausted script is end of
+    /// input).
+    pub terminal: Option<Arc<Mutex<VecDeque<String>>>>,
+    /// Everything shown on the controlled terminal.
+    pub transcript: Arc<Mutex<String>>,
+    /// How often the controlled terminal was opened.
+    pub opened: Arc<AtomicU64>,
+    /// v2 composition (MemV2 + fake maintenance) instead of the file backend.
+    pub v2: Option<v2::V2Compose>,
+    /// Pretend the backend reports `fault_injection_active` once it has been
+    /// opened (`Backend::fault_injection_active`).
+    pub fault_injection: bool,
+}
+
+/// Wraps a composition so that `fault_injection_active` turns true once
+/// `backend()` succeeded, like `Production` with `NASONE_MOCK_FAULT` set.
+pub struct Faulty<'a> {
+    pub inner: &'a dyn Compose,
+    pub opened: std::sync::atomic::AtomicBool,
+}
+
+impl Compose for Faulty<'_> {
+    fn backend_info(&self) -> BackendInfo {
+        self.inner.backend_info()
+    }
+    fn registry(
+        &self,
+        env: Option<&nasone_cli::compose::RegistryEnv>,
+    ) -> Result<Registry, NasError> {
+        self.inner.registry(env)
+    }
+    fn registry_shared(&self, registry: &Arc<Registry>) {
+        self.inner.registry_shared(registry);
+    }
+    fn backend(&self, state_dir: &Path, profile: &str) -> Result<Arc<dyn Backend>, NasError> {
+        let b = self.inner.backend(state_dir, profile)?;
+        self.opened.store(true, Ordering::SeqCst);
+        Ok(b)
+    }
+    fn maintenance(
+        &self,
+        state_dir: &Path,
+        profile: &str,
+        request: &nasone_cli::compose::MaintenanceRequest,
+    ) -> Result<Box<dyn nasone_cli::compose::Maintenance>, NasError> {
+        self.inner.maintenance(state_dir, profile, request)
+    }
+    fn fault_injection_active(&self) -> bool {
+        self.opened.load(Ordering::SeqCst)
+    }
+}
+
+/// A scripted controlled terminal.
+pub struct Scripted {
+    answers: Arc<Mutex<VecDeque<String>>>,
+    transcript: Arc<Mutex<String>>,
+}
+
+impl Terminal for Scripted {
+    fn show(&mut self, text: &str) -> std::io::Result<()> {
+        self.transcript.lock().unwrap().push_str(text);
+        Ok(())
+    }
+    fn read_line(&mut self) -> std::io::Result<Option<String>> {
+        let line = self.answers.lock().unwrap().pop_front();
+        if let Some(l) = &line {
+            self.transcript.lock().unwrap().push_str(&format!(
+                "{l}
+"
+            ));
+        }
+        Ok(line)
+    }
 }
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -367,7 +513,62 @@ impl Harness {
             tty: false,
             stdin: Vec::new(),
             registry_error: None,
+            secret: false,
+            stderr_tty: false,
+            terminal: None,
+            transcript: Arc::new(Mutex::new(String::new())),
+            opened: Arc::new(AtomicU64::new(0)),
+            v2: None,
+            fault_injection: false,
         }
+    }
+
+    /// v2 harness: a fresh MemV2 world with share `media`, a config that
+    /// allows admin, no terminal.
+    pub fn v2(tag: &str) -> Self {
+        let mut h = Self::new(tag);
+        let profile = h.state_dir.join("profiles").join("default");
+        std::fs::create_dir_all(&profile).expect("mkdir profile");
+        // `audit.verify` snapshots under the real shared state lock.
+        std::fs::write(profile.join("state.lock"), b"").expect("state.lock");
+        std::fs::write(h.state_dir.join("config.toml"), v2::ADMIN_CONFIG).expect("config");
+        h.v2 = Some(v2::world());
+        h
+    }
+
+    /// An interactive session: stdout and stderr are terminals and the
+    /// controlled terminal answers `answers`.
+    pub fn interactive(mut self, answers: &[&str]) -> Self {
+        self.tty = true;
+        self.stderr_tty = true;
+        self.answer(answers);
+        self
+    }
+
+    /// Replaces the scripted answers of the controlled terminal.
+    pub fn answer(&mut self, answers: &[&str]) {
+        self.terminal = Some(Arc::new(Mutex::new(
+            answers.iter().map(|a| (*a).to_owned()).collect(),
+        )));
+    }
+
+    pub fn transcript(&self) -> String {
+        self.transcript.lock().unwrap().clone()
+    }
+
+    pub fn mem(&self) -> &v2::mem_v2::MemV2 {
+        &self.v2.as_ref().expect("v2 harness").mem
+    }
+
+    pub fn maint(&self) -> &v2::FakeMaint {
+        &self.v2.as_ref().expect("v2 harness").maint
+    }
+
+    /// Harness with the secret capability registered.
+    pub fn with_secret(tag: &str) -> Self {
+        let mut h = Self::new(tag);
+        h.secret = true;
+        h
     }
 
     pub fn root(&self) -> PathBuf {
@@ -381,15 +582,40 @@ impl Harness {
                 .find(|(n, _)| n == k)
                 .map(|(_, v)| OsString::from(v))
         };
-        let compose = TestCompose {
+        let file_compose = TestCompose {
+            secret: self.secret,
             registry_error: self.registry_error.clone(),
         };
+        let base: &dyn Compose = match &self.v2 {
+            Some(c) => c,
+            None => &file_compose,
+        };
+        let faulty = Faulty {
+            inner: base,
+            opened: std::sync::atomic::AtomicBool::new(false),
+        };
+        let compose: &dyn Compose = if self.fault_injection { &faulty } else { base };
         let mut stdin: &[u8] = &self.stdin;
+        let answers = self.terminal.clone();
+        let transcript = self.transcript.clone();
+        let opened = self.opened.clone();
+        let open = move || -> std::io::Result<Box<dyn Terminal>> {
+            opened.fetch_add(1, Ordering::SeqCst);
+            match &answers {
+                Some(a) => Ok(Box::new(Scripted {
+                    answers: a.clone(),
+                    transcript: transcript.clone(),
+                })),
+                None => Err(std::io::Error::other("no controlling console")),
+            }
+        };
         let mut rt = Runtime {
             env: &lookup,
             stdout_is_terminal: self.tty,
+            stderr_is_terminal: self.stderr_tty,
             stdin: &mut stdin,
-            compose: &compose,
+            compose,
+            terminal: &open,
         };
         let mut out = Vec::new();
         let mut err = Vec::new();
