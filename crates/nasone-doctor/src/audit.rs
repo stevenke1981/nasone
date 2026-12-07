@@ -56,7 +56,7 @@ impl AuditAnalysis {
     }
 }
 
-fn parse_line(raw: &[u8]) -> Result<u64, &'static str> {
+fn parse_line(raw: &[u8]) -> Result<Option<u64>, &'static str> {
     let text = std::str::from_utf8(raw).map_err(|_| "not valid UTF-8")?;
     if text.trim().is_empty() {
         return Err("blank line");
@@ -65,8 +65,18 @@ fn parse_line(raw: &[u8]) -> Result<u64, &'static str> {
     let Value::Object(obj) = value else {
         return Err("not a JSON object");
     };
+    // v2 lines that carry no state revision of their own (ADR-002 §6.1):
+    // the chain start, refusals and reanchors. They are checked by
+    // `audit.chain`, not by revision accounting.
+    if matches!(
+        obj.get("kind").and_then(Value::as_str),
+        Some("chain_start" | "refusal" | "reanchor")
+    ) {
+        return Ok(None);
+    }
     obj.get("revision")
         .and_then(Value::as_u64)
+        .map(Some)
         .ok_or("missing numeric `revision`")
 }
 
@@ -83,7 +93,8 @@ pub fn analyze(data: &[u8], state_revision: u64) -> AuditAnalysis {
         for (i, raw) in lines.into_iter().enumerate() {
             let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
             match parse_line(raw) {
-                Ok(rev) => *seen.entry(rev).or_default() += 1,
+                Ok(Some(rev)) => *seen.entry(rev).or_default() += 1,
+                Ok(None) => {}
                 Err(reason) => {
                     out.invalid.push((i + 1, reason));
                     if i + 1 == last {

@@ -89,6 +89,7 @@ pub struct DoctorCtx<'a> {
     config_error: Option<&'a NasError>,
     registry: Option<&'a Registry>,
     probe: OnceCell<StateProbe>,
+    unix_time: Option<u64>,
 }
 
 impl<'a> DoctorCtx<'a> {
@@ -100,6 +101,7 @@ impl<'a> DoctorCtx<'a> {
             config_error: None,
             registry: None,
             probe: OnceCell::new(),
+            unix_time: None,
         }
     }
 
@@ -115,6 +117,22 @@ impl<'a> DoctorCtx<'a> {
     pub fn with_registry(mut self, registry: Option<&'a Registry>) -> Self {
         self.registry = registry;
         self
+    }
+
+    /// Fixes the system clock reading (Unix seconds), for tests.
+    #[must_use]
+    pub fn with_unix_time(mut self, secs: u64) -> Self {
+        self.unix_time = Some(secs);
+        self
+    }
+
+    /// The system clock in Unix seconds (0 before the epoch).
+    pub fn unix_time(&self) -> u64 {
+        self.unix_time.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        })
     }
 
     pub fn backend(&self) -> &dyn Backend {

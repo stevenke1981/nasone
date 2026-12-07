@@ -243,6 +243,7 @@ fn g5_smoke_through_acceptance_harness() {
     assert_eq!(
         names,
         [
+            "nas_audit_verify",
             "nas_doctor_run",
             "nas_share_create",
             "nas_share_list",
