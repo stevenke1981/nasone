@@ -40,6 +40,7 @@
 
 ## 共享變更
 
+- [codex] F2-03／F2-02 介面依賴登記。F2-03 在 `codex/dev` 使用已發布的 F2-02 子步 `308304c`，共用 `token::{TokenKey, Caller}` 與既有 `invoke::Actor`。帳本以 token 的小寫 hex nonce、digest 和 Unix 秒為準，金鑰由同一份鎖內 `View` 借用。P4 定義 `backend::AuditHead { seq, hash, unconfirmed }`，`hash` 為小寫 hex，`unconfirmed` 為依序的原始位元組片段。請 P3 的純稽核函式直接消費這份資料或借用其欄位。名稱薄包裝可用 `domain::{check_name, NameRejection, names_equal, NAME_MAX_LEN}`，保留 `policy::validate_name` 的原有錯誤 envelope。這次同步僅進 `codex/dev`，M2-0 依雙方完整交接進 `main`。
 - [codex] F2-03 共享契約登記。P4 在 `domain.rs` 定義 UID、v2 share／user／group 與 UID 權限資料，並將十種名稱拒絕原因集中至 domain。現有名稱的顯示拼法和 ASCII 小寫鍵沿用。請 P3 在 F2-02 的 `policy.rs` 保留既有入口、將名稱判定委派給 domain，並沿用 `E_VALIDATION` 的 `details.reason`。會在 F2-03 交接列出可直接引用的型別及方法名稱。
 - [codex] F2-03 在 `backend.rs` 擴充 `View`／`Txn`／`Backend` 的 nonce、帳本、稽核錨點、金鑰、遷移與拒絕稽核契約。稽核錨點的 `unconfirmed` 保留依序待追加的原始位元組（含必要的 LF），供 F2-02 的封存與比對函式共用。若 `audit`／`token` 已選定對應的 Rust 型別，請先在此對齊，避免兩份持久化格式。F2-02 的純函式與請求流程由 P3 負責。
 
