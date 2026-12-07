@@ -1,7 +1,6 @@
 //! L2-02 end to end: every new command through the built `nas` binary on
 //! the real mock backend, with piped stdio (no controlled-terminal
-//! conditions: stdout is not a terminal). Tests that need the v2 mock are
-//! ignored until C2-02 / C2-03 are wired on main.
+//! conditions: stdout is not a terminal).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -112,8 +111,7 @@ fn terminal_commands_refuse_without_a_terminal_and_write_nothing() {
     assert_eq!(snapshot(&s), before, "nothing written");
 }
 
-/// A v2 profile created directly through the mock's C2-01 entry point
-/// (`nas init` still creates v1 until v2 writes work).
+/// A v2 profile created directly through the mock's C2-01 entry point.
 fn init_v2(state: &Path) {
     nasone_backend_mock::MockBackend::new(state, "default")
         .expect("mock")
@@ -133,9 +131,11 @@ fn audit_lines(state: &Path) -> Vec<Value> {
 fn migrate_upgrades_a_v1_profile_with_the_cli_request_identity() {
     let t = Tmp::new("migrate");
     let s = t.state();
-    // `nas init` creates v1 for now (see compose::MockMaintenance).
-    let r = nas(&s, &["init", "--seed", "home-4bay"]);
-    assert_eq!(r.code, 0, "{}", r.env);
+    // A first-batch (v1) profile, as an older `nas init` left it.
+    nasone_backend_mock::MockBackend::new(&s, "default")
+        .expect("mock")
+        .init("home-4bay")
+        .expect("v1 init");
     let r = nas(&s, &["audit", "verify"]);
     assert_eq!(
         (r.code, code(&r)),
@@ -194,10 +194,12 @@ fn maintenance_commands_on_a_v2_profile() {
     assert_eq!(snapshot(&s), before);
     let r = nas(&s, &["migrate", "--dry-run"]);
     assert_eq!(code(&r), "E_VALIDATION");
-    // `nas audit repair` waits for C2-02: E_UNSUPPORTED, nothing touched.
+    // `nas audit repair` on a valid tail: nothing to append, nothing touched.
     let r = nas(&s, &["audit", "repair"]);
     assert_eq!(r.env["capability"], "cli.audit.repair");
-    assert_eq!(code(&r), "E_UNSUPPORTED", "{}", r.env);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(r.env["data"]["repaired"], false);
+    assert_eq!(r.env["data"]["appended_bytes"], 0);
     assert_eq!(snapshot(&s), before);
 }
 
@@ -218,7 +220,6 @@ fn audit_verify_exits_7_on_a_broken_mock_chain() {
 }
 
 #[test]
-#[ignore = "needs C2-02: Backend::repair_audit on the mock"]
 fn audit_repair_on_the_mock() {
     let t = Tmp::new("repair");
     let s = t.state();
@@ -250,11 +251,18 @@ fn help_text_names_the_new_commands() {
 }
 
 #[test]
-#[ignore = "needs C2-02 write_v2 and C2-03 v2 share.create/share.delete wired on the mock (share.create answers E_STATE_VERSION newer on v2)"]
 fn share_delete_without_a_terminal_needs_token_and_approval() {
     let t = Tmp::new("delete");
     let s = t.state();
     init_v2(&s);
+    // `share.delete` is destructive: above the default `max_risk = "write"`.
+    std::fs::write(
+        s.join("config.toml"),
+        "[profiles.default]
+max_risk = \"destructive\"
+",
+    )
+    .expect("config");
     let r = nas(&s, &["share", "create", "media", "--volume", "volume1"]);
     assert_eq!(r.code, 0, "{}", r.env);
     let r = nas(&s, &["share", "delete", "media"]);
@@ -266,4 +274,7 @@ fn share_delete_without_a_terminal_needs_token_and_approval() {
         .to_owned();
     let r = nas(&s, &["share", "delete", "media", "--confirm-token", &token]);
     assert_eq!(r.env["error"]["details"]["reason"], "approval_pending");
+    // Nothing was deleted.
+    let r = nas(&s, &["share", "get", "media"]);
+    assert_eq!(r.code, 0, "{}", r.env);
 }

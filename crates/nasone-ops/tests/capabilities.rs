@@ -1,7 +1,7 @@
 use nasone_core::backend::{
     Backend, BackendInfo, Txn, View, WriteAttempt, WriteError, WriteOutcome,
 };
-use nasone_core::domain::{Revision, Share, StateProbe};
+use nasone_core::domain::{Revision, Share, ShareV2, StateProbe};
 use nasone_core::envelope::{DataLoss, ResourceRef};
 use nasone_core::error::{ErrorCode, NasError};
 use nasone_core::invoke::{Actor, ActorKind, Ctx, FixedClock, Via};
@@ -39,7 +39,7 @@ impl Backend for ProbeBackend {
 
 #[derive(Default)]
 struct MemoryView {
-    shares: Vec<Share>,
+    shares: Vec<ShareV2>,
     stage_error: Option<NasError>,
 }
 
@@ -49,21 +49,39 @@ impl View for MemoryView {
     }
 
     fn shares(&self) -> &[Share] {
-        &self.shares
+        &[]
     }
 
     fn volume_exists(&self, name: &str) -> bool {
         name == "volume1"
     }
+
+    fn schema_version(&self) -> u32 {
+        2
+    }
+
+    fn shares_v2(&self) -> Result<&[ShareV2], NasError> {
+        Ok(&self.shares)
+    }
 }
 
 impl Txn for MemoryView {
-    fn create_share(&mut self, share: Share) -> Result<(), NasError> {
+    fn create_share(&mut self, _: Share) -> Result<(), NasError> {
+        panic!("v2 handlers must stage a share with a UID")
+    }
+
+    fn create_share_v2(&mut self, input: Share) -> Result<ShareV2, NasError> {
         if let Some(error) = self.stage_error.take() {
             return Err(error);
         }
-        self.shares.push(share);
-        Ok(())
+        let share = ShareV2 {
+            uid: self.shares.len() as u64 + 1,
+            name: input.name,
+            volume: input.volume,
+            description: input.description,
+        };
+        self.shares.push(share.clone());
+        Ok(share)
     }
 }
 
@@ -87,7 +105,17 @@ fn context<'a>(backend: &'a dyn Backend, profile: &'a Profile, clock: &'a FixedC
 fn registers_exact_capabilities_with_strict_inputs_and_cli_projection() {
     let registry = registry();
     let ids: Vec<_> = registry.iter().map(|cap| cap.id()).collect();
-    assert_eq!(ids, ["share.create", "share.list", "system.info"]);
+    assert_eq!(
+        ids,
+        [
+            "share.create",
+            "share.delete",
+            "share.get",
+            "share.list",
+            "share.update",
+            "system.info"
+        ]
+    );
     let create = registry.get("share.create").unwrap();
     assert_eq!(create.spec().risk, Risk::Write);
     assert!(!create.spec().idempotent);
@@ -134,7 +162,7 @@ fn registry_collision_leaves_existing_registrations_intact() {
     let create = reference.get("share.create").unwrap();
     let mut registry = Registry::new();
     registry
-        .register_descriptor(CapabilityDescriptor::new::<Share, Share>(
+        .register_descriptor(CapabilityDescriptor::new::<Share, ShareV2>(
             *create.spec(),
             CapabilityKind::Write,
         ))
@@ -219,7 +247,7 @@ fn create_plans_then_stages_and_list_returns_the_share() {
     let created = create.apply(&cx, &mut view, &input).unwrap();
     assert_eq!(
         created,
-        json!({"name": "Media", "volume": "volume1", "description": null})
+        json!({"uid": 1, "name": "Media", "volume": "volume1", "description": null})
     );
     assert_eq!(
         list.read(&cx, &view, &json!({})).unwrap(),

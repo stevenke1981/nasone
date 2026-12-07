@@ -44,9 +44,17 @@ pub(crate) struct Confirm<'a> {
 const MISMATCH: &str = "mismatch";
 const NO_ANSWER: &str = "no_answer";
 
-/// The text a human must type: the plan's first affected resource.
-pub(crate) fn expected_name(affected: &[nasone_core::envelope::ResourceRef]) -> Option<&str> {
-    affected.first().map(|r| r.id.as_str())
+/// The text a human must type: the plan's first affected resource, or, for
+/// a verified plan that changes nothing (an idempotent change that already
+/// holds, `affected = []`), the capability id. Both confirmation entries
+/// (the controlled terminal and `nas approve`) use this one rule; the plan
+/// is still verified in full under the lock when it is redeemed, where an
+/// empty plan is `Unchanged`.
+pub(crate) fn expected_name<'a>(
+    cap: &'a str,
+    affected: &'a [nasone_core::envelope::ResourceRef],
+) -> &'a str {
+    affected.first().map_or(cap, |r| r.id.as_str())
 }
 
 /// Plan lines shown before a prompt (steps, affected, removed, data loss).
@@ -63,6 +71,12 @@ pub(crate) fn describe_summary(t: &mut String, summary: &TokenSummary) {
         }
     };
     let _ = writeln!(t, "  affected:      {}", list(&summary.affected));
+    if summary.affected.is_empty() {
+        let _ = writeln!(
+            t,
+            "  no change:     the plan changes nothing now; confirm with the capability id"
+        );
+    }
     let _ = writeln!(t, "  also removed:  {}", list(&summary.removes));
     let _ = writeln!(
         t,
@@ -200,12 +214,7 @@ pub(crate) fn confirm_and_run(
     ) else {
         return s.failure(id, NasError::internal("the dry-run returned no plan token"));
     };
-    let Some(expected) = expected_name(&plan.affected).map(str::to_owned) else {
-        return s.failure(
-            id,
-            NasError::internal("the plan names no affected resource"),
-        );
-    };
+    let expected = expected_name(id, &plan.affected).to_owned();
     let token = given.unwrap_or(confirmation.token);
     let shown = term.show(&prompt_text(
         c.cap,

@@ -334,6 +334,124 @@ fn ledger_approval_then_redeem_without_a_terminal() {
     assert!(o.stderr.contains("replayed"), "{}", o.stderr);
 }
 
+// ---------------------------------------------------------------------------
+// Plans that change nothing (Astra C): `affected = []`
+// ---------------------------------------------------------------------------
+
+/// `docs` with user 1000 at `ro`; `media` has no entries.
+fn no_change_world(tag: &str) -> Harness {
+    use nasone_core::domain::{AclAccess, AclEntry, Principal};
+    let h = Harness::v2(tag);
+    h.mem().seed_share(
+        "docs",
+        vec![AclEntry {
+            principal: Principal::User(1000),
+            access: AclAccess::Ro,
+        }],
+    );
+    h
+}
+
+/// The same access again, and removing an entry that does not exist.
+const NO_CHANGE: [[&str; 9]; 2] = [
+    [
+        "share",
+        "permission",
+        "set",
+        "docs",
+        "--uid",
+        "1000",
+        "--access",
+        "ro",
+        "--json",
+    ],
+    [
+        "share",
+        "permission",
+        "set",
+        "media",
+        "--uid",
+        "2000",
+        "--access",
+        "none",
+        "--json",
+    ],
+];
+
+#[test]
+fn no_change_plan_is_confirmed_at_the_terminal_with_the_capability_id() {
+    for (i, args) in NO_CHANGE.iter().enumerate() {
+        let h = no_change_world(&format!("nochg-tty{i}"));
+        let dry: Vec<&str> = args.iter().copied().chain(["--dry-run"]).collect();
+        let o = h.run(&dry);
+        assert_eq!(o.code, 0, "{}", o.stdout);
+        assert_eq!(o.json()["plan"]["affected"], serde_json::json!([]));
+        let files = h.mem().files();
+        // A wrong answer still changes nothing and does not run the plan.
+        let mut w = h.interactive(&["docs"]);
+        let o = w.run(&args[..8]);
+        assert_eq!(o.code, 6, "{} {}", o.stdout, o.stderr);
+        w.answer(&["share.permission.set"]);
+        let o = w.run(&args[..8]);
+        assert_eq!(o.code, 0, "{i}: {} {}", o.stdout, o.stderr);
+        let t = w.transcript();
+        assert!(t.contains("affected:      (none)"), "{t}");
+        assert!(t.contains("no change:"), "{t}");
+        assert!(
+            t.contains("Type the name `share.permission.set` to run it"),
+            "{t}"
+        );
+        assert!(
+            o.stdout
+                .lines()
+                .any(|l| l.starts_with("changed") && l.ends_with("false")),
+            "{}",
+            o.stdout
+        );
+        // Redeemed as `Unchanged`: no revision, no commit line.
+        assert_eq!(w.mem().state().revision, 0);
+        assert_eq!(kinds(&w), ["chain_start", "refusal"], "only the mismatch");
+        assert_eq!(w.mem().files().0, files.0, "state bytes unchanged");
+    }
+}
+
+#[test]
+fn no_change_plan_is_approved_and_redeemed_as_unchanged() {
+    for (i, args) in NO_CHANGE.iter().enumerate() {
+        let mut h = no_change_world(&format!("nochg-ap{i}"));
+        let dry: Vec<&str> = args.iter().copied().chain(["--dry-run"]).collect();
+        let o = h.run(&dry);
+        assert_eq!(o.code, 0, "{}", o.stdout);
+        let token = o.json()["plan"]["confirmation"]["token"]
+            .as_str()
+            .expect("token")
+            .to_owned();
+        h = h.interactive(&["share.permission.set"]);
+        let o = h.run(&["approve", &token]);
+        assert_eq!(o.code, 0, "{i}: {} {}", o.stdout, o.stderr);
+        let t = h.transcript();
+        assert!(t.contains("no change:"), "{t}");
+        assert!(
+            t.contains("Type the name `share.permission.set` to approve"),
+            "{t}"
+        );
+        assert_eq!(h.mem().state().approvals.len(), 1);
+        assert_eq!(kinds(&h), ["chain_start", "approval"]);
+        let revision = h.mem().state().revision;
+        // An agent (no terminal) redeems it: `Unchanged`, nothing committed.
+        h.terminal = None;
+        h.tty = false;
+        h.stderr_tty = false;
+        let mut redeem: Vec<&str> = args.to_vec();
+        redeem.extend(["--confirm-token", &token]);
+        let o = h.run(&redeem);
+        assert_eq!(o.code, 0, "{i}: {}", o.stdout);
+        assert_eq!(o.json()["data"]["changed"], false);
+        assert_eq!(h.mem().state().revision, revision, "no commit");
+        assert_eq!(kinds(&h), ["chain_start", "approval"], "nothing audited");
+    }
+}
+
 #[test]
 fn approve_with_a_wrong_name_records_nothing() {
     let h = Harness::v2("approve-wrong");
@@ -555,6 +673,77 @@ fn audit_verify_exits_7_on_a_break_and_reanchor_needs_the_terminal() {
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(i.transcript().contains("is broken"), "{}", i.transcript());
     assert_eq!(i.maint().calls(), ["repair_audit", "reanchor_audit"]);
+}
+
+#[test]
+fn reanchor_reports_the_break_it_wrote_and_labels_the_preview() {
+    let mut h = Harness::v2("reanchor-break").interactive(&["default"]);
+    h.mem().edit_audit(|a, _| {
+        let pos = a.iter().position(|b| *b == b'"').unwrap();
+        a[pos + 1] ^= 1;
+    });
+    // The backend re-verifies under its lock and records a different break
+    // than the one shown before the confirmation.
+    let written = serde_json::json!({"seq": 7, "reason": "prev_mismatch", "offset": 99});
+    *h.maint().reanchor_break.lock().unwrap() = Some(written.clone());
+    let o = h.run(&["--json", "audit", "reanchor"]);
+    assert_eq!(o.code, 6, "--json is never interactive");
+    h.answer(&["default"]);
+    let o = h.run(&["audit", "reanchor"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let out = &o.stdout;
+    // `break` is the recorded one, `preview_break` the confirmed snapshot.
+    let (recorded, preview) = out.split_once("preview_break:").expect(out);
+    assert!(recorded.starts_with("break:"), "{out}");
+    for line in ["offset  99", "reason  prev_mismatch", "seq     7"] {
+        assert!(recorded.contains(line), "{out}");
+    }
+    assert!(preview.contains("missing_chain_start"), "{out}");
+    assert!(out.contains("reanchored     true"), "{out}");
+}
+
+#[test]
+fn reanchor_verifies_a_missing_audit_file_as_empty() {
+    let h = Harness::v2("reanchor-missing");
+    // One commit after the genesis line, so the anchor cannot be replayed
+    // from nothing.
+    let token = issue(&h);
+    let mut i = h.interactive(&["media"]);
+    let o = i.run(&["share", "delete", "media", "--confirm-token", &token]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    // The whole audit.jsonl is gone: the backend reports E_NOT_FOUND.
+    i.mem().edit_audit(|a, exists| {
+        a.clear();
+        *exists = false;
+    });
+    i.mem()
+        .set_audit_read_error(Some(NasError::not_found("audit.jsonl does not exist")));
+    i.answer(&["default"]);
+    let o = i.run(&["audit", "reanchor"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout
+            .lines()
+            .any(|l| l.starts_with("reanchored") && l.ends_with("true")),
+        "{}",
+        o.stdout
+    );
+    assert!(i.transcript().contains("is broken"), "{}", i.transcript());
+    assert_eq!(i.maint().calls(), ["reanchor_audit"]);
+}
+
+#[test]
+fn reanchor_passes_other_audit_read_errors_through() {
+    let h = Harness::v2("reanchor-read-error");
+    h.mem()
+        .set_audit_read_error(Some(NasError::backend("audit.jsonl: access denied")));
+    let i = h.interactive(&["default"]);
+    let o = i.run(&["audit", "reanchor"]);
+    assert_ne!(o.code, 0, "{}", o.stdout);
+    assert!(o.stderr.contains("E_BACKEND"), "{}", o.stderr);
+    assert!(o.stderr.contains("access denied"), "{}", o.stderr);
+    assert!(!i.transcript().contains("is broken"), "{}", i.transcript());
+    assert!(i.maint().calls().is_empty());
 }
 
 #[test]

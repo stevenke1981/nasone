@@ -1,8 +1,8 @@
 //! v2 test composition for L2-02: the in-memory v2 backend of the core tests
 //! (`MemV2`), a destructive `share.delete`, an admin capability with secret
 //! input, and a fake of the backend maintenance entry points (init_v2,
-//! migrate, rotate_key, repair_audit, reanchor_audit) until C2-01/C2-02
-//! deliver the real ones in the mock backend.
+//! migrate, rotate_key, repair_audit, reanchor_audit) whose failures tests
+//! can script; the real mock is covered by `l202_e2e`.
 
 #![allow(dead_code)]
 
@@ -37,6 +37,7 @@ pub const V2_SUPPORTED: &[&str] = &[
     "share.list",
     "share.delete",
     "account.password.set",
+    "share.permission.set",
     "audit.verify",
 ];
 
@@ -191,6 +192,95 @@ impl WriteCapability for AccountPasswordSet {
     }
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionInput {
+    /// Share name.
+    pub name: Name,
+    /// User UID.
+    pub uid: u64,
+    /// New access; `none` removes the entry.
+    pub access: nasone_core::domain::PermissionAccess,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct PermissionSet {
+    pub name: String,
+    pub changed: bool,
+}
+
+const PERMISSION_ARGS: &[Example] = &[Example {
+    title: "set",
+    args: r#"{"name":"media","uid":1000,"access":"ro"}"#,
+    note: "",
+}];
+
+/// Admin `share.permission.set` shaped like C2-05: a change that already
+/// holds (the same access, or removing a missing entry) plans no steps and
+/// `affected = []`. Only the no-change case is applied here (`MemV2` has no
+/// ACL writes); a real change is refused at apply time.
+pub struct PermissionSetCap;
+impl WriteCapability for PermissionSetCap {
+    type Input = PermissionInput;
+    type Output = PermissionSet;
+    const SPEC: CapabilitySpec = spec(
+        "share.permission.set",
+        Risk::Admin,
+        PERMISSION_ARGS,
+        &["name"],
+    );
+    fn plan(&self, _: &Ctx<'_>, view: &dyn View, i: &PermissionInput) -> Result<Plan, NasError> {
+        let share = find(view, &i.name)?;
+        let acl = view.share_acl(share.uid)?.to_vec();
+        let principal = nasone_core::domain::Principal::User(i.uid);
+        let current = acl
+            .iter()
+            .find(|e| e.principal == principal)
+            .map(|e| e.access);
+        let fingerprint = canon::fingerprint(
+            "share.permission.set",
+            &json!({"share_uid": share.uid, "uid": i.uid, "current": current}),
+            &json!(acl),
+        )
+        .unwrap_or_default();
+        let (steps, affected) = if current == i.access.stored_access() {
+            (Vec::new(), Vec::new())
+        } else {
+            let target = ResourceRef::new("permission", format!("{}/user/{}", share.name, i.uid));
+            (
+                vec![PlanStep {
+                    action: "set".into(),
+                    target: target.clone(),
+                    description: "set the permission".into(),
+                }],
+                vec![target],
+            )
+        };
+        Ok(Plan {
+            steps,
+            affected,
+            data_loss: DataLoss::None,
+            reversible: true,
+            fingerprint,
+        })
+    }
+    fn apply(
+        &self,
+        cx: &Ctx<'_>,
+        txn: &mut dyn Txn,
+        i: PermissionInput,
+    ) -> Result<PermissionSet, NasError> {
+        let changed = !self.plan(cx, &*txn, &i)?.steps.is_empty();
+        if changed {
+            return Err(NasError::unsupported("the test backend has no ACL writes"));
+        }
+        Ok(PermissionSet {
+            name: i.name.to_string(),
+            changed,
+        })
+    }
+}
+
 /// Registry of the v2 composition (plus `audit.verify` from the doctor).
 pub fn v2_registry(env: Option<&RegistryEnv>) -> Registry {
     let mut r = Registry::new();
@@ -198,6 +288,8 @@ pub fn v2_registry(env: Option<&RegistryEnv>) -> Registry {
     r.register_write(ShareDelete).expect("share.delete");
     r.register_write(AccountPasswordSet)
         .expect("account.password.set");
+    r.register_write(PermissionSetCap)
+        .expect("share.permission.set");
     let denv = nasone_doctor::DoctorEnv::new(env.map(|e| e.state_dir.clone()).unwrap_or_default());
     nasone_doctor::register(&mut r, denv).expect("doctor");
     r
@@ -214,6 +306,9 @@ pub struct FakeMaint {
     pub calls: Mutex<Vec<(String, MaintenanceRequest)>>,
     /// Error returned by the next call instead of its effect.
     pub fail_next: Mutex<Option<WriteError>>,
+    /// If set, `reanchor_audit` appends a `reanchor` line carrying this
+    /// `break` (what the backend re-verified and recorded).
+    pub reanchor_break: Mutex<Option<serde_json::Value>>,
 }
 
 impl FakeMaint {
@@ -222,6 +317,7 @@ impl FakeMaint {
             mem,
             calls: Mutex::new(Vec::new()),
             fail_next: Mutex::new(None),
+            reanchor_break: Mutex::new(None),
         }
     }
 
@@ -307,9 +403,15 @@ impl Maintenance for Handle {
 
     fn reanchor_audit(&self) -> Result<ReanchorOutcome, WriteError> {
         self.enter("reanchor_audit")?;
-        Ok(ReanchorOutcome {
-            seq: self.0.mem.state().audit_head.seq + 1,
-        })
+        let seq = self.0.mem.state().audit_head.seq + 1;
+        if let Some(brk) = self.0.reanchor_break.lock().unwrap().take() {
+            let line = json!({"kind": "reanchor", "seq": seq, "break": brk});
+            self.0.mem.edit_audit(|a, _| {
+                a.extend_from_slice(line.to_string().as_bytes());
+                a.push(b'\n');
+            });
+        }
+        Ok(ReanchorOutcome { seq })
     }
 }
 

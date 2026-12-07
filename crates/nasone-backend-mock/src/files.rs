@@ -11,16 +11,22 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Prefix};
 
 use nasone_core::error::NasError;
+use nasone_core::token::TokenKey;
 use serde::Serialize;
 use serde_json::{Map, Value};
+
+use crate::fault::{Faults, Point};
+use crate::state::{LoadError, ProfileState};
 
 mod key;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod v2;
 
-pub(crate) use key::read_token_key;
-pub(crate) use v2::{init_v2, migrate_v2, rotate_key};
+pub(crate) use v2::{committed, init_v2, migrate_v2, next_counter, rotate_key};
+
+pub(crate) const STATE_FILE: &str = "state.json";
+const LOCK_FILE: &str = "state.lock";
 
 const LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 const LOCK_POLL: Duration = Duration::from_millis(10);
@@ -124,19 +130,44 @@ pub(crate) fn open_lock(path: &Path, create: bool) -> Result<Option<File>, NasEr
     open_regular(path, &mut options, create)
 }
 
-pub(crate) fn wait_for_lock(file: &File, path: &Path) -> Result<(), NasError> {
-    wait_for(file, path, File::try_lock)
+#[derive(Clone, Copy)]
+pub(crate) enum LockMode {
+    Exclusive,
+    Shared,
 }
 
-pub(crate) fn wait_for_shared_lock(file: &File, path: &Path) -> Result<(), NasError> {
-    wait_for(file, path, File::try_lock_shared)
+pub(crate) fn lock_existing(
+    profile_dir: &Path,
+    mode: LockMode,
+    faults: Faults,
+) -> Result<File, NasError> {
+    if !ensure_directory(profile_dir, false)? {
+        return Err(LoadError::Missing.into_error());
+    }
+    let lock_path = profile_dir.join(LOCK_FILE);
+    let mut lock = open_lock(&lock_path, false)?;
+    if lock.is_none() {
+        // A concurrent initializer may publish the lock after our first lookup.
+        // This state read is diagnostic only. The caller reloads under the lock.
+        ProfileState::load(&profile_dir.join(STATE_FILE)).map_err(LoadError::into_error)?;
+        lock = open_lock(&lock_path, false)?;
+    }
+    let lock = lock.ok_or_else(|| NasError::backend("The profile state lock is missing."))?;
+    acquire_lock(&lock, &lock_path, mode, faults)?;
+    Ok(lock)
 }
 
-fn wait_for(
+pub(crate) fn acquire_lock(
     file: &File,
     path: &Path,
-    acquire: fn(&File) -> Result<(), TryLockError>,
+    mode: LockMode,
+    faults: Faults,
 ) -> Result<(), NasError> {
+    faults.check(Point::LockBusy)?;
+    let acquire = match mode {
+        LockMode::Exclusive => File::try_lock,
+        LockMode::Shared => File::try_lock_shared,
+    };
     let start = Instant::now();
     loop {
         match acquire(file) {
@@ -158,7 +189,12 @@ fn wait_for(
     }
 }
 
-pub(crate) fn persist_state(path: &Path, state: &impl Serialize) -> Result<(), NasError> {
+pub(crate) fn persist_state(
+    path: &Path,
+    state: &impl Serialize,
+    faults: Faults,
+) -> Result<(), NasError> {
+    faults.check(Point::StatePersist)?;
     let (temporary, mut file) = create_temp(path)?;
     let staged = (|| {
         let mut writer = BufWriter::new(&mut file);
@@ -183,10 +219,15 @@ pub(crate) fn persist_state(path: &Path, state: &impl Serialize) -> Result<(), N
     result
 }
 
-pub(crate) fn append_audit(path: &Path, entry: Map<String, Value>) -> Result<(), NasError> {
+pub(crate) fn append_audit(
+    path: &Path,
+    entry: Map<String, Value>,
+    faults: Faults,
+) -> Result<(), NasError> {
     let mut line = serde_json::to_vec(&entry)
         .map_err(|error| NasError::backend(format!("Could not encode the audit entry: {error}")))?;
     line.push(b'\n');
+    faults.check(Point::AuditAppend)?;
     let mut file = open_regular(path, File::options().read(true).append(true), true)?
         .ok_or_else(|| NasError::backend("Failed to open the audit file."))?;
     let result = (|| {
@@ -199,9 +240,10 @@ pub(crate) fn append_audit(path: &Path, entry: Map<String, Value>) -> Result<(),
                 line.insert(0, b'\n');
             }
         }
-        append_and_sync(&mut file, &line)
+        Ok(())
     })();
-    result.map_err(|error| io_error("append the audit entry", path, &error))
+    result.map_err(|error| io_error("inspect the audit tail", path, &error))?;
+    append_and_sync(&mut file, path, &line, faults)
 }
 
 /// Reads the audit bytes exactly as stored. A missing file is distinct from
@@ -218,21 +260,43 @@ pub(crate) fn read_audit_bytes(path: &Path) -> Result<Option<Vec<u8>>, NasError>
 
 /// Appends sealed bytes under the caller's existing profile lock. Byte
 /// framing, including any needed separator LF, belongs to the audit anchor.
-pub(crate) fn append_audit_bytes(path: &Path, bytes: &[u8], create: bool) -> Result<(), NasError> {
+pub(crate) fn append_audit_bytes(
+    path: &Path,
+    bytes: &[u8],
+    create: bool,
+    faults: Faults,
+) -> Result<(), NasError> {
     if bytes.is_empty() {
         return Ok(());
     }
+    faults.check(Point::AuditAppend)?;
     let mut file = open_regular(path, File::options().append(true), create)?.ok_or_else(|| {
         NasError::backend(format!("Audit file is missing at {}.", path.display()))
     })?;
-    append_and_sync(&mut file, bytes)
-        .map_err(|error| io_error("append the audit bytes", path, &error))
+    append_and_sync(&mut file, path, bytes, faults)
 }
 
-fn append_and_sync(file: &mut File, bytes: &[u8]) -> io::Result<()> {
-    file.write_all(bytes)?;
-    file.flush()?;
-    file.sync_all()
+fn append_and_sync(
+    file: &mut File,
+    path: &Path,
+    bytes: &[u8],
+    faults: Faults,
+) -> Result<(), NasError> {
+    file.write_all(bytes)
+        .map_err(|error| io_error("append the audit bytes", path, &error))?;
+    faults.check(Point::AuditFlush)?;
+    file.flush()
+        .and_then(|()| file.sync_all())
+        .map_err(|error| io_error("flush the audit bytes", path, &error))
+}
+
+pub(crate) fn read_token_key(
+    profile_dir: &Path,
+    expected_generation: u64,
+    faults: Faults,
+) -> Result<TokenKey, NasError> {
+    faults.check(Point::KeyRead)?;
+    key::read_token_key(profile_dir, expected_generation)
 }
 
 fn create_temp(path: &Path) -> Result<(PathBuf, File), NasError> {

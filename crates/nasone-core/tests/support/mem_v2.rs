@@ -77,6 +77,8 @@ struct Disk {
     audit_exists: bool,
     key: KeyFile,
     faults: Faults,
+    /// Error every `audit_bytes` read returns (e.g. a missing file).
+    audit_read: Option<NasError>,
 }
 
 type Hook = Box<dyn Fn() + Send + Sync>;
@@ -123,6 +125,7 @@ pub struct Snap<'a> {
     st: V2State,
     audit: &'a [u8],
     key: KeyFile,
+    audit_error: Option<NasError>,
 }
 
 impl View for Snap<'_> {
@@ -165,6 +168,9 @@ impl View for Snap<'_> {
         )
     }
     fn audit_bytes(&self) -> Result<Vec<u8>, NasError> {
+        if let Some(e) = &self.audit_error {
+            return Err(e.clone());
+        }
         Ok(self.audit.to_vec())
     }
     fn time_floor(&self) -> Result<u64, NasError> {
@@ -299,6 +305,7 @@ impl MemV2 {
                 audit_exists: true,
                 key: KeyFile::Ok(initial_key()),
                 faults: Faults::default(),
+                audit_read: None,
             }),
             on_lock: Mutex::new(None),
             commits: AtomicUsize::new(0),
@@ -353,6 +360,12 @@ impl MemV2 {
         let mut d = lock(&self.disk);
         f(&mut d.state);
         d.state_bytes = serialize(&d.state);
+    }
+
+    /// Makes every later `audit_bytes` read fail with `error` (`None`
+    /// restores normal reads).
+    pub fn set_audit_read_error(&self, error: Option<NasError>) {
+        lock(&self.disk).audit_read = error;
     }
 
     /// Edits the audit bytes directly.
@@ -437,6 +450,7 @@ impl Backend for MemV2 {
             st: d.state.clone(),
             audit: &d.audit,
             key: d.key.clone(),
+            audit_error: d.audit_read.clone(),
         };
         f(&snap)
     }
@@ -468,6 +482,7 @@ impl Backend for MemV2 {
                     st: d.state.clone(),
                     audit: &d.audit,
                     key: d.key.clone(),
+                    audit_error: d.audit_read.clone(),
                 };
                 f(&snap).map_err(WriteError::Uncommitted)?;
                 Ok(V2WriteOutcome::Planned(d.state.revision))
@@ -481,6 +496,7 @@ impl Backend for MemV2 {
                     st: d.state.clone(),
                     audit: &d.audit,
                     key: d.key.clone(),
+                    audit_error: d.audit_read.clone(),
                 };
                 let decision = f(&mut snap).map_err(WriteError::Uncommitted)?;
                 let mut staged = snap.st;

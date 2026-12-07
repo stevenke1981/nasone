@@ -303,7 +303,7 @@ impl StateV2 {
         }
     }
 
-    fn valid_token_records(&self) -> bool {
+    pub(crate) fn valid_token_records(&self) -> bool {
         let mut nonces = HashSet::new();
         let unexpired = |exp| (self.time_floor < exp) && (exp <= MAX_CANONICAL_COUNTER);
         self.consumed_nonces.iter().all(|entry| {
@@ -327,7 +327,9 @@ impl StateV2 {
             && self
                 .legacy_audit
                 .as_ref()
-                .is_none_or(|legacy| legacy.valid(self.revision) && legacy.bytes <= head.offset)
+                // A later reanchor can follow truncation that removed part
+                // of the legacy bytes. Keep the migration evidence intact.
+                .is_none_or(|legacy| legacy.valid(self.revision))
     }
 }
 

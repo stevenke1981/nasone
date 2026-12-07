@@ -1,13 +1,20 @@
 //! File-backed simulation of the NASone state and share metadata.
 
+mod fault;
 mod files;
 mod state;
+mod transaction;
+mod txn;
 mod view;
+
+#[cfg(all(test, windows))]
+mod transaction_tests;
 
 use std::path::{Path, PathBuf};
 
 use nasone_core::backend::{
-    Backend, BackendInfo, StateProbe, View, WriteAttempt, WriteError, WriteOutcome,
+    AuditReanchor, AuditRepair, Backend, BackendInfo, Refusal, RefusalOutcome, StateProbe,
+    V2WriteAttempt, V2WriteOutcome, View, WriteAttempt, WriteError, WriteOutcome,
     v1_migration_required,
 };
 use nasone_core::domain::{Revision, name_key};
@@ -17,9 +24,10 @@ use nasone_core::registry::Risk;
 use nasone_core::token;
 use serde_json::{Map, Value, json};
 
-use self::files::{FileKind, open_lock, path_metadata, wait_for_lock};
+use self::fault::Faults;
+use self::files::{FileKind, LockMode, STATE_FILE, acquire_lock, open_lock, path_metadata};
 use self::state::{LoadError, ProfileState, State};
-use self::view::V2View;
+use self::view::{LockedProfile, V2View};
 
 /// A mock backend using an explicit state root and one case-insensitive profile.
 ///
@@ -31,6 +39,7 @@ pub struct MockBackend {
     profile_dir: PathBuf,
     profile: String,
     maintenance_request: Option<MaintenanceRequest>,
+    faults: Faults,
 }
 
 #[derive(Debug)]
@@ -40,17 +49,38 @@ struct MaintenanceRequest {
 }
 
 impl MockBackend {
+    /// Capability metadata used by the backend and the frontends.
+    pub const INFO: BackendInfo = BackendInfo {
+        kind: "mock",
+        simulated: true,
+        supported: &[
+            "system.info",
+            "share.list",
+            "share.create",
+            "share.get",
+            "share.update",
+            "share.delete",
+            "doctor.run",
+            "audit.verify",
+        ],
+    };
+
     /// Selects a profile without creating files or directories.
     /// A relative root is resolved against the current directory at this call.
     pub fn new(state_dir: impl AsRef<Path>, profile: &str) -> Result<Self, NasError> {
         let profile = name_key(profile)
             .map_err(|error| NasError::validation(format!("Invalid profile name: {error}")))?;
         let root = files::resolve_root(state_dir.as_ref())?;
-        Ok(Self {
+        Ok(Self::with_faults(root, profile, Faults::from_env()?))
+    }
+
+    fn with_faults(root: PathBuf, profile: String, faults: Faults) -> Self {
+        Self {
             profile_dir: root.join("profiles").join(&profile),
             profile,
             maintenance_request: None,
-        })
+            faults,
+        }
     }
 
     /// Attaches the CLI request identity before running one maintenance command.
@@ -97,33 +127,19 @@ impl MockBackend {
         if !files::ensure_directory(&self.profile_dir, false).map_err(LoadError::Backend)? {
             return Err(LoadError::Missing);
         }
-        ProfileState::load(&self.profile_dir.join("state.json"))
+        ProfileState::load(&self.profile_dir.join(STATE_FILE))
     }
 }
 
 impl Backend for MockBackend {
+    fn fault_injection_active(&self) -> bool {
+        self.faults.active()
+    }
+
     fn write(&self, attempt: WriteAttempt<'_>) -> Result<WriteOutcome, WriteError> {
-        let state_path = self.profile_dir.join("state.json");
-        let lock_path = self.profile_dir.join("state.lock");
-        if !files::ensure_directory(&self.profile_dir, false).map_err(WriteError::Uncommitted)? {
-            return Err(WriteError::Uncommitted(LoadError::Missing.into_error()));
-        }
-        let mut lock = open_lock(&lock_path, false).map_err(WriteError::Uncommitted)?;
-        if lock.is_none() {
-            // Preserve missing/corrupt/newer error codes even when no lock file
-            // exists. A concurrent init may have published state and the lock
-            // after the first lookup. Never use this observation for planning.
-            self.load_state()
-                .map_err(|error| WriteError::Uncommitted(error.into_error()))?;
-            lock = open_lock(&lock_path, false).map_err(WriteError::Uncommitted)?;
-        }
-        let lock = lock.ok_or_else(|| {
-            WriteError::Uncommitted(NasError::backend(format!(
-                "State lock is missing at {}.",
-                lock_path.display()
-            )))
-        })?;
-        wait_for_lock(&lock, &lock_path).map_err(WriteError::Uncommitted)?;
+        let state_path = self.profile_dir.join(STATE_FILE);
+        let _lock = files::lock_existing(&self.profile_dir, LockMode::Exclusive, self.faults)
+            .map_err(WriteError::Uncommitted)?;
         let mut state = State::load(&state_path)
             .map_err(|error| WriteError::Uncommitted(error.into_error()))?;
         let (apply, audit) = match attempt {
@@ -148,11 +164,11 @@ impl Backend for MockBackend {
                 state_path.display()
             ))));
         }
-        files::persist_state(&state_path, &state).map_err(WriteError::Uncommitted)?;
+        files::persist_state(&state_path, &state, self.faults).map_err(WriteError::Uncommitted)?;
 
         let appended = audit(revision).and_then(|mut entry| {
             entry.insert("revision".into(), revision.into());
-            files::append_audit(&self.profile_dir.join("audit.jsonl"), entry)
+            files::append_audit(&self.profile_dir.join("audit.jsonl"), entry, self.faults)
         });
         appended.map_err(|source| WriteError::Committed {
             revision,
@@ -162,17 +178,7 @@ impl Backend for MockBackend {
     }
 
     fn info(&self) -> BackendInfo {
-        BackendInfo {
-            kind: "mock",
-            simulated: true,
-            supported: &[
-                "system.info",
-                "share.list",
-                "share.create",
-                "doctor.run",
-                "audit.verify",
-            ],
-        }
+        Self::INFO
     }
 
     fn probe(&self) -> StateProbe {
@@ -185,28 +191,30 @@ impl Backend for MockBackend {
     }
 
     fn init(&self, seed: &str) -> Result<Revision, NasError> {
-        self.init_with_state_write(seed, files::persist_state)
+        self.init_with_state_write(seed, |path, state| {
+            files::persist_state(path, state, self.faults)
+        })
     }
 
     fn init_v2(&self, seed: &str) -> Result<Revision, WriteError> {
         let record = self.maintenance_record("cli.init", Risk::Write, json!({"seed": seed}))?;
-        files::init_v2(&self.profile_dir, seed, record)
+        files::init_v2(&self.profile_dir, seed, record, self.faults)
     }
 
     fn migrate(&self) -> Result<Revision, WriteError> {
         let record = self.maintenance_record("cli.migrate", Risk::Write, json!({}))?;
-        files::migrate_v2(&self.profile_dir, record)
+        files::migrate_v2(&self.profile_dir, record, self.faults)
     }
 
     fn rotate_key(&self) -> Result<Revision, WriteError> {
         let record = self.maintenance_record("cli.key.rotate", Risk::Admin, json!({}))?;
-        files::rotate_key(&self.profile_dir, record)
+        files::rotate_key(&self.profile_dir, record, self.faults)
     }
 
     fn read(&self, f: &mut dyn FnMut(&dyn View) -> Result<(), NasError>) -> Result<(), NasError> {
         match self.load_state().map_err(LoadError::into_error)? {
             ProfileState::V1(state) => f(&state),
-            ProfileState::V2(state) => f(&V2View::new(&state, None)),
+            ProfileState::V2(state) => f(&V2View::new(state.as_ref(), None)),
         }
     }
 
@@ -214,22 +222,37 @@ impl Backend for MockBackend {
         &self,
         f: &mut dyn FnMut(&dyn View) -> Result<(), NasError>,
     ) -> Result<(), NasError> {
-        if !files::ensure_directory(&self.profile_dir, false)? {
-            return Err(LoadError::Missing.into_error());
-        }
-        let lock_path = self.profile_dir.join("state.lock");
-        let mut lock = open_lock(&lock_path, false)?;
-        if lock.is_none() {
-            self.load_state().map_err(LoadError::into_error)?;
-            lock = open_lock(&lock_path, false)?;
-        }
-        let lock = lock.ok_or_else(|| NasError::backend("The profile state lock is missing."))?;
-        files::wait_for_shared_lock(&lock, &lock_path)?;
+        let _lock = files::lock_existing(&self.profile_dir, LockMode::Shared, self.faults)?;
 
-        match self.load_state().map_err(LoadError::into_error)? {
+        match ProfileState::load(&self.profile_dir.join(STATE_FILE))
+            .map_err(LoadError::into_error)?
+        {
             ProfileState::V1(_) => Err(v1_migration_required()),
-            ProfileState::V2(state) => f(&V2View::new(&state, Some(&self.profile_dir))),
+            ProfileState::V2(state) => f(&V2View::new(
+                state.as_ref(),
+                Some(LockedProfile {
+                    path: &self.profile_dir,
+                    faults: self.faults,
+                    audit: None,
+                }),
+            )),
         }
+    }
+
+    fn write_v2(&self, attempt: V2WriteAttempt<'_>) -> Result<V2WriteOutcome, WriteError> {
+        self.execute_v2(attempt)
+    }
+
+    fn append_refusal(&self, refusal: &Refusal) -> RefusalOutcome {
+        self.record_refusal(refusal)
+    }
+
+    fn repair_audit(&self) -> Result<AuditRepair, WriteError> {
+        self.repair()
+    }
+
+    fn reanchor_audit(&self) -> Result<AuditReanchor, WriteError> {
+        self.reanchor()
     }
 }
 
@@ -268,7 +291,7 @@ impl MockBackend {
         let lock_path = self.profile_dir.join("state.lock");
         let lock = open_lock(&lock_path, true)?
             .ok_or_else(|| NasError::backend("Failed to create the state lock."))?;
-        wait_for_lock(&lock, &lock_path)?;
+        acquire_lock(&lock, &lock_path, LockMode::Exclusive, self.faults)?;
         check_uninitialized()?;
         write_state(&state_path, &state)?;
         Ok(state.revision())

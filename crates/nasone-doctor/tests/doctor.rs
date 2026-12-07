@@ -898,6 +898,29 @@ fn commit_share(backend: &MockBackend, name: &str) {
         .unwrap();
 }
 
+/// A v2 commit (`write_v2`, a `commit` audit line chained by the mock).
+fn commit_share_v2(backend: &MockBackend, name: &str) {
+    use nasone_core::backend::{CommitKind, V2WriteAttempt, V2WriteDecision, V2WriteOutcome};
+    let outcome = backend
+        .write_v2(V2WriteAttempt::Commit(&mut |txn| {
+            txn.create_share_v2(Share {
+                name: ShareName::new(name).unwrap(),
+                volume: "volume1".into(),
+                description: None,
+            })?;
+            let audit = json!({"capability": "share.create", "input": {"name": name}});
+            Ok(V2WriteDecision::Commit {
+                kind: CommitKind::Change,
+                audit: audit.as_object().unwrap().clone(),
+            })
+        }))
+        .unwrap();
+    assert!(
+        matches!(outcome, V2WriteOutcome::Committed(_)),
+        "{outcome:?}"
+    );
+}
+
 #[test]
 fn concurrent_writer_never_causes_a_false_audit_gap() {
     let tmp = TempDir::new();
@@ -1551,7 +1574,7 @@ fn audit_verify_never_reports_complete_when_it_cannot_verify() {
 }
 
 // ---------------------------------------------------------------------------
-// Real mock backend (schema v1 until C2-01)
+// Real mock backend
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1592,8 +1615,8 @@ fn mock_v1_audit_verify_is_state_version_older() {
     assert_eq!(listing(tmp.path()), before);
 }
 
-/// The v2 mock lands with C2-01 (state v2, keys) and C2-02 (anchor and
-/// commit path). These run the same checks end to end once it does.
+/// The v2 mock (C2-01 state and keys, C2-02 anchor and commit path), end
+/// to end.
 #[test]
 fn mock_v2_fresh_profile_is_all_ok() {
     let tmp = TempDir::new();
@@ -1644,14 +1667,13 @@ fn mock_v2_tampered_chain_start_and_lost_key() {
 }
 
 #[test]
-#[ignore = "needs C2-02: MockBackend::write on a v2 profile answers E_STATE_VERSION newer; commits need the v2 commit path (write_v2) to build a multi-line chain"]
 fn mock_v2_tampered_audit_and_lost_key() {
     let tmp = TempDir::new();
     let backend = MockBackend::new(tmp.path(), "default").unwrap();
     backend.init_v2("home-4bay").unwrap();
-    commit_share(&backend, "a");
-    commit_share(&backend, "b");
-    commit_share(&backend, "c");
+    commit_share_v2(&backend, "a");
+    commit_share_v2(&backend, "b");
+    commit_share_v2(&backend, "c");
     let dir = profile_dir(tmp.path(), "default");
     let audit_path = dir.join("audit.jsonl");
     let good = fs::read(&audit_path).unwrap();

@@ -377,11 +377,7 @@ fn approve_inner(
         ));
     }
     let p = &found.payload;
-    let Some(expected) = expected_name(&p.summary.affected).map(str::to_owned) else {
-        return Err(NasError::internal(
-            "the plan token names no affected resource",
-        ));
-    };
+    let expected = expected_name(&p.cap, &p.summary.affected).to_owned();
     let mut t = String::new();
     let _ = writeln!(
         t,
@@ -653,7 +649,13 @@ fn reanchor_inner(
     let mut report: Option<VerifyReport> = None;
     backend.read_locked(&mut |view: &dyn View| {
         let head = view.audit_head()?.clone();
-        let bytes = view.audit_bytes()?;
+        // A missing audit file is verified as empty history (the anchor
+        // then reports the break); other read errors pass through.
+        let bytes = match view.audit_bytes() {
+            Ok(bytes) => bytes,
+            Err(e) if e.code == ErrorCode::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
         report = Some(audit::verify_chain(&bytes, &anchor_of(&head)));
         Ok(())
     })?;
@@ -697,12 +699,42 @@ fn reanchor_inner(
     let outcome = m
         .reanchor_audit()
         .map_err(|e| write_error(e, request_id, "run `nas audit verify`"))?;
-    Ok(obj([
+    // The backend re-verifies under its lock, so the break it records can
+    // differ from the one shown before the confirmation: `break` is the one
+    // in the written `reanchor` line, `preview_break` the one confirmed.
+    let mut data = vec![
         ("profile", Json::from(profile.as_str())),
         ("reanchored", Json::from(true)),
         ("seq", Json::from(outcome.seq)),
-        ("break", serde_json::to_value(brk).unwrap_or(Value::Null)),
-    ]))
+        (
+            "preview_break",
+            serde_json::to_value(brk).unwrap_or(Value::Null),
+        ),
+    ];
+    if let Some(written) = written_break(&*backend, outcome.seq) {
+        data.push(("break", written));
+    }
+    Ok(obj(data))
+}
+
+/// The `break` field of the `reanchor` line with sequence `seq`, read back
+/// from the audit log; `None` if it cannot be read.
+fn written_break(backend: &dyn Backend, seq: u64) -> Option<Json> {
+    let mut found = None;
+    let _ = backend.read(&mut |view: &dyn View| {
+        let bytes = view.audit_bytes()?;
+        found = bytes
+            .split(|b| *b == b'\n')
+            .rev()
+            .filter_map(|line| serde_json::from_slice::<Json>(line).ok())
+            .find(|line| {
+                line.get("kind").and_then(Value::as_str) == Some("reanchor")
+                    && line.get("seq").and_then(Value::as_u64) == Some(seq)
+            })
+            .and_then(|line| line.get("break").cloned());
+        Ok(())
+    });
+    found
 }
 
 // ---------------------------------------------------------------------------

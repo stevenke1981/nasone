@@ -91,6 +91,21 @@ impl Root {
             .collect()
     }
 
+    /// The `commit` lines of the audit log, after checking that it is a v2
+    /// chain: the first line is the `chain_start` written by `nas init`.
+    pub fn commit_lines(&self) -> Vec<Value> {
+        let lines = self.audit_lines();
+        assert_eq!(
+            lines.first().map(|l| l["kind"].clone()),
+            Some(Value::from("chain_start")),
+            "v2 chain starts with chain_start"
+        );
+        lines
+            .into_iter()
+            .filter(|l| l["kind"] == "commit")
+            .collect()
+    }
+
     /// `nas init --seed home-4bay --state-dir <state>`.
     pub fn init(&self) {
         let r = nas(&self.state(), &["init", "--seed", "home-4bay"]);
