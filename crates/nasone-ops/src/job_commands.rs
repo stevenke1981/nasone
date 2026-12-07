@@ -13,6 +13,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+// C3-06 is exercised in a private registry until the M3-2 integration.
+#[cfg(test)]
+#[path = "pool_repair.rs"]
+mod pool_repair;
+
 pub(crate) fn register(registry: &mut Registry) -> Result<(), RegistryError> {
     registry.register_write(StartSmartTest)?;
     registry.register_write(SettleJob)?;
@@ -33,8 +38,8 @@ struct JobInput {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-struct JobOutput {
-    job: Job,
+pub(crate) struct JobOutput {
+    pub(crate) job: Job,
 }
 
 struct StartSmartTest;
@@ -242,35 +247,59 @@ impl Transition {
                 fingerprint,
             });
         }
-        let (disk, _) = smart_job_details(view, job)?;
         let job_ref = ResourceRef::new("job", id.to_string());
-        let disk_ref = ResourceRef::new("disk", &disk.id);
-        let (test_effect, job_action, job_effect) = match self {
-            Self::Settle => (
-                "Record the SMART result as passed or failed. On failure, set disk health to failing.",
-                "settle",
-                "Record the Job as succeeded or failed according to the result and release the disk claim.",
-            ),
-            Self::Cancel => (
-                "Record the SMART result as aborted.",
-                "cancel",
-                "Record the Job as cancelled and release the disk claim.",
-            ),
+        let (effect, mut affected, job_effect) = match job.capability.as_str() {
+            #[cfg(test)]
+            pool_repair::CAPABILITY => {
+                let repair = pool_repair::RunningRepair::read(view, job)?;
+                let (effect, affected) = repair.plan_effect(matches!(self, Self::Cancel));
+                let job_effect = match self {
+                    Self::Settle => {
+                        "Record the Job as succeeded or failed according to the result and release the repair claims."
+                    }
+                    Self::Cancel => "Record the Job as cancelled and release the repair claims.",
+                };
+                (effect, affected, job_effect)
+            }
+            _ => {
+                let (disk, _) = smart_job_details(view, job)?;
+                let disk_ref = ResourceRef::new("disk", &disk.id);
+                let (test_effect, job_effect) = match self {
+                    Self::Settle => (
+                        "Record the SMART result as passed or failed. On failure, set disk health to failing.",
+                        "Record the Job as succeeded or failed according to the result and release the disk claim.",
+                    ),
+                    Self::Cancel => (
+                        "Record the SMART result as aborted.",
+                        "Record the Job as cancelled and release the disk claim.",
+                    ),
+                };
+                (
+                    PlanStep {
+                        action: "record_test".into(),
+                        target: disk_ref.clone(),
+                        description: test_effect.into(),
+                    },
+                    vec![disk_ref],
+                    job_effect,
+                )
+            }
         };
+        let job_action = match self {
+            Self::Settle => "settle",
+            Self::Cancel => "cancel",
+        };
+        affected.push(job_ref.clone());
         Ok(Plan {
             steps: vec![
-                PlanStep {
-                    action: "record_test".into(),
-                    target: disk_ref.clone(),
-                    description: test_effect.into(),
-                },
+                effect,
                 PlanStep {
                     action: job_action.into(),
-                    target: job_ref.clone(),
+                    target: job_ref,
                     description: job_effect.into(),
                 },
             ],
-            affected: vec![disk_ref, job_ref],
+            affected,
             data_loss: DataLoss::None,
             reversible: false,
             fingerprint,
@@ -280,27 +309,53 @@ impl Transition {
     fn apply(self, cx: &Ctx<'_>, txn: &mut dyn Txn, id: Uid) -> Result<JobOutput, NasError> {
         // The invoker admits only an authorized first terminal transition.
         let job = transition_job(txn, id)?;
-        let (disk, kind) = smart_job_details(txn, job)?;
-        let mut disk = disk.clone();
         let at = EffectiveTime::read(cx.clock, txn)?.now_eff;
-        let (phase, result, error) = match self {
-            Self::Settle => match txn.job_settlement(id)? {
-                JobSettlement::Succeeded => (JobPhase::Succeeded, SmartTestResult::Passed, None),
-                JobSettlement::Failed(error) => {
-                    disk.health = DiskHealth::Failing;
-                    (JobPhase::Failed, SmartTestResult::Failed, Some(error))
-                }
-            },
-            Self::Cancel => (JobPhase::Cancelled, SmartTestResult::Aborted, None),
+        let (phase, error) = match job.capability.as_str() {
+            #[cfg(test)]
+            pool_repair::CAPABILITY => {
+                let repair = pool_repair::RunningRepair::read(txn, job)?;
+                let (phase, error) = self.outcome(txn, id)?;
+                repair.apply(txn, phase)?;
+                (phase, error)
+            }
+            _ => {
+                let (disk, kind) = smart_job_details(txn, job)?;
+                let mut disk = disk.clone();
+                let (phase, error) = self.outcome(txn, id)?;
+                let result = match phase {
+                    JobPhase::Succeeded => SmartTestResult::Passed,
+                    JobPhase::Failed => {
+                        disk.health = DiskHealth::Failing;
+                        SmartTestResult::Failed
+                    }
+                    JobPhase::Cancelled => SmartTestResult::Aborted,
+                    JobPhase::Running => {
+                        return Err(NasError::internal(
+                            "Finishing a SMART test requires a terminal phase.",
+                        ));
+                    }
+                };
+                disk.last_test = Some(SmartTest {
+                    kind,
+                    result,
+                    finished_at: at,
+                });
+                txn.update_disk(disk)?;
+                (phase, error)
+            }
         };
-        disk.last_test = Some(SmartTest {
-            kind,
-            result,
-            finished_at: at,
-        });
-        txn.update_disk(disk)?;
         let job = txn.finish_job(id, phase, at, error)?;
         Ok(JobOutput { job })
+    }
+
+    fn outcome(self, txn: &mut dyn Txn, id: Uid) -> Result<(JobPhase, Option<NasError>), NasError> {
+        Ok(match self {
+            Self::Settle => match txn.job_settlement(id)? {
+                JobSettlement::Succeeded => (JobPhase::Succeeded, None),
+                JobSettlement::Failed(error) => (JobPhase::Failed, Some(error)),
+            },
+            Self::Cancel => (JobPhase::Cancelled, None),
+        })
     }
 }
 
@@ -315,8 +370,6 @@ fn smart_job_details<'a>(
     view: &'a dyn View,
     job: &Job,
 ) -> Result<(&'a Disk, SmartTestKind), NasError> {
-    // Each Job source owns its domain effects. Pool repair adds its own
-    // terminal effects in M3-2.
     if job.capability != StartSmartTest::SPEC.id {
         return Err(NasError::unsupported(format!(
             "This build cannot finish a Job started by `{}`.",
