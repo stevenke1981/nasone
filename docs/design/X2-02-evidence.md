@@ -8,8 +8,8 @@
 | 1 萬行稽核驗證與鎖占用 | PASS | 原生 CLI 24 次，另 24 次加探針。24／24 有單一有效鎖區間 |
 | H13 NTFS 與 H11 控制終端 | PASS | 原生 ConPTY 10 項、NTFS 測試與輪替中斷後續跑均通過 |
 | H13 無持久 ACL | PASS（旗標注入）、BLOCKED（實體磁碟區） | 本機列出的磁碟區均為 NTFS |
-| 最終程式碼審查 | FAIL | 一項 P2。MCP 核准提示會省略第 21 筆以後的資源 |
-| Claude 獨立重現與簽核 | NOT_RUN | 本文件交接給 Claude |
+| 最終程式碼審查 | PASS（修正後） | P2 `X2-02-01` 已於 `54a43da` 修正：提示列出已簽摘要的每一筆，H21 新增大型計畫測試 |
+| Claude 獨立重現與簽核 | PASS | 見文末〈Claude 獨立重現與簽核〉 |
 | 2ccfc3f 工作區閘門 | PASS | fmt、全目標 Clippy、locked workspace 680 項、生成文件檢查均 exit 0。4 項第一批 H17 由原生 accept 選取 |
 
 ## 版本與環境
@@ -107,3 +107,25 @@ cargo test --locked -p nasone-cli --test h_audit h17_ii_b_a_key_failure_after_co
 其他已審範圍為正式兌換在排他鎖內重驗 token、nonce、指紋與核准，狀態提交和稽核復原邊界，帳號刪除的群組／ACL 清理，以及 CLI 與 MCP 的機密欄位投影。這些範圍未發現其他 P1／P2。獨立代理也檢查了交錯配對、fixture 隔離、驗證不改位元組和鎖界線算法。獨立代理的執行與取樣為 NOT_RUN，原生結果由本文件所列的 Codex 取樣與測試取得。
 
 交接給 Claude 獨立重跑取樣、H13 與維護確認，並接手 X2-02-01。實體無 ACL 磁碟區仍待合適環境。X2-02 在獨立複核與待修發現處理後簽核。
+
+## Claude 獨立重現與簽核
+
+由 Claude（Opus 5.5）在同一台主機以本文件的重現指令另行執行：新的 detached worktree（`c653f3e`、`2ccfc3f`）、各自重新 Release 建置、新的 NTFS 輸出目錄，期間未執行其他建置或測試。腳本 exit 0，原始樣本見 [claude-repeat](x202-evidence/claude-repeat/)。執行檔與稽核檔的 SHA-256 與 Codex 不同：建置路徑與稽核時間戳不同所致，逐項驗證條件（鏈長、錨點、revision、取樣前後位元組不變）皆通過。
+
+| 指標 | Codex | Claude |
+|---|---:|---:|
+| 第一批 `share.create` p50／p95 | 23.62／24.88 ms | 23.95／25.59 ms |
+| 第二批 `share.create` p50／p95 | 27.15／27.62 ms | 27.38／28.24 ms |
+| 同對差值 p50／p95 | 3.44／4.39 ms | 3.42／4.48 ms |
+| 1 萬行 `audit verify` 行程 p50／p95 | 156.05／157.41 ms | 154.71／163.15 ms |
+| envelope `meta.duration_ms` p50 | 133 | 131 |
+| 有效鎖區間 | 24／24 | 24／24 |
+| 鎖持有下界／上界 p50 | 1.06／2.19 ms | 1.06／2.16 ms |
+
+結論一致：第二批每次寫入約多 3.4 ms（簽章、稽核鏈與 v2 狀態），1 萬行整鏈驗證約 155 ms，排他鎖只占約 1–2 ms，驗證在鎖外進行。稽核檔目前無需輪替或大小上限（ADR 待決項），以此量測為依據留待下一批。
+
+H13 與 H11 以上列四條指令重跑，結果與 Codex 相同（11、1、10、1 項通過）。實體 FAT／exFAT 仍為 BLOCKED（本機僅 NTFS），由旗標注入測試涵蓋，列為已知限制。
+
+**X2-02-01 處置。** 採「完整顯示」：`ElicitationApproval::message` 不再截斷，`affected` 與 `removes` 的每一筆都列出；token 8,192 位元組上限（ADR §4.2）已限制清單長度。新增 `h21_a_large_plan_shows_every_affected_and_removed_item_in_the_prompt`：25 個 share 授權給 `alice` 後經真實 `nas-mcp` 刪除 `alice`，提示須含全部 25 筆連帶移除且無「more」摘要，接受後 25 筆權限皆移除。此測試對舊執行檔失敗（只列 20 筆並附「… and 5 more」），修正後通過。
+
+**簽核。** Claude 獨立重現 PASS，唯一發現已修正並有 H21 覆蓋。X2-02 簽核 done（實體無 ACL 磁碟區為記錄在案的環境限制）。
