@@ -927,6 +927,19 @@ impl LocalInvoker {
         Ok(resolved.profile)
     }
 
+    /// Step 1 of ADR-003 §6.3 for a write-level Job start: inside the lock,
+    /// the policy is re-read and checked again, and the start plans and
+    /// applies under that profile. `None` for a write that starts no Job,
+    /// which keeps the profile checked before the lock.
+    fn start_profile(&self, cap: &RegisteredCapability) -> Result<Option<Profile>, NasError> {
+        if !cap.starts_job() {
+            return Ok(None);
+        }
+        let resolved = self.current_profile()?;
+        self.check_policy(cap, &resolved)?;
+        Ok(Some(resolved.profile))
+    }
+
     fn caller(&self, actor: &Actor) -> Caller {
         Caller {
             via: actor.via,
@@ -1237,6 +1250,8 @@ impl LocalInvoker {
                 plan = Some(h.plan(&cx, view, input)?);
                 return Ok(());
             }
+            let fresh = self.start_profile(cap)?;
+            let profile = fresh.as_ref().unwrap_or(profile);
             let cx = self.ctx(profile, &req.actor, request_id, &clock);
             plan = Some(h.plan(&cx, view, input)?);
             Ok(())
@@ -1283,6 +1298,8 @@ impl LocalInvoker {
                 output = Some(out);
                 return Ok(decision);
             }
+            let fresh = self.start_profile(cap)?;
+            let profile = fresh.as_ref().unwrap_or(profile);
             let cx = self.ctx(profile, &req.actor, request_id, &clock);
             let now = effective_now(&clock, &*txn)?;
             let plan = h.plan(&cx, &*txn, input)?;

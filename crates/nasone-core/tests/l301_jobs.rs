@@ -1230,6 +1230,36 @@ fn the_origin_policy_is_reread_inside_the_lock() {
     assert_eq!(ok_job(&cancel(&inv, job.id)).phase, JobPhase::Cancelled);
 }
 
+#[test]
+fn a_write_level_start_rereads_its_policy_inside_the_lock() {
+    let w = World::new(3);
+    let dir = ConfigDir::new("start");
+    ConfigDir::write(&dir.0, "write", "");
+    let inv = w.invoker(Risk::Write).with_config_dir(&dir.0);
+
+    // Allowed outside the lock; the deny lands while the request queues.
+    for dry_run in [true, false] {
+        let path = dir.0.clone();
+        w.backend.set_on_lock(move || {
+            ConfigDir::write(&path, "write", "\"storage.fixture.test\"");
+        });
+        let before = w.files();
+        let mut input = json!({ "disk": "disk1" });
+        if dry_run {
+            input["dry_run"] = json!(true);
+        }
+        let env = call(&inv, "storage.fixture.test", input);
+        w.backend.clear_on_lock();
+        assert_eq!(err(&env).code, ErrorCode::PermissionDenied, "{env:?}");
+        assert_eq!(err(&env).details["rule"], json!("profile.deny"));
+        assert_eq!(w.files(), before, "no Job, no claim, no audit line");
+        ConfigDir::write(&dir.0, "write", "");
+    }
+
+    // Without the deny the same start commits.
+    assert_eq!(start(&inv, "disk1").phase, JobPhase::Running);
+}
+
 // ---------------------------------------------------------------------------
 // §6.4 / §6.5: high-risk start, nonce, claims
 // ---------------------------------------------------------------------------

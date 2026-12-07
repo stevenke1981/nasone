@@ -85,27 +85,38 @@ fn assert_complete(root: &Root, what: &str) {
 }
 
 /// Runs every `(args, env)` child while the test holds `state.lock`; each is
-/// given time to queue, then the lock is released. A child that lost the lock
-/// wait (`E_BUSY`, it changed nothing) is run again alone.
+/// given time to queue, then the lock is released. The replies are the
+/// original processes' own. `None` when a child lost the lock wait
+/// (`E_BUSY`): that round proves nothing about the race and is discarded
+/// whole by [`rounds`], never patched by a serial rerun.
 type Spec<'a> = (Vec<String>, Vec<(&'a str, &'a str)>);
 
-fn queued(root: &Root, specs: &[Spec]) -> Vec<Run> {
+fn queued(root: &Root, specs: &[Spec]) -> Option<Vec<Run>> {
     let lock = root.hold_state_lock();
     let mut kids: Vec<_> = specs
         .iter()
         .map(|(a, e)| nas_spawn_env(&root.state(), &refs(a), e))
         .collect();
     lock.release_after_children_queue(&mut kids, Duration::from_millis(400));
-    let mut runs: Vec<Run> = kids.into_iter().map(nas_wait).collect();
-    for (i, run) in runs.iter_mut().enumerate() {
-        for _ in 0..3 {
-            if !run.is_busy() {
-                break;
-            }
-            *run = nas_env(&root.state(), &refs(&specs[i].0), &specs[i].1);
-        }
+    let runs: Vec<Run> = kids.into_iter().map(nas_wait).collect();
+    if runs.iter().any(Run::is_busy) {
+        eprintln!("a queued child lost the lock wait; the round is redone on a fresh fixture");
+        return None;
     }
-    runs
+    Some(runs)
+}
+
+/// Runs `n` race rounds. A round returns `None` when [`queued`] discarded
+/// it; it is then redone from a fresh fixture (`attempt` makes the tag new),
+/// up to five times, so every asserted round used the original replies.
+fn rounds(n: u32, mut round: impl FnMut(u32, u32) -> Option<()>) {
+    for r in 0..n {
+        let done = (0..5).any(|attempt| round(r, attempt).is_some());
+        assert!(
+            done,
+            "round {r}: every attempt had a child lose the lock wait"
+        );
+    }
 }
 
 type Run = acc::Run;
@@ -118,12 +129,12 @@ type Run = acc::Run;
 /// is `E_CONFLICT` / `resource_busy` naming the winner's `job_id`.
 #[test]
 fn j3a_two_processes_on_one_disk_exactly_one_starts_and_the_other_is_resource_busy() {
-    for round in 0..3 {
-        let root = seeded(&format!("x301a-j3a1-{round}"), "home-4bay");
+    rounds(3, |round, attempt| {
+        let root = seeded(&format!("x301a-j3a1-{round}-{attempt}"), "home-4bay");
         let rev = root.revision();
         let a = smart_args("disk1");
         let spec = (a, vec![(JOB_SECS, "3600")]);
-        let runs = queued(&root, &[spec.clone(), spec]);
+        let runs = queued(&root, &[spec.clone(), spec])?;
         let (ok, lost): (Vec<&Run>, Vec<&Run>) = runs.iter().partition(|r| r.code == 0);
         assert_eq!(ok.len(), 1, "round {round}: exactly one success");
         assert_eq!(lost.len(), 1);
@@ -138,19 +149,25 @@ fn j3a_two_processes_on_one_disk_exactly_one_starts_and_the_other_is_resource_bu
         let list = nas(&root.state(), &["job", "list"]);
         assert_eq!(list.env["data"]["jobs"].as_array().unwrap().len(), 1);
         assert_complete(&root, "j3a one disk");
-    }
+        Some(())
+    });
 }
 
 /// Two members of the same pool test in parallel; the unused disk too.
 #[test]
 fn j3a_two_members_of_one_pool_both_start() {
-    let root = seeded("x301a-j3a2", "home-4bay");
+    rounds(1, |_, attempt| {
+        j3a_two_members(&seeded(&format!("x301a-j3a2-{attempt}"), "home-4bay"))
+    });
+}
+
+fn j3a_two_members(root: &Root) -> Option<()> {
     let rev = root.revision();
     let specs = [
         (smart_args("disk1"), vec![(JOB_SECS, "3600")]),
         (smart_args("disk2"), vec![(JOB_SECS, "3600")]),
     ];
-    let runs = queued(&root, &specs);
+    let runs = queued(root, &specs)?;
     for r in &runs {
         assert_eq!(r.code, 0, "{}", r.env);
         assert_eq!(r.env["data"]["job"]["phase"], json!("running"));
@@ -167,14 +184,15 @@ fn j3a_two_members_of_one_pool_both_start() {
         .map(|c| c.as_u64().unwrap())
         .collect();
     assert_eq!(claims.len(), 2, "disjoint claims");
-    assert_eq!(job_events(&root).len(), 2);
-    assert_complete(&root, "j3a two members");
+    assert_eq!(job_events(root).len(), 2);
+    assert_complete(root, "j3a two members");
     // A third start on a claimed member is refused with its Job id.
     let a = smart_args("disk1");
     let r = nas_env(&root.state(), &refs(&a), &[(JOB_SECS, "3600")]);
     assert_eq!(r.err_code(), "E_CONFLICT", "{}", r.env);
     assert_eq!(r.env["error"]["details"]["reason"], json!("resource_busy"));
     assert!(ids.contains(&r.env["error"]["details"]["job_id"].as_u64().unwrap()));
+    Some(())
 }
 
 // ===========================================================================
@@ -183,15 +201,15 @@ fn j3a_two_members_of_one_pool_both_start() {
 
 #[test]
 fn j4_two_processes_settle_at_once_one_commit_and_the_same_terminal_reply() {
-    for round in 0..3 {
-        let root = seeded(&format!("x301a-j4s-{round}"), "home-4bay");
+    rounds(3, |round, attempt| {
+        let root = seeded(&format!("x301a-j4s-{round}-{attempt}"), "home-4bay");
         let id = start(&root, "disk1", "0");
         let rev = root.revision();
         let a: Vec<String> = ["job", "settle", &id.to_string()]
             .iter()
             .map(|s| (*s).to_owned())
             .collect();
-        let runs = queued(&root, &[(a.clone(), vec![]), (a, vec![])]);
+        let runs = queued(&root, &[(a.clone(), vec![]), (a, vec![])])?;
         for r in &runs {
             assert_eq!(r.code, 0, "round {round}: {}", r.env);
             assert_eq!(r.env["data"]["job"]["phase"], json!("succeeded"));
@@ -206,7 +224,8 @@ fn j4_two_processes_settle_at_once_one_commit_and_the_same_terminal_reply() {
             [(id, "started".to_owned()), (id, "succeeded".to_owned())]
         );
         assert_complete(&root, "j4 settle");
-    }
+        Some(())
+    });
 }
 
 #[test]
@@ -288,8 +307,8 @@ fn j4_cancel_first_then_settle_returns_the_cancelled_record_and_bytes_stay() {
 /// `job_running` or the cancelled record, never a success.
 #[test]
 fn j4_settle_and_cancel_racing_on_a_running_job() {
-    for round in 0..6 {
-        let root = seeded(&format!("x301a-j4r-{round}"), "home-4bay");
+    rounds(6, |round, attempt| {
+        let root = seeded(&format!("x301a-j4r-{round}-{attempt}"), "home-4bay");
         let id = start(&root, "disk1", "3600");
         let rev = root.revision();
         let ids = id.to_string();
@@ -297,9 +316,9 @@ fn j4_settle_and_cancel_racing_on_a_running_job() {
         let settle = (to(&["job", "settle", &ids]), vec![]);
         let cancel = (to(&["job", "cancel", &ids]), vec![]);
         let runs = if round % 2 == 0 {
-            queued(&root, &[settle, cancel])
+            queued(&root, &[settle, cancel])?
         } else {
-            let mut r = queued(&root, &[cancel, settle]);
+            let mut r = queued(&root, &[cancel, settle])?;
             r.reverse();
             r
         };
@@ -323,25 +342,29 @@ fn j4_settle_and_cancel_racing_on_a_running_job() {
             "round {round}"
         );
         assert_complete(&root, "j4 race");
-    }
+        Some(())
+    });
 }
 
 #[test]
 fn j4_two_cancels_at_once_commit_once() {
-    let root = seeded("x301a-j4cc", "home-4bay");
-    let id = start(&root, "disk1", "3600");
-    let rev = root.revision();
-    let a: Vec<String> = ["job", "cancel", &id.to_string()]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-    let runs = queued(&root, &[(a.clone(), vec![]), (a, vec![])]);
-    for r in &runs {
-        assert_eq!(r.code, 0, "{}", r.env);
-        assert_eq!(r.env["data"]["job"]["phase"], json!("cancelled"));
-    }
-    assert_eq!(runs[0].env["data"]["job"], runs[1].env["data"]["job"]);
-    assert_eq!(root.revision(), rev + 1);
+    rounds(1, |_, attempt| {
+        let root = seeded(&format!("x301a-j4cc-{attempt}"), "home-4bay");
+        let id = start(&root, "disk1", "3600");
+        let rev = root.revision();
+        let a: Vec<String> = ["job", "cancel", &id.to_string()]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let runs = queued(&root, &[(a.clone(), vec![]), (a, vec![])])?;
+        for r in &runs {
+            assert_eq!(r.code, 0, "{}", r.env);
+            assert_eq!(r.env["data"]["job"]["phase"], json!("cancelled"));
+        }
+        assert_eq!(runs[0].env["data"]["job"], runs[1].env["data"]["job"]);
+        assert_eq!(root.revision(), rev + 1);
+        Some(())
+    });
 }
 
 // ===========================================================================
@@ -1478,11 +1501,17 @@ fn j12_batch2_writer_after_the_migrate_commit_is_newer_and_changes_no_byte() {
 #[test]
 #[ignore = "needs the batch-2 nas (2ccfc3f): run by `cargo xtask accept`"]
 fn j12_batch2_profile_two_concurrent_migrates_write_one_2_to_3_line() {
-    let root = b2_fresh("x301a-j12dbl");
+    rounds(1, |_, attempt| {
+        j12_double_migrate(&format!("x301a-j12dbl-{attempt}"))
+    });
+}
+
+fn j12_double_migrate(tag: &str) -> Option<()> {
+    let root = b2_fresh(tag);
     let rev0 = root.revision();
     let before = root.files();
     let spec: Spec = (vec!["migrate".to_owned()], vec![]);
-    let runs = queued(&root, &[spec.clone(), spec]);
+    let runs = queued(&root, &[spec.clone(), spec])?;
     for r in &runs {
         assert_eq!(r.code, 0, "{}", r.env);
         assert_eq!(r.env["data"]["schema_version"], json!(3), "{}", r.env);
@@ -1497,6 +1526,7 @@ fn j12_batch2_profile_two_concurrent_migrates_write_one_2_to_3_line() {
         (json!(2), json!(3))
     );
     assert_complete(&root, "double migrate");
+    Some(())
 }
 
 /// A fresh v1 `home-4bay` profile written by the batch-1 `nas` (share
