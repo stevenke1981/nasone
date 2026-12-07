@@ -230,3 +230,53 @@ pub fn check_line(raw: &[u8]) -> Value {
     assert!(v.is_object(), "not a JSON object: {body}");
     v
 }
+
+/// Input fields marked `x-nasone-secret` in the registry (ADR-002 §8).
+pub const SECRET_FIELDS: &[&str] = &["password"];
+
+/// ADR-002 §8: tools/list names no secret capability, carries no secret
+/// marker and no secret input property at any depth. Prose that merely uses
+/// the word "password" is allowed.
+pub fn assert_no_secret_surface(tools: &[Value]) {
+    fn walk(v: &Value, at: &str) {
+        match v {
+            Value::Object(m) => {
+                for (k, child) in m {
+                    assert!(k != "x-nasone-secret", "secret marker at {at}/{k}");
+                    assert!(
+                        !SECRET_FIELDS.contains(&k.as_str()),
+                        "secret field `{k}` at {at}"
+                    );
+                    walk(child, &format!("{at}/{k}"));
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|c| walk(c, at)),
+            _ => {}
+        }
+    }
+    for t in tools {
+        let name = t["name"].as_str().expect("name");
+        assert!(!name.contains("user_password_set"), "secret tool {name}");
+        assert!(!name.contains("password_set"), "secret-looking tool {name}");
+        walk(t, name);
+    }
+    let text = serde_json::to_string(tools).expect("json");
+    for needle in ["user.password.set", "user_password_set", "x-nasone-secret"] {
+        assert!(!text.contains(needle), "tools/list mentions {needle}");
+    }
+}
+
+/// Risk rule for the projection (ADR-002 §3/§4): read-only tools take neither
+/// `dry_run` nor `confirm_token`; write tools take `dry_run` only; destructive
+/// and admin tools (both `destructiveHint`) take `dry_run` and `confirm_token`.
+pub fn assert_risk_projection(tools: &[Value], allow_high_risk: bool) {
+    for t in tools {
+        let props = &t["inputSchema"]["properties"];
+        let read_only = t["annotations"]["readOnlyHint"] == json!(true);
+        let high = t["annotations"]["destructiveHint"] == json!(true);
+        assert_eq!(props.get("dry_run").is_some(), !read_only, "{t}");
+        assert_eq!(props.get("confirm_token").is_some(), high, "{t}");
+        assert!(!(read_only && high), "{t}");
+        assert!(allow_high_risk || !high, "high-risk tool listed: {t}");
+    }
+}

@@ -445,7 +445,6 @@ fn h18_a_v1_profile_refuses_writes_as_older_and_changes_no_byte() {
 }
 
 #[test]
-#[ignore = "needs C2-04/C2-05 public registration (user, group, share.permission); M2-2"]
 fn h18_share_get_succeeds_and_the_other_v2_queries_are_older() {
     let root = v1_root("h18q");
     let snap = root.snapshot();
@@ -512,9 +511,12 @@ fn h20_default_start_lists_no_high_risk_tool_and_no_secret_capability() {
             t["name"]
         );
     }
-    for needle in ["password", "x-nasone-secret", "user_password_set"] {
-        assert!(!text.contains(needle), "tools/list mentions {needle}");
-    }
+    // Prose may say "password"; no secret tool, marker or input field may appear.
+    assert!(
+        !text.contains("x-nasone-secret"),
+        "tools/list: secret marker"
+    );
+    acc::assert_no_secret_surface(&tools);
     assert!(names.contains(&"nas_share_create"));
     mcp_finish(p);
 }
@@ -637,7 +639,6 @@ fn h20_unlisted_unallowed_and_denied_tools_are_refused_when_named_directly() {
 }
 
 #[test]
-#[ignore = "needs C2-04 wiring: user.password.set in the real registry (until then the name is unknown, not secret)"]
 fn h20_a_secret_capability_named_directly_is_refused_before_decoding() {
     const MARKER: &str = "MARKER-pw-41aa";
     let root = Root::v2("h20s", &[]);

@@ -190,7 +190,6 @@ fn h11_nas_approve_at_the_console_writes_the_ledger_and_json_or_redirect_refuses
 /// H11 row: `--password-stdin` with the console prompt (the secret comes
 /// from stdin, the confirmation from the console).
 #[test]
-#[ignore = "needs C2-04 wiring (user.create, user.password.set in the real registry)"]
 fn h11_password_stdin_and_console_confirmation_combine() {
     const MARKER: &str = "MARKER-pw-8d21";
     let root = media();
