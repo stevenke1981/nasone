@@ -86,6 +86,7 @@ type Hook = Box<dyn Fn() + Send + Sync>;
 pub struct MemV2 {
     disk: Mutex<Disk>,
     on_lock: Mutex<Option<Hook>>,
+    on_shared_lock: Mutex<Option<Hook>>,
     /// Number of state replacements.
     pub commits: AtomicUsize,
     /// Number of `write_v2` callbacks run.
@@ -302,6 +303,7 @@ impl MemV2 {
                 faults: Faults::default(),
             }),
             on_lock: Mutex::new(None),
+            on_shared_lock: Mutex::new(None),
             commits: AtomicUsize::new(0),
             callbacks: AtomicUsize::new(0),
             supported,
@@ -316,6 +318,11 @@ impl MemV2 {
 
     pub fn clear_on_lock(&self) {
         *lock(&self.on_lock) = None;
+    }
+
+    /// Runs `hook` each time the shared lock of `read_locked` is taken.
+    pub fn set_on_shared_lock(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *lock(&self.on_shared_lock) = Some(Box::new(hook));
     }
 
     /// `(state bytes, audit bytes)` as on disk.
@@ -452,7 +459,16 @@ impl Backend for MemV2 {
         &self,
         f: &mut dyn FnMut(&dyn View) -> Result<(), NasError>,
     ) -> Result<(), NasError> {
-        self.read(f)
+        let d = lock(&self.disk);
+        if let Some(hook) = &*lock(&self.on_shared_lock) {
+            hook();
+        }
+        let snap = Snap {
+            st: d.state.clone(),
+            audit: &d.audit,
+            key: d.key.clone(),
+        };
+        f(&snap)
     }
 
     fn write_v2(&self, attempt: V2WriteAttempt<'_>) -> Result<V2WriteOutcome, WriteError> {
