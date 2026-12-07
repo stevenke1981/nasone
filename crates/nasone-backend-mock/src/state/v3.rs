@@ -278,8 +278,8 @@ impl StateV3 {
             {
                 return Err("has a running SMART test without an exclusive disk claim");
             }
-            if let Some(repair) = job.repair {
-                if repair.pool != job.target
+            if let Some(repair) = job.repair
+                && (repair.pool != job.target
                     || !pools.contains_key(&repair.pool)
                     || active_repairs
                         .insert(
@@ -289,10 +289,9 @@ impl StateV3 {
                                 claims,
                             },
                         )
-                        .is_some()
-                {
-                    return Err("has a running repair with inconsistent resources");
-                }
+                        .is_some())
+            {
+                return Err("has a running repair with inconsistent resources");
             }
         }
         Ok(active_repairs)
