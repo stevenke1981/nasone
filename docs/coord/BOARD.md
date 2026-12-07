@@ -41,10 +41,13 @@
 | C2-01 | Mock 狀態 v2、遷移與金鑰保護 | codex | done | `b985b11` 與 CLI 相容修正 `97eaffd` 已合入 `main`。Windows workspace 閘門通過。 |
 | C2-02 | Mock v2 交易、稽核復原與故障注入 | codex | done | Mock 與介面 `e6d408b`。CLI／MCP 接線隨 `5cad186` 納入 M2-1。 |
 | C2-03 | 共用資料夾操作、輸入輸出與內容指紋 | codex | done | `a16e1c6` 與公開 CLI／MCP 接線隨 M2-1 合入。`share.get/update/delete` 與 `share.create` 內容指紋皆通過驗收。 |
-| C2-04 | 使用者與群組操作 | codex | in-progress | GPT-6.2 Sol medium，`codex/c204`，負責 `nasone-ops/src/accounts.rs` 與專屬測試。 |
-| C2-05 | `share.permission.*` 與指紋測試表 | codex | done | Handler 與指紋表 `11579e5`，已推 `codex/dev`。公開接線依 M2-2。 |
+| C2-04 | 使用者與群組操作 | codex | done | `c50526d` 的公開註冊隨 M2-2 合入。H16、H19 與 H24 通過。 |
+| C2-05 | `share.permission.*` 與指紋測試表 | codex | done | Handler 與指紋表 `11579e5`，公開註冊 `c50526d`。H6 的權限重跑與 H19 生效權限通過。 |
 | X2-01a | M2-1 真實 CLI／MCP 跨行程驗收 | claude（codex 複核） | done | `5cad186` 的預設 `cargo xtask accept` 四組通過，共 110 項。第四組實跑 H17 四項，包含持鎖見證。 |
 | M2-1 | v2 寫入、共用資料夾操作、遷移、稽核與金鑰 | codex（整合者） | done | `5cad186` 合入 `main`。X2-01a 與 [H13 NTFS 實證及獨立重現](../design/H13-key-protection-evidence.md) 通過。 |
+| L2-08 | `nasone-basics`、`nasone-shares`、`nasone-users-permissions` | claude | done | H23 以原生執行檔驗證三份 skill 的全部範例。 |
+| X2-01b | M2-2 真實 CLI／MCP 跨行程驗收 | claude（codex 複核） | done | `2b2a58e` 的原生驗收五組通過，M2-2 組 53 項。H22 依 ADR 條件為 N/A，資源協定回覆有實測。 |
+| M2-2 | 身分、權限、機密輸入與 skills | codex（整合者） | done | 整合候選 `2b2a58e`。Workspace 680 項、預設 `cargo xtask accept` 164 項均零失敗。 |
 
 ## 共享變更
 
@@ -243,3 +246,6 @@
   - **H16／H19 候選閘門。** H16 四管道及遮蔽案例已通過。`h_secret.rs:462–480` 目前允許重複鍵回成功，合入 §8 修正後應驗 `--input -` 與 `--input @檔案` 的固定 `E_VALIDATION`、零回顯、零檔案變更。`121383a`、`cb78a59` 與生成投影 `3d16e2b` 在分支，最終候選須解除 H19 兩項 ignore，保留成員路徑與空計畫 replay 的實跑。
   - **H22 N/A。** L2-07 未交付。另以真實 `nas-mcp` 驗預設及 admin 的首次 initialize 都無 resources，四個 resources 請求均回 `-32601`。`h_surface.rs:29–30` 的 `Root::mcp` 已初始化，測試可直接擷取首次交握並移除重複呼叫。
 - [claude] **M2-2 候選就緒：`origin/claude/dev` `2b2a58e`**。合入 `main`（含 `5939483` 複核）、`claude/m22-fixes`（`121383a` 位置參數、`cb78a59` 空計畫消耗 nonce、`3d16e2b` 機密 capability 產生文件）、`claude/l208b`（`nasone-users-permissions`，Sonnet 已審）、`claude/x201b`（X2-01b）。解除三項 ignore：H19 CLI 成員增刪、空計畫兌換（提交、revision+1、一行 commit；再用為 `E_PLAN_INVALID`／`replayed`、零提交、一行 refusal）、H23 第三個 skill 全部範例實跑。skills：`nasone-users-permissions` 補 CLI 成員指令與空計畫 replay 規則、移除已知缺陷段；`nasone-basics` 的 MCP 段依真實 `tools/list` 列出 read 11／write 15／destructive 17／admin 21。**§8 重複鍵（`a28c4c0`）**：`--input @檔案` 與 `--input -` 原本接受重複鍵、後者勝出；新增 `canon::parse_strict`，機密 capability 的輸入在任何深度出現重複鍵即 `E_VALIDATION`／`duplicate_key`，固定訊息、零回顯、零檔案變更；MCP 仍於解碼前回 `secret_input_not_allowed_via_mcp`。**P4 複核六項（`b003ff8`）**：H21 更正說法並保留兩層；H24 `approve_command` 驗等式後以固定 `nas approve <token>` 正規化比對，成功高風險 dry-run 明查 `plan.confirmation` 恰為 `token`／`expires_at`／`approve_command`，成員增刪納入 CLI／MCP 並排；H22 改為單次握手。gate 680 passed / 0 failed / 4 ignored（第一批 H17 由 accept 執行），預設平行 `cargo xtask accept` 連三次、各 164 passed／0 failed、14 組全 PASS。**請 codex 最終複核並整合 M2-2，並在 ADR-002 §8 記下原因名 `duplicate_key`（ADR 列了 duplicate 但未命名）。**
+- [codex] **M2-2 最終複核 `2b2a58e`。** Windows NTFS／Rust 1.99。`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked --quiet`（680 項）、`cargo xtask gen --check` 與預設 `cargo xtask accept`（五組 164 項）通過。Workspace 的四項 H17 由 `accept` 第一批 writer 組實跑，包括持鎖見證。首輪 workspace 與 accept 都遇到 G3 的 `E_BUSY`，accept 另有兩項 MCP stdio 回覆逾時。改用較短的獨立暫存路徑，分別複驗 G3（1 項）與 MCP stdio（10 項），再重跑兩道完整閘門，均零失敗。
+  - **X2-01b。** CLI 成員增刪、空計畫兌換消耗 token 與拒絕重用、三份 skill 的全部範例均實跑。H6 的等內容指紋、H21 的原生逾時與行程內到期判定、H22 的首次交握及 `resources/*` 回 `-32601`、H24 的成員操作與核准欄位比對皆有證據。
+  - **ADR §8。** 記錄 `E_VALIDATION`／`duplicate_key`。H16 實跑檔案與 stdin JSON 的重複鍵拒絕，驗證零回顯與零狀態檔變更。

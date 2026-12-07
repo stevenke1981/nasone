@@ -240,6 +240,7 @@ v2 在 v1 之上新增：`next_uid`、各資源的 `uid`、`users`、`groups`、
 - 宣告：Input 欄位以 `x-nasone-secret: true` 標記；registry 的 `InputField` 增加 `secret`。註冊檢查：Output schema 不得含機密欄位；機密欄位不得為 positional。
 - CLI：機密欄位不產生帶值的旗標，改產生 `--<欄位>-stdin` 與 `--<欄位>-file <路徑>`（互斥）。整包輸入只接受 `--input @檔案` 與 `--input -`；行內 `--input '<json>'` 含機密欄位 → `E_VALIDATION`。`--<欄位>-stdin` 與 `--input -` 並用 → `E_USAGE`。
 - 讀取：機密上限 256 位元組，整包輸入上限 64 KiB；去除結尾一個 LF 或 CRLF；拒絕空值、內含換行或 NUL、無效 UTF-8。
+- 含機密欄位的 capability 若透過 `--input @檔案` 或 `--input -` 讀取 JSON，任一深度的物件出現重複鍵即回 `E_VALIDATION`（`details.reason = "duplicate_key"`）。
 - 不回顯：含機密欄位的 capability，其輸入的任何錯誤（型別、未知欄位、重複、編碼、超限）一律使用不含輸入內容的固定訊息與 details。
 - MCP：tools/list、resources、catalog 的範例都不列出機密 capability 的值；直接點名在解碼前回 `E_PERMISSION_DENIED`／`secret_input_not_allowed_via_mcp`。
 - 稽核與拒絕行的 `input` 中，機密欄位寫成 `"[redacted]"`。
