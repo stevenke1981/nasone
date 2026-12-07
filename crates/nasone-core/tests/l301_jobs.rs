@@ -1260,6 +1260,58 @@ fn a_write_level_start_rereads_its_policy_inside_the_lock() {
     assert_eq!(start(&inv, "disk1").phase, JobPhase::Running);
 }
 
+/// ADR-003 §6.3: the first policy decision of a Job start, settle or cancel
+/// comes after step 0, so a profile that denies all three still sees the
+/// older state and the broken chain first.
+#[test]
+fn step_0_errors_come_before_a_denying_policy() {
+    const DENY: &str = "\"storage.fixture.test\", \"job.settle\", \"job.cancel\"";
+
+    // Older state: E_STATE_VERSION, not the deny.
+    let w = World::new(2);
+    let dir = ConfigDir::new("order-v2");
+    ConfigDir::write(&dir.0, "write", DENY);
+    let inv = w.invoker(Risk::Write).with_config_dir(&dir.0);
+    let before = w.files();
+    for dry_run in [false, true] {
+        let mut start_in = json!({ "disk": "disk1" });
+        let mut id_in = json!({ "id": 1 });
+        if dry_run {
+            start_in["dry_run"] = json!(true);
+            id_in["dry_run"] = json!(true);
+        }
+        assert_older(&call(&inv, "storage.fixture.test", start_in));
+        assert_older(&call(&inv, "job.settle", id_in.clone()));
+        assert_older(&call(&inv, "job.cancel", id_in));
+    }
+    assert_eq!(w.files(), before);
+
+    // Broken chain: a commit reports audit_chain_broken, not the deny.
+    let w = World::new(3);
+    let dir = ConfigDir::new("order-broken");
+    ConfigDir::write(&dir.0, "write", "");
+    let inv = w.invoker(Risk::Write).with_config_dir(&dir.0);
+    let job = start(&inv, "disk1");
+    w.backend.tamper_audit();
+    ConfigDir::write(&dir.0, "write", DENY);
+    let before = w.files();
+    for env in [
+        call(&inv, "storage.fixture.test", json!({ "disk": "disk2" })),
+        settle(&inv, job.id),
+        cancel(&inv, job.id),
+    ] {
+        assert_reason(&env, ErrorCode::Precondition, "audit_chain_broken");
+    }
+    assert_eq!(w.files(), before);
+    // A dry-run plans past the broken tail, so there the deny decides.
+    let env = call(
+        &inv,
+        "storage.fixture.test",
+        json!({ "disk": "disk2", "dry_run": true }),
+    );
+    assert_eq!(err(&env).details["rule"], json!("profile.deny"), "{env:?}");
+}
+
 // ---------------------------------------------------------------------------
 // §6.4 / §6.5: high-risk start, nonce, claims
 // ---------------------------------------------------------------------------

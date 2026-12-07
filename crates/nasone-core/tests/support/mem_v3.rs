@@ -434,6 +434,22 @@ impl MemV3 {
             .collect()
     }
 
+    /// Rewrites one byte of the first audit line (same length), so the
+    /// chain no longer matches the recorded head: the tail is `broken`.
+    pub fn tamper_audit(&self) {
+        let mut f = lock(&self.files);
+        let at = f
+            .audit
+            .iter()
+            .position(u8::is_ascii_digit)
+            .expect("an audit line with a digit");
+        f.audit[at] = if f.audit[at] == b'9' {
+            b'8'
+        } else {
+            f.audit[at] + 1
+        };
+    }
+
     pub fn faults(&self, f: impl FnOnce(&mut Faults)) {
         f(&mut lock(&self.files).faults);
     }
