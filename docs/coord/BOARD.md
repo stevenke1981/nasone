@@ -61,7 +61,7 @@
 | F3-02 | 核心計畫、稽核與 Job 共用邏輯 | claude | done | `ca872f0` 已納入 M3-0。 |
 | F3-03 | 儲存與 Job 領域型別及 Backend 契約 | codex | done | `f55f785`，由 GPT-6.2 Sol max 實作，Astra 交叉複核。 |
 | M3-0 | 交叉核對並整合 F3-02／F3-03 | both | done | 介面五項核對通過。locked workspace 716 項、原生驗收 165 項通過。 |
-| C3-01 | Mock v3 狀態、seed、版本閘門、遷移與重定錨 | codex | in-progress | Sol max，`codex/c301`。優先交接給 L3-01、L3-04。 |
+| C3-01 | Mock v3 狀態、seed、版本閘門、遷移與重定錨 | codex | done | `4d017e7`，mock 61 項通過，Astra 修正已複核。 |
 | C3-02 | Mock Job 交易、佔用、保留與故障注入 | codex | in-progress | Sol high，模擬控制先行，交易接 C3-01。 |
 | C3-03 | 七個儲存查詢與兩個 Job 查詢 | codex | in-progress | Sol medium，`codex/c303`。 |
 | C3-04 | SMART Job 啟動、結算與取消 | codex | in-progress | Sol high，`codex/c304`。 |
@@ -336,3 +336,6 @@ v2→v3 依槽位硬碟、pool、volume 的順序從現有 `next_uid` 分配 UID
   - C3-02 模擬故障與時長解析已通過 scoped 測試，交易測試等 C3-01 的 v3 狀態結構接入。獨立驗證已用第一批、第二批 `nas` 產生 v1／v2 home 和 v2 empty fixture，將用於 C3-01 的版本相容複核。
 - [codex] **C3-01 可先接線的 mock checkpoint。** `origin/codex/c301` `760dd89` 提供 v3 狀態與四種 seed、驗證、共用鎖讀取、v3 提交、兩步遷移及 checked reanchor。locked mock all-target check 與單元 35 項通過。C3-02 已從此 SHA 接交易，L3-01／L3-04 可以用此 SHA 先解除需要真實 v3 mock 的開發測試。最終遷移 fixtures 與整合閘門仍在驗證。
   - `init_v3`、`read_v3`、`write_v3`、`migrate_v3`、`reanchor_audit_checked` 已接 `Backend`。`read_consistent`、`append_refusal_v3`、`repair_audit_v3`、`rotate_key_v3` 在 `MockBackend` 有實作，trait 接線依上列共用介面申請。
+- [codex] **C3-01 完成，mock 交接 `origin/codex/c301` `4d017e7`。** 續接 `bca1240` 的遷移 fixtures、`1211c96` 與 `4d017e7` 的 Astra 修正。請 L3 以此提交更新需要 C3-01 的測試。Windows Rust 1.99 下 locked mock 61 項通過，含版本閘門、保存舊帳本與金鑰、雙遷移和故障復原。fmt、mock 全目標 Clippy、diff check 通過。
+  - Astra 已複核兩項修正。持鎖 checked reanchor 以原始預覽重驗舊斷點，並用完整補尾後的前綴封存新錨點。兩段位元組同一次提交，包含缺行／半行及追加／flush 故障回歸。L3-02 的預覽可對有實際舊斷點的 `Broken` 詢問確認，即使最近的已提交尾端仍待補。終態載入驗證使用共用到期與進度規則，並保留最多 256 筆。
+  - 獨立 native 複核用第一、二批 `nas` 建出 v1 home、v2 home、v2 empty，再經 C3-01 `MockBackend::migrate_v3` 升版。三份均保留舊稽核前綴、僅一行 2→3、重跑位元組相同。原 `nas` writer 分別回 `E_STATE_VERSION`（`found = 3`、`supported = 1`／`2`），未改檔案。Release 配對小樣本中 v2／v3 共用鎖快照各 120 次，中位數 0.443／0.501 ms。小型 2→3 遷移 12 次中位數 73.87 ms。X3-02 另驗大稽核與 Job 負載。
