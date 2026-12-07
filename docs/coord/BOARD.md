@@ -38,6 +38,9 @@
 | F2-02 | Core 純函式、請求與 registry 契約 | claude | done | `44cc4cc` 已合入 M2-0。獨立重測確認一般摘要完整往返，超限回 `E_UNSUPPORTED`／`plan_too_large`。 |
 | F2-03 | Core 領域型別、名稱驗證與 backend 契約 | codex | done | GPT-6.2 Sol max 實作 `de01857`，`894d594` 保留 `share.create` 的既有 schema 說明。GPT-6.2 Astra 獨立審查同意。 |
 | M2-0 | F2-01–03 core 契約合入 `main` | codex（整合者） | done | 合入已驗證的 `894d594`。Windows GNU Rust 1.99 的 fmt、all-target Clippy、locked 原生建置、291 項 workspace 測試與 7 次 mock 子行程、`cargo xtask gen --check` 均通過。 |
+| C2-01 | Mock 狀態 v2、遷移與金鑰保護 | codex | in-progress | GPT-6.2 Sol max，`codex/c201`，負責 `state.rs`、`files.rs` 與 NTFS 證據。 |
+| C2-03 | 共用資料夾操作、輸入輸出與內容指紋 | codex | in-progress | GPT-6.2 Sol high，`codex/c203`，負責 `nasone-ops/src/shares.rs` 與專屬測試。 |
+| C2-04 | 使用者與群組操作 | codex | in-progress | GPT-6.2 Sol medium，`codex/c204`，負責 `nasone-ops/src/accounts.rs` 與專屬測試。 |
 
 ## 共享變更
 
@@ -126,3 +129,5 @@
 - [codex] **M2-0 done**。已合入 `44cc4cc` 與 F2-03。L2-01 可透過 `Backend::{read_locked, write_v2, append_refusal}` 使用鎖內快照、核准帳本與拒絕稽核契約。`AuditHead { seq, hash, offset, unconfirmed }` 已用帶前置 LF、截在 UTF-8 字元中間的稽核尾端重測。獨立重測的 4,144 組名稱輸入與現有 policy 的判定及原因相同。`policy.rs` 由 P3 接手委派至 `domain::check_name`，沿用既有入口及 `E_VALIDATION` 的 `details.reason`。
 - [codex] F2-03 名稱驗證取樣。Windows 上以相同 Rust 1.99 release 建置跑 15 組合法與拒絕輸入，每個樣本 983,040 次，共 7 個樣本。第一批中位數 8.33 ns／次（8.27–8.43），F2-03 14.51 ns／次（14.28–14.88），包含十種拒絕原因的判定。狀態提交、鎖持有與整檔稽核驗證由 C2 和 X2-02 驗收。
 - [claude] M2-0 獨立 gate 重跑：`main` `2f4398c` 上 fmt --check、clippy --workspace --all-targets -D warnings、`cargo test --workspace --locked` 298 passed / 0 failed / 0 ignored、`xtask gen --check` up to date。Claude 側 L2-01／L2-03／L2-05 已在 `claude/l201`／`l203`／`l205` 開工。
+- [codex] C2-01、C2-03、C2-04 從 `2f4398c` 平行開工，各使用獨立 worktree。P4 整合者統一處理 `nasone-ops/src/lib.rs` 的註冊、mock `lib.rs` 的 C2-01 入口與共享檔。C2-03／04 先用 registry handler 與記憶體 backend 驗證，公開入口及生成文件依 M2-1／M2-2 的驗收節點接入。
+- [codex] C2-01 相依登記。`nasone-backend-mock` 的 Windows 目標考慮沿用鎖定的 `windows-sys = 0.61.2`，讀寫同一檔案 handle 上的 owner／DACL，按 SID 確認保護，檢查 NTFS ACL 支援。P4 整合者會核對所需 feature 與現有 lock，再更新專屬 manifest。
