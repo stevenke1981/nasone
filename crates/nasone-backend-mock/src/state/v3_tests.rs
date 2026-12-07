@@ -257,6 +257,29 @@ fn completed_job_claims_outlive_deleted_resources() {
     persist_state(&path, &baseline, Default::default()).unwrap();
     assert!(matches!(ProfileState::load(&path), Ok(ProfileState::V3(_))));
 
+    for (phase, finished_at, duration, progress, valid) in [
+        ("cancelled", 14, 5, 80, true),
+        ("cancelled", 14, 5, 79, false),
+        ("cancelled", 15, 5, 99, false),
+        ("cancelled", 10, 0, 99, false),
+        ("succeeded", 14, 5, 100, false),
+        ("succeeded", 10, 0, 100, true),
+        ("failed", 14, 5, 80, false),
+        ("failed", 15, 5, 99, true),
+        ("failed", 15, 5, 98, false),
+    ] {
+        let mut fixture = baseline.clone();
+        fixture["jobs"][0]["phase"] = json!(phase);
+        fixture["jobs"][0]["finished_at"] = json!(finished_at);
+        fixture["jobs"][0]["duration_secs"] = json!(duration);
+        fixture["jobs"][0]["progress_pct"] = json!(progress);
+        if valid {
+            persist_state(&path, &fixture, Default::default()).unwrap();
+            assert!(matches!(ProfileState::load(&path), Ok(ProfileState::V3(_))));
+        } else {
+            assert_corrupt(&path, &fixture, phase);
+        }
+    }
     let mut invalid = baseline;
     invalid["jobs"][0]
         .as_object_mut()
@@ -266,6 +289,46 @@ fn completed_job_claims_outlive_deleted_resources() {
         &path,
         &invalid,
         "terminal Job without a completion revision",
+    );
+}
+
+#[test]
+fn terminal_job_count_excludes_running_jobs_and_cannot_exceed_retention() {
+    let fixture = Fixture::new("v3-retention");
+    let path = fixture.path().join("state.json");
+    let mut state = StateV3::seed("bare-4bay", Map::new()).unwrap();
+    let removed = state.allocate_uid().unwrap();
+    for _ in 0..MAX_TERMINAL_JOBS {
+        let mut finished = job(state.allocate_uid().unwrap(), removed, SMART_CAPABILITY);
+        finished.started_rev = state.revision + 1;
+        finished.phase = JobPhase::Succeeded;
+        finished.finished_at = Some(15);
+        finished.finished_rev = Some(state.revision + 2);
+        finished.progress_pct = Some(100);
+        state.revision += 2;
+        state.storage.jobs.push(finished);
+    }
+    let active_disk = state.storage.disks[0].uid;
+    let mut running = job(state.allocate_uid().unwrap(), active_disk, SMART_CAPABILITY);
+    state.revision += 1;
+    state.time_floor = 15;
+    running.started_rev = state.revision;
+    state.storage.jobs.push(running);
+    persist_state(&path, &state, Default::default()).unwrap();
+    assert!(matches!(ProfileState::load(&path), Ok(ProfileState::V3(_))));
+
+    let mut extra = job(state.allocate_uid().unwrap(), removed, SMART_CAPABILITY);
+    extra.started_rev = state.revision + 1;
+    extra.phase = JobPhase::Succeeded;
+    extra.finished_at = Some(15);
+    extra.finished_rev = Some(state.revision + 2);
+    extra.progress_pct = Some(100);
+    state.revision += 2;
+    state.storage.jobs.push(extra);
+    assert_corrupt(
+        &path,
+        &serde_json::to_value(state).unwrap(),
+        "too many terminal Jobs",
     );
 }
 
