@@ -41,13 +41,34 @@ fn golden(name: &str) -> (i32, String) {
     )
 }
 
-fn drop_uids(v: &mut Value) {
-    match v {
-        Value::Object(m) => {
-            m.remove("uid");
-            m.values_mut().for_each(drop_uids);
+/// The ONLY places a v2 envelope may carry a `uid` (ADR-002 section 9: "Share
+/// and other outputs gain `uid`"): the created share and the listed shares.
+/// Each must be present (a v2 resource without a uid is a defect); it is
+/// removed here so the v1 projection compares unchanged. A `uid` anywhere
+/// else is left in place and fails the comparison.
+fn take_listed_uids(v: &mut Value) {
+    let cap = v["capability"].as_str().unwrap_or("").to_owned();
+    let uid_of = |share: &mut Value, what: &str| {
+        let m = share
+            .as_object_mut()
+            .unwrap_or_else(|| panic!("{what}: not an object"));
+        let uid = m.remove("uid");
+        assert!(
+            uid.as_ref()
+                .is_some_and(|u| u.as_u64().is_some_and(|n| n > 0)),
+            "{what}: a v2 share carries a positive integer uid, got {uid:?}"
+        );
+    };
+    match cap.as_str() {
+        "share.create" if v["ok"] == json!(true) && v["dry_run"] == json!(false) => {
+            uid_of(&mut v["data"], "share.create data");
         }
-        Value::Array(a) => a.iter_mut().for_each(drop_uids),
+        "share.list" if v["ok"] == json!(true) => {
+            let shares = v["data"]["shares"].as_array_mut().expect("shares");
+            for (i, s) in shares.iter_mut().enumerate() {
+                uid_of(s, &format!("share.list shares[{i}]"));
+            }
+        }
         _ => {}
     }
 }
@@ -55,9 +76,19 @@ fn drop_uids(v: &mut Value) {
 /// An envelope reduced to what H24 compares. `current` marks the batch-2
 /// side, which must carry the new `api_version` and `plan.confirmation`.
 fn reduce(text: &str, state: &Path, current: bool) -> Value {
+    reduce_with(text, state, current, true)
+}
+
+/// `uids`: the answer comes from a v2 profile, so listed shares carry a
+/// uid. A not-yet-migrated v1 profile answers with the v1 projection.
+fn reduce_with(text: &str, state: &Path, current: bool, uids: bool) -> Value {
     let escaped = serde_json::to_string(&state.display().to_string()).expect("path");
     let text = text.replace(&escaped[1..escaped.len() - 1], "<STATE>");
     let mut v: Value = serde_json::from_str(&text).expect("envelope");
+    // The ten envelope keys and a boolean `dry_run` do not change.
+    acc::assert_shape(&v);
+    assert_eq!(v.as_object().expect("object").len(), 10, "{v}");
+    assert!(v["dry_run"].is_boolean(), "{v}");
     let o = v.as_object_mut().expect("object");
     // Volatile fields (section 10, H24).
     o.remove("request_id");
@@ -84,17 +115,19 @@ fn reduce(text: &str, state: &Path, current: bool) -> Value {
             assert_eq!(c, None, "batch 1 plans have no confirmation");
         }
     }
-    if current {
-        drop_uids(&mut v);
+    if current && uids {
+        take_listed_uids(&mut v);
     }
-    // ADR 4.3: `share.create`'s fingerprint became a content hash (no
-    // `revision`) in C2-03. Batch 1 wrote `share.create:v1:<rev>:<name>:..`.
-    // Section 9 does not list this, so it is pinned here: the batch-1 form
-    // on the golden side, a 64-hex hash on the current side.
-    if let Some(fp) = v["plan"].get_mut("fingerprint") {
+    // ADR-002 section 9 (ruling of 0bdacdd): `share.create`'s plan
+    // fingerprint is the one sanctioned difference in a plan: batch 1 wrote
+    // `share.create:v1:<rev>:<name>:..`, v2 writes a lowercase 64-hex content
+    // hash. Every other capability's fingerprint is compared as is.
+    if v["capability"] == json!("share.create")
+        && let Some(fp) = v["plan"].get_mut("fingerprint")
+    {
         let text = fp.as_str().unwrap_or("").to_owned();
         let ok = if current {
-            text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+            text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         } else {
             text.starts_with("share.create:v1:")
         };
@@ -105,10 +138,14 @@ fn reduce(text: &str, state: &Path, current: bool) -> Value {
 }
 
 fn same_as_golden(name: &str, run: &acc::Run, state: &Path) {
+    same_as_golden_with(name, run, state, true);
+}
+
+fn same_as_golden_with(name: &str, run: &acc::Run, state: &Path, uids: bool) {
     let (code, text) = golden(name);
     assert_eq!(run.code, code, "{name}: exit code");
     assert_eq!(
-        reduce(&run.stdout, state, true),
+        reduce_with(&run.stdout, state, true, uids),
         reduce(&text, Path::new("<unused>"), false),
         "{name}"
     );
@@ -192,7 +229,27 @@ fn h24_the_mcp_entry_answers_like_the_goldens_too() {
     let root = Root::new("h24m");
     root.init();
     let s = root.state();
+    // The v2 previews of both entries carry the same fingerprint, compared
+    // directly (not through the exception above).
+    let cli_preview = nas(
+        &s,
+        &[
+            "share",
+            "create",
+            "media",
+            "--volume",
+            "volume1",
+            "--dry-run",
+        ],
+    );
     let mut p = root.mcp(&[]);
+    let mcp_preview = acc::envelope(&p.call_tool(
+        "nas_share_create",
+        json!({"name": "media", "volume": "volume1", "dry_run": true}),
+    ));
+    let fp = cli_preview.env["plan"]["fingerprint"].as_str().expect("fp");
+    assert_eq!(mcp_preview["plan"]["fingerprint"], json!(fp));
+    assert!(fp.len() == 64 && fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
     let mut check = |name: &str, tool: &str, args: Value| {
         let env = acc::envelope(&p.call_tool(tool, args));
         let (_, text) = golden(name);
@@ -244,14 +301,14 @@ fn h24_first_batch_v1_profiles_are_read_as_batch_one_wrote_them() {
     let root = Root::from_fixture("h24v1", "media");
     let before = root.snapshot();
     let r = nas(&root.state(), &["share", "list"]);
-    same_as_golden("list_after", &r, &root.state());
+    same_as_golden_with("list_after", &r, &root.state(), false);
     assert!(root.snapshot() == before, "reading a v1 profile wrote");
 
     // A profile that only ran `init` (no audit file at all).
     let root = Root::from_fixture("h24v1i", "init_only");
     let before = root.snapshot();
     let r = nas(&root.state(), &["share", "list"]);
-    same_as_golden("list_seed", &r, &root.state());
+    same_as_golden_with("list_seed", &r, &root.state(), false);
     assert!(root.snapshot() == before);
     assert!(!root.audit().exists(), "no audit file is created by a read");
 }
@@ -286,6 +343,7 @@ fn h24_xtask_accept_runs_the_gate_suites() {
         "h_audit",
         "h_compat",
         "h_terminal",
+        "h_elicit",
     ] {
         assert!(
             text.contains(&format!("\"{t}\"")),
