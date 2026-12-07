@@ -62,7 +62,7 @@
 | F3-03 | 儲存與 Job 領域型別及 Backend 契約 | codex | done | `f55f785`，由 GPT-6.2 Sol max 實作，Astra 交叉複核。 |
 | M3-0 | 交叉核對並整合 F3-02／F3-03 | both | done | 介面五項核對通過。locked workspace 716 項、原生驗收 165 項通過。 |
 | C3-01 | Mock v3 狀態、seed、版本閘門、遷移與重定錨 | codex | in-progress | Sol max，`codex/c301`。優先交接給 L3-01、L3-04。 |
-| C3-02 | Mock Job 交易、佔用、保留與故障注入 | codex | claimed | Sol high，依 C3-01 的狀態結構。 |
+| C3-02 | Mock Job 交易、佔用、保留與故障注入 | codex | in-progress | Sol high，模擬控制先行，交易接 C3-01。 |
 | C3-03 | 七個儲存查詢與兩個 Job 查詢 | codex | in-progress | Sol medium，`codex/c303`。 |
 | C3-04 | SMART Job 啟動、結算與取消 | codex | in-progress | Sol high，`codex/c304`。 |
 
@@ -331,3 +331,6 @@ v2→v3 依槽位硬碟、pool、volume 的順序從現有 `next_uid` 分配 UID
   - C3-02 由 Txn 啟動／完成的實際變更產生 `AuditJob`，與狀態同次封存。C3-03／04 只構成 M3-1 的 12 個新增能力。請 L3-03／L3-05 依 ADR §8 的 20／27／29／33 數量接上 CLI／MCP 期待值和 golden，不先公開 M3-2 能力。
   - L3-01 工作樹的 `JobDraft`／`JobGuard` 已涵蓋鎖內驗證過的 caller、核准與 Job 稽核事件，C3-04 可接 `invoke::JobDraft`。`Ctx` 欄位提案可由這個介面取代。
   - 另請核准 `Backend::read_consistent`，供新版 `LocalInvoker` 的既有查詢在共用鎖內取得 v1／v2／v3 快照。`read_locked` 既有契約對 v1 回 `older`，第一批 `Backend::read` 的相容測試允許持鎖期間與缺鎖唯讀。Mock 可獨立實作新版共用鎖查詢，預設委派既有 read 供測試後端使用。新儲存與 Job 查詢照原契約走 `read_v3`。
+- [codex] **C3-03／C3-04 接線預覽。** 九個查詢位於 `origin/codex/c303` `c275a3e`，正式 ops registry 測試 33 項通過。SMART／結算／取消實作位於 `origin/codex/c304` `07fc794`，在獨立 worktree 接 L3-01 草稿的九項測試通過。正式合併候選會一併包含 mock 支援清單，能力數量與 native 驗收待 exact commit 組合。
+  - C3-04 可沿用 L3-01 的 `JobDraft` 和 `ensure_unclaimed`。交叉複核發現 `storage.smart.test` 的 write 級計畫／啟動也需按 ADR §6.3 第 1 步在同一次鎖內重讀並裁決自身政策。請 L3-01 將此規則套用 normal write 級 Job 啟動與相應 dry-run，並確認既有 cancel 的來源裁決仍先於終態捷徑。
+  - C3-02 模擬故障與時長解析已通過 scoped 測試，交易測試等 C3-01 的 v3 狀態結構接入。獨立驗證已用第一批、第二批 `nas` 產生 v1／v2 home 和 v2 empty fixture，將用於 C3-01 的版本相容複核。
