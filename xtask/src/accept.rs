@@ -134,6 +134,11 @@ const SUITES: &[(&str, &str, &[&str])] = &[
         &["m31", "l302_e2e"],
     ),
     (
+        "M3-1 gates J3a, J4, J7a, J12 tokens/key/broken (old writers), J18 (X3-01a)",
+        "nasone-cli",
+        &["x301a"],
+    ),
+    (
         "M3-1 MCP: J11a staged tools/list, J15 Job start responsiveness (real nas-mcp)",
         "nasone-mcp",
         &["l303_tools", "l303_real", "l303_jobs"],
@@ -377,9 +382,11 @@ fn run_with(root: &Path, opts: &Options, old: &OldWriters) -> ExitCode {
     // The tests that need an old writer (ignored elsewhere): H17 with the
     // batch-1 nas, J12/J13 with the batch-1 and batch-2 nas.
     let mut cmd = test_command(root, opts, "nasone-cli", &bins);
-    cmd.args(["--test", "h_audit", "--test", "m31"])
+    cmd.args(["--test", "h_audit", "--test", "m31", "--test", "x301a"])
         .args(["--", "--ignored", "batch"]);
-    println!("\n== old writers (H17 batch-1, J12/J13 batch-1 and batch-2): --ignored batch");
+    println!(
+        "\n== old writers (H17 batch-1, J12/J13 batch-1 and batch-2, X3-01a J12): --ignored batch"
+    );
     let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
     report.push((
         "H17, J12, J13 with the batch-1 and batch-2 nas as writers vs candidate",
