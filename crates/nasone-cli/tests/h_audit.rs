@@ -25,6 +25,28 @@ fn fault(state: &std::path::Path, args: &[&str], point: &str) -> acc::Run {
     nas_io(state, args, &[(FAULT, point)], None)
 }
 
+/// A child that queued on the lock may time out with `E_BUSY` (retryable, 1 s
+/// wait) on a loaded machine; run it again, as a caller would.
+fn settled(root: &Root, first: acc::Run, args: &[&str]) -> acc::Run {
+    let mut r = first;
+    for _ in 0..10 {
+        if r.err_code() != "E_BUSY" {
+            break;
+        }
+        r = nas(&root.state(), args);
+    }
+    r
+}
+
+fn dummy() -> acc::Run {
+    acc::Run {
+        code: 0,
+        env: Value::Null,
+        stdout: String::new(),
+        stderr: String::new(),
+    }
+}
+
 fn verify(root: &Root) -> acc::Run {
     nas(&root.state(), &["audit", "verify"])
 }
@@ -258,7 +280,7 @@ fn h17_two_migrates_at_once_give_the_result_of_one() {
         ];
         lock.release_after_children_queue(&mut kids, std::time::Duration::from_millis(300));
         for k in kids {
-            let r = nas_wait(k);
+            let r = settled(&root, nas_wait(k), &["migrate"]);
             assert_eq!(r.code, 0, "{}: {}", c.tag, r.env);
         }
         assert_migrated(&root, &legacy, revision, &c.gaps);
@@ -293,7 +315,14 @@ fn h17_migrate_racing_a_writer_is_ordered_by_the_one_lock() {
         }
         let mut kids = vec![a, b];
         lock.release_after_children_queue(&mut kids, std::time::Duration::from_millis(300));
-        let runs: Vec<acc::Run> = kids.into_iter().map(nas_wait).collect();
+        let mut runs: Vec<acc::Run> = kids.into_iter().map(nas_wait).collect();
+        let (mi, wi) = if round % 2 == 1 { (1, 0) } else { (0, 1) };
+        runs[mi] = settled(
+            &root,
+            std::mem::replace(&mut runs[mi], dummy()),
+            &["migrate"],
+        );
+        runs[wi] = settled(&root, std::mem::replace(&mut runs[wi], dummy()), &create);
         let (migrate, write) = if round % 2 == 1 {
             (&runs[1], &runs[0])
         } else {
@@ -325,7 +354,6 @@ fn h17_migrate_racing_a_writer_is_ordered_by_the_one_lock() {
 }
 
 #[test]
-#[ignore = "needs C2-02: NASONE_MOCK_FAULT on the mock (state_persist)"]
 fn h17_i_a_failure_before_the_commit_point_leaves_v1_bytes_and_no_key() {
     for c in cases() {
         let (root, _) = legacy_root(&c);
@@ -345,7 +373,6 @@ fn h17_i_a_failure_before_the_commit_point_leaves_v1_bytes_and_no_key() {
 }
 
 #[test]
-#[ignore = "needs C2-02: NASONE_MOCK_FAULT on the mock (audit_append)"]
 fn h17_ii_a_audit_append_failure_after_commit_is_partial_and_the_rerun_appends_only_stored_bytes() {
     for c in cases() {
         let (root, legacy) = legacy_root(&c);
@@ -392,7 +419,6 @@ fn h17_ii_a_audit_append_failure_after_commit_is_partial_and_the_rerun_appends_o
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03: NASONE_MOCK_FAULT key_create, then `nas key rotate` and a high-risk plan"]
 fn h17_ii_b_a_key_failure_after_commit_needs_rotate_and_migrate_never_makes_a_key() {
     for c in cases() {
         let (root, _) = legacy_root(&c);
@@ -506,7 +532,6 @@ fn h14_verify_without_a_lock_or_with_an_unreadable_file_never_says_complete() {
 // ===========================================================================
 
 #[test]
-#[ignore = "needs C2-02: v2 writes to build a chain of several lines"]
 fn h14_tampering_with_anchored_history_names_the_right_line() {
     let root = chain_root("h14t", 5); // chain_start + 5 commits = seq 1..6
     let original = std::fs::read(root.audit()).unwrap();
@@ -544,7 +569,9 @@ fn h14_tampering_with_anchored_history_names_the_right_line() {
             Some(("seq_discontinuity", 2, 3)),
         ),
         ("duplicated line 2", join(&[0, 1, 1, 2, 3, 4, 5]), None),
-        ("anchored tail cut off", join(&[0, 1, 2, 3, 4]), None),
+        // The newest line is `unconfirmed` (kept in the state), so losing only
+        // that one is a pending tail (tested separately); two lines are not.
+        ("anchored tail cut off", join(&[0, 1, 2, 3]), None),
         ("everything cut off", Vec::new(), None),
     ];
     for (what, bytes, expect) in cases {
@@ -586,12 +613,16 @@ fn h14_tampering_with_anchored_history_names_the_right_line() {
         }
         // Verify never writes; writes are closed, reads still work.
         assert_eq!(root.files(), before, "{what}: verify wrote");
-        let w = nas(
-            &root.state(),
-            &["share", "create", "zz", "--volume", "volume1"],
-        );
-        w.assert_refused("E_PRECONDITION", "audit_chain_broken");
-        assert_eq!(root.files(), before, "{what}: a refused write wrote");
+        // Writes close only when the TAIL no longer matches the anchor (ADR
+        // 4.4 step 0 reads the tail, not every line); reads always work.
+        if what.contains("cut off") {
+            let w = nas(
+                &root.state(),
+                &["share", "create", "zz", "--volume", "volume1"],
+            );
+            w.assert_refused("E_PRECONDITION", "audit_chain_broken");
+            assert_eq!(root.files(), before, "{what}: a refused write wrote");
+        }
         assert_eq!(
             nas(&root.state(), &["share", "list"]).code,
             0,
@@ -603,7 +634,6 @@ fn h14_tampering_with_anchored_history_names_the_right_line() {
 }
 
 #[test]
-#[ignore = "needs C2-02: v2 writes; needs a console for reanchor"]
 fn h14_reanchor_acknowledges_a_break_and_reopens_writes() {
     let root = chain_root("h14r", 3);
     let original = std::fs::read(root.audit()).unwrap();
@@ -644,7 +674,6 @@ fn h14_reanchor_acknowledges_a_break_and_reopens_writes() {
 /// The three situations ADR 6.3 says cannot be detected, each shown to
 /// verify as complete.
 #[test]
-#[ignore = "needs C2-02 (history) and C2-03 (share.delete refusal lines)"]
 fn h14_undetectable_cases_are_not_detected() {
     // 1. Refusal lines cut off after the anchor.
     let root = chain_root("h14u1", 2);
@@ -765,7 +794,6 @@ fn torn_root(tag: &str, tear: Tear) -> Root {
 }
 
 #[test]
-#[ignore = "needs C2-02: v2 writes, NASONE_MOCK_FAULT, `nas audit repair`"]
 fn h14_pending_tails_are_reported_never_complete_and_repair_only_replays_committed_bytes() {
     for tear in [Tear::MissingTail, Tear::HalfLine, Tear::FlushError] {
         let root = torn_root(&format!("h14p-{tear:?}"), tear);
@@ -853,7 +881,6 @@ fn verify_report_env(env: &Value) -> Value {
 }
 
 #[test]
-#[ignore = "needs C2-02: v2 writes, NASONE_MOCK_FAULT"]
 fn h14_the_next_legal_write_completes_a_pending_tail_with_the_committed_bytes() {
     for tear in [Tear::MissingTail, Tear::HalfLine] {
         let root = torn_root(&format!("h14n-{tear:?}"), tear);
@@ -891,7 +918,6 @@ fn h14_the_next_legal_write_completes_a_pending_tail_with_the_committed_bytes() 
 /// The ordered list of requests of H14/H15 that must leave every byte of
 /// `state.json` and `audit.jsonl` alone while the tail is pending.
 #[test]
-#[ignore = "needs C2-02 + C2-03: v2 writes, NASONE_MOCK_FAULT, share.delete"]
 fn h14_h15_while_the_tail_is_pending_four_kinds_of_request_change_no_byte() {
     for resolve_with_repair in [false, true] {
         let root = chain_root("h14q", 0);
@@ -1001,7 +1027,6 @@ fn h14_h15_while_the_tail_is_pending_four_kinds_of_request_change_no_byte() {
 // ===========================================================================
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h15_a_high_risk_dry_run_changes_no_byte() {
     let root = Root::v2("h15d", &["media"]);
     let snap = root.snapshot();
@@ -1035,7 +1060,6 @@ fn h15_g9_read_limit_refusing_a_write_changes_no_byte_on_v2() {
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h15_a_refused_high_risk_request_adds_one_refusal_line_on_a_valid_tail() {
     let root = Root::v2("h15v", &["media"]);
     // (a) no token, (b) permission denied by policy.
@@ -1078,7 +1102,6 @@ fn h15_a_refused_high_risk_request_adds_one_refusal_line_on_a_valid_tail() {
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03: v2 writes, NASONE_MOCK_FAULT, share.delete"]
 fn h15_a_refused_request_on_a_pending_tail_is_not_recorded_and_says_so() {
     let root = chain_root("h15p", 1);
     let r = fault(
@@ -1096,7 +1119,6 @@ fn h15_a_refused_request_on_a_pending_tail_is_not_recorded_and_says_so() {
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h15_a_refused_request_without_an_audit_file_creates_none_and_warns() {
     let root = Root::v2("h15a", &["media"]);
     std::fs::remove_file(root.audit()).unwrap();

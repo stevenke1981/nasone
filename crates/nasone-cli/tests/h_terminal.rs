@@ -31,7 +31,6 @@ fn last_line(root: &Root) -> serde_json::Value {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h11_the_right_name_at_the_console_runs_the_delete() {
     let root = media();
     let rev0 = root.revision();
@@ -58,7 +57,6 @@ fn h11_the_right_name_at_the_console_runs_the_delete() {
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h11_a_wrong_name_or_a_name_only_on_stdin_refuses() {
     for (tag, stdin, answer) in [
         ("wrong", &b""[..], "medi"),
@@ -92,7 +90,6 @@ fn h11_a_wrong_name_or_a_name_only_on_stdin_refuses() {
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h11_a_redirected_stream_or_json_mode_never_prompts() {
     // (label, args, layout, expected reason)
     let cases: Vec<(&str, Vec<&str>, pty::Layout)> = vec![
@@ -124,7 +121,6 @@ fn h11_a_redirected_stream_or_json_mode_never_prompts() {
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h11_no_console_at_all_is_no_controlled_terminal() {
     let root = media();
     let out = pty::run_detached(&root.state(), &["share", "delete", "media"]);
@@ -144,7 +140,6 @@ fn h11_no_console_at_all_is_no_controlled_terminal() {
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h11_nas_approve_at_the_console_writes_the_ledger_and_json_or_redirect_refuses() {
     let root = media();
     let state = root.state();
@@ -287,7 +282,6 @@ fn h13_key_rotate_replaces_the_key_and_old_tokens_stop_verifying() {
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h13_rotate_invalidates_pending_tokens_and_approvals() {
     let root = media();
     let state = root.state();
@@ -322,7 +316,6 @@ fn h13_rotate_invalidates_pending_tokens_and_approvals() {
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h13_a_missing_key_closes_high_risk_only_and_rotate_recovers() {
     let root = media();
     let state = root.state();
@@ -359,7 +352,6 @@ fn h13_a_missing_key_closes_high_risk_only_and_rotate_recovers() {
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h13_a_key_readable_by_other_principals_is_key_unprotected() {
     let root = media();
     let state = root.state();

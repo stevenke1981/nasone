@@ -87,6 +87,20 @@ fn reduce(text: &str, state: &Path, current: bool) -> Value {
     if current {
         drop_uids(&mut v);
     }
+    // ADR 4.3: `share.create`'s fingerprint became a content hash (no
+    // `revision`) in C2-03. Batch 1 wrote `share.create:v1:<rev>:<name>:..`.
+    // Section 9 does not list this, so it is pinned here: the batch-1 form
+    // on the golden side, a 64-hex hash on the current side.
+    if let Some(fp) = v["plan"].get_mut("fingerprint") {
+        let text = fp.as_str().unwrap_or("").to_owned();
+        let ok = if current {
+            text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            text.starts_with("share.create:v1:")
+        };
+        assert!(ok, "fingerprint {text}");
+        *fp = json!("<fingerprint>");
+    }
     v
 }
 
@@ -245,7 +259,6 @@ fn h24_first_batch_v1_profiles_are_read_as_batch_one_wrote_them() {
 /// ADR-002 section 9: `nas init` now creates a chain-start audit file (the
 /// first batch created none); everything else about init is unchanged.
 #[test]
-#[ignore = "needs C2-02: `nas init` creates a v2 profile with a chain_start-only audit.jsonl"]
 fn h24_init_creates_only_the_documented_new_file_content() {
     let root = Root::new("h24i");
     root.init();
@@ -360,7 +373,6 @@ fn h18_a_v1_profile_reads_works_v2_queries_are_older_and_nothing_is_created() {
 }
 
 #[test]
-#[ignore = "needs C2-02: batch 2 refuses v1 writes with E_STATE_VERSION older (today they succeed as in batch 1)"]
 fn h18_a_v1_profile_refuses_writes_as_older_and_changes_no_byte() {
     let root = v1_root("h18w");
     let snap = root.snapshot();
@@ -378,7 +390,7 @@ fn h18_a_v1_profile_refuses_writes_as_older_and_changes_no_byte() {
 }
 
 #[test]
-#[ignore = "needs C2-03 (share.get) and C2-04/C2-05 (user, group, share.permission) in the real registry"]
+#[ignore = "needs C2-04/C2-05 public registration (user, group, share.permission); M2-2"]
 fn h18_share_get_succeeds_and_the_other_v2_queries_are_older() {
     let root = v1_root("h18q");
     let snap = root.snapshot();
@@ -475,7 +487,6 @@ fn h20_elicitation_needs_a_high_risk_process_limit() {
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03: share.delete in the real registry"]
 fn h20_max_risk_destructive_lists_the_tool_with_dry_run_and_confirm_token() {
     let root = Root::v2("h20x", &["media"]);
     let mut p = root.mcp(&["--max-risk", "destructive"]);
@@ -505,7 +516,6 @@ fn h20_max_risk_destructive_lists_the_tool_with_dry_run_and_confirm_token() {
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03: share.delete in the real registry"]
 fn h20_unlisted_unallowed_and_denied_tools_are_refused_when_named_directly() {
     let root = Root::v2("h20r", &["media"]);
     // Default process limit: not listed, refused by `process.max_risk`.

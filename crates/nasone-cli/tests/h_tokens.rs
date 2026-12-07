@@ -23,7 +23,6 @@ const CAP: &str = "share.delete";
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h1_dry_run_approve_redeem_and_mcp_lists() {
     let root = Root::v2("h1", &["media", "keep"]);
     let rev0 = root.revision();
@@ -79,7 +78,6 @@ fn h1_dry_run_approve_redeem_and_mcp_lists() {
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h1_two_approvers_started_together_write_one_approval() {
     let root = Root::v2("h1b", &["media"]);
     let rev0 = root.revision();
@@ -120,7 +118,6 @@ fn h1_two_approvers_started_together_write_one_approval() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h2_a_redeemed_token_is_replayed_and_only_one_refusal_line_is_added() {
     let root = Root::v2("h2", &["media", "keep"]);
     let tok = ready_token(&root.state(), "media");
@@ -151,7 +148,6 @@ fn h2_a_redeemed_token_is_replayed_and_only_one_refusal_line_is_added() {
 const TTL5: &str = "[profiles.default]\nmax_risk = \"admin\"\ntoken_ttl_secs = 5\n";
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h3_an_expired_token_is_stale() {
     let root = Root::v2("h3", &["media"]);
     root.config(TTL5);
@@ -172,7 +168,6 @@ fn h3_an_expired_token_is_stale() {
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h3_a_token_that_expires_while_queued_for_the_lock_is_stale() {
     let root = Root::v2("h3q", &["media"]);
     root.config(TTL5);
@@ -283,7 +278,6 @@ fn h4_fixed_vectors_equivalent_inputs_equal_others_different() {
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h4_equivalent_invocations_give_equal_input_mac_and_fingerprint_across_entries() {
     let root = Root::v2("h4e", &["media", "other"]);
     let file = root.state().join("input.json");
@@ -359,7 +353,6 @@ fn h4_equivalent_invocations_give_equal_input_mac_and_fingerprint_across_entries
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h4_a_changed_parameter_is_input() {
     let root = Root::v2("h4i", &["media", "other"]);
     let tok = ready_token(&root.state(), "media");
@@ -377,7 +370,6 @@ fn h4_a_changed_parameter_is_input() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h5_cli_token_is_refused_by_mcp_and_mcp_token_by_cli_as_caller() {
     let root = Root::v2("h5e", &["media"]);
     let cli_tok = ready_token(&root.state(), "media");
@@ -417,7 +409,6 @@ fn h5_cli_token_is_refused_by_mcp_and_mcp_token_by_cli_as_caller() {
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h5_another_profile_has_another_key_so_the_signature_fails() {
     let root = Root::v2("h5p", &["media"]);
     root.config(&format!("{ADMIN}[profiles.other]\nmax_risk = \"admin\"\n"));
@@ -466,7 +457,7 @@ fn h5_another_profile_has_another_key_so_the_signature_fails() {
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03 + C2-04 (a second high-risk capability: user.delete)"]
+#[ignore = "needs C2-04 public registration (user.delete); M2-2"]
 fn h5_a_token_is_bound_to_its_capability() {
     let root = Root::v2("h5c", &["media"]);
     let tok = ready_token(&root.state(), "media");
@@ -539,7 +530,6 @@ fn h12_the_approver_refuses_damaged_tokens_and_writes_nothing() {
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h12_damaged_tokens_are_refused_at_redemption_and_the_genuine_one_still_works() {
     let root = Root::v2("h12", &["media"]);
     let key = root.key();
@@ -573,7 +563,6 @@ fn h12_damaged_tokens_are_refused_at_redemption_and_the_genuine_one_still_works(
 }
 
 #[test]
-#[ignore = "needs C2-02 + C2-03"]
 fn h12_mcp_damaged_token_is_signature() {
     let root = Root::v2("h12m", &["media"]);
     let mut p = mcp_destructive(&root);
