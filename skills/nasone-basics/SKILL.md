@@ -1,6 +1,6 @@
 ---
 name: nasone-basics
-description: Use when operating NASone for the first time, when unsure which `nas` commands exist, when reading the `nas` JSON envelope, error codes or exit codes, when following the dry-run-then-apply flow, or when connecting `nas-mcp`. Read this before any other nasone skill.
+description: Use when operating NASone for the first time, when unsure which `nas` commands exist, when reading the `nas` JSON envelope, error codes or exit codes, when following the dry-run-then-apply flow, when a destructive or admin change needs a plan token and a human approval, when a profile must be migrated to state v2, when auditing the audit chain, or when connecting `nas-mcp`. Read this before any other nasone skill.
 ---
 
 # NASone basics
@@ -9,14 +9,30 @@ NASone is an agent-first NAS system aligned with Synology DSM concepts (volumes,
 
 Every action is a **capability** (`share.create`) with two faces that behave the same: a CLI command (`nas share create`) and an MCP tool (`nas_share_create`).
 
+## Limits
+
+These limits are part of the design. Read them before you rely on an approval.
+
+第二批沒有 daemon。`nas` 與 `nas-mcp` 以同一個 OS 帳號直接讀寫 `state_dir`。
+
+- **保證範圍**：受控的 `nas`／`nas-mcp` 入口上的計畫、權限與核准檢查。token 與人類核准只約束經這兩個入口操作的 agent。
+- **不在保護範圍**：同一 OS 帳號下能直接操作檔案或終端的程式。它可以讀取金鑰、改寫狀態檔、或代替人回答終端提示。真正的隔離要等 `nasd`（以另一身分執行）。
+- actor 名稱只用於綁定與稽核。終端與 MCP client 自報的名稱都不能鑑別真人。
+- 稽核雜湊鏈能檢出第 6.3 節列出的情形，不是防竄改。
+- 本批的 backend 是 mock：`share.delete` 只移除模擬的 share metadata 與權限項目。
+
+使用者已核定（2026-12-07）：在上述限制下於第二批公開 `share.delete`，並在 ADR、`nas help`、skill 明載。
+
 ## Golden rules
 
 1. Discover first: `nas help --json` lists capabilities; `nas help <capability> --json` (for example `nas help share.create --json`) gives flags, errors and examples. Do not guess flags.
 2. Always pass `--json`. Decide from `ok`, `error.code` and the process exit code. Never parse human-readable text.
-3. Dry-run before every write: add `--dry-run`, read `plan`, then run the same command without it.
+3. Dry-run before every write: add `--dry-run`, read `plan`, then run the same command without it. For destructive and admin capabilities the dry-run also issues a plan token (`plan.confirmation`); see "Destructive and admin work" below.
 4. After `E_PARTIAL` (exit 10) the change is already committed: do not retry. Inspect state with a read command and report.
 5. After `E_PERMISSION_DENIED` (exit 5) stop. Do not look for a workaround, another profile or a different tool; tell the user what was refused.
 6. Retry only when `error.retryable` is true (`E_BUSY`, `E_TIMEOUT`), after a short wait.
+7. **Never approve.** You cannot approve a plan. `--yes`, `NASONE_YES`, answers piped into stdin, and an `approval` or `actor` field in the input never approve anything (`approval` and `actor` in the input are rejected with `E_VALIDATION`, exit 2). Only a person at a terminal, or an approval the person gives through MCP elicitation, does. Do not run `nas approve` yourself: it needs a terminal and answers `E_CONFIRMATION_REQUIRED`.
+8. Do not change the policy to get past a refusal. Raising `max_risk` in `config.toml`, changing the profile or starting `nas-mcp` with a higher `--max-risk` are the user's decisions. Ask them.
 
 ## Setup
 
@@ -26,7 +42,9 @@ Point every command at one state directory, either with `--state-dir <path>` or 
 export NASONE_STATE_DIR=./nas-state          # PowerShell: $env:NASONE_STATE_DIR = "./nas-state"
 ```
 
-Only `nas init` creates state. Until then, read commands return `E_NOT_INITIALIZED` (exit 8), except `nas system info`, which works anyway.
+Only `nas init` creates state. Until then, read commands return `E_NOT_INITIALIZED` (exit 8), except `nas system info`, which works anyway. A profile made by `nas init` is state schema v2 (`api_version` `nasone/v2-draft`).
+
+Policy lives in `<state-dir>/config.toml`. Without a file the profile `default` has `max_risk = "write"`: it can run read and write capabilities but not destructive or admin ones. Only the user edits that file.
 
 ## The envelope
 
@@ -35,16 +53,16 @@ Every `--json` run prints exactly one JSON object on stdout; MCP returns the sam
 | Field | Meaning |
 |---|---|
 | `ok` | `true` on success (a dry-run that produced a plan is also `true`) |
-| `capability` | Capability id, or `cli.*` for built-ins such as `cli.help`, `cli.init` |
+| `capability` | Capability id, or `cli.*` for built-ins such as `cli.help`, `cli.init`, `cli.migrate` |
 | `data` | Result of a successful run, else `null` |
 | `plan` | The preview from a dry-run, else `null` |
 | `dry_run` | `true` when nothing was applied on purpose |
-| `error` | `null`, or `{code, message, retryable, hint, details}` |
+| `error` | `null`, or `{code, message, retryable, hint, details}`; `details.reason` gives the stable reason for some codes |
 | `warnings` | Non-fatal notes |
 | `meta` | `backend`, `simulated`, `profile`, `revision` (state revision, set on reads and writes), `duration_ms` |
 | `request_id`, `api_version` | Correlation id; envelope version |
 
-A plan looks like `{"steps":[{"action":"create","target":{"kind":"share","id":"media"},...}],"affected":[...],"data_loss":"none","reversible":false,"fingerprint":"..."}`. Check `data_loss` and `affected` before applying.
+A plan looks like `{"steps":[{"action":"create","target":{"kind":"share","id":"media"},...}],"affected":[...],"data_loss":"none","reversible":false,"fingerprint":"...","confirmation":null}`. Check `data_loss` and `affected` before applying. `plan.confirmation` is always present: `null` for write-level plans, and `{"token","expires_at","approve_command"}` for destructive and admin plans.
 
 ## Exit codes
 
@@ -56,7 +74,7 @@ A plan looks like `{"steps":[{"action":"create","target":{"kind":"share","id":"m
 | 3 | Not found | `E_NOT_FOUND` |
 | 4 | Already exists or conflict | `E_ALREADY_EXISTS`, `E_CONFLICT` |
 | 5 | Refused by policy: stop | `E_PERMISSION_DENIED` |
-| 6 | Plan token problem (reserved) | `E_CONFIRMATION_REQUIRED`, `E_PLAN_STALE`, `E_PLAN_INVALID` |
+| 6 | Plan token or approval problem | `E_CONFIRMATION_REQUIRED`, `E_PLAN_STALE`, `E_PLAN_INVALID` |
 | 7 | State does not allow it | `E_PRECONDITION` |
 | 8 | State or backend problem | `E_NOT_INITIALIZED`, `E_STATE_CORRUPT`, `E_STATE_VERSION`, `E_UNSUPPORTED`, `E_BACKEND` |
 | 9 | Retry later | `E_BUSY`, `E_TIMEOUT` |
@@ -95,16 +113,109 @@ Input can also be one JSON object, but not mixed with field flags:
 nas share create --input '{"name":"docs","volume":"volume1"}' --json
 ```
 
+## Destructive and admin work: plan, approve, redeem
+
+Capabilities with risk `destructive` or `admin` need two independent things: a valid plan token, and a human approval. Missing either one is refused. Today the only such capability is `share.delete`; more arrive in later batches. The flow is the same for all of them.
+
+1. **Issue a token.** Run the command with `--dry-run`. Nothing is written. The envelope carries `plan.confirmation`:
+
+   ```sh
+   nas share delete media --dry-run --json
+   # plan.confirmation = { token, expires_at, approve_command }
+   # plan.data_loss = "certain", plan.affected = [{id: "media", kind: "share"}]
+   ```
+
+   Show the plan and `approve_command` to the user. Do not run `approve_command` yourself.
+
+2. **A person approves.** Exactly one of these three sources counts:
+   - (a) **Terminal prompt.** The person runs the same command without `--dry-run` at their own terminal. The CLI shows the plan and asks them to type the target name.
+   - (b) **Approval ledger.** The person runs `nas approve <token>` at their own terminal. It shows the capability, profile, target, the requesting caller, the removals and the expiry, and asks for the target name. This is `approve_command` from the plan.
+   - (c) **MCP elicitation.** Only when the person started `nas-mcp --approval elicitation` and the client supports it. The client shows the plan during the redeem call. A decline, cancel, timeout or disconnect never approves. The default is `--approval ledger`, so this path is usually off.
+
+   Until one of these happens, the redeem below returns `approval_pending`. Wait for the person; do not loop.
+
+3. **Redeem.** Run the same command again with the token. The arguments must be the ones the token was issued for:
+
+   ```sh
+   nas share delete media --confirm-token <token> --json
+   ```
+
+A token is single-use and expires (default 600 seconds; the profile's `token_ttl_secs` can set 5 to 3600). A refused destructive or admin request is appended to the audit trail with its reason and changes no share, user or group. If the audit tail is not valid, the refusal is not recorded and the envelope carries the warning `W_REFUSAL_NOT_RECORDED`.
+
+| Error (exit) | `details.reason` | What it means and what to do |
+|---|---|---|
+| `E_CONFIRMATION_REQUIRED` (6) | `token_missing` | No token given. Run `--dry-run` first. |
+| `E_CONFIRMATION_REQUIRED` (6) | `approval_pending` | Token valid, no human approval yet. Ask the person to approve. |
+| `E_PLAN_STALE` (6) | `expired` | Token past its expiry. Dry-run again; a new approval is needed. |
+| `E_PLAN_STALE` (6) | `state_changed` | The target or something it depends on changed after the dry-run. Dry-run again and show the new plan. |
+| `E_PLAN_STALE` (6) | `policy_changed` | The profile's policy changed after the dry-run. Dry-run again and tell the user. |
+| `E_PLAN_INVALID` (6) | `replayed` | This token was already used. Check state with a read command; do not resend it. |
+| `E_PLAN_INVALID` (6) | `input`, `caller`, `capability`, `signature`, `malformed` | The token does not match this request or is not a token NASone issued. Dry-run again with the exact arguments. Never edit a token. |
+| `E_PERMISSION_DENIED` (5) | (`details.rule` = `profile.max_risk`) | The profile does not allow this risk. Stop and tell the user. |
+| `E_PRECONDITION` (7) | `key_missing`, `audit_chain_broken` | The state cannot take writes. Stop; a person must repair it at a terminal (see `nas key rotate` and `nas audit reanchor` below). |
+
+Human-only commands (run at a terminal by a person, never by an agent):
+
+- `nas approve <token>`: the ledger approval (2b).
+- `nas key rotate`: replaces the plan-token key. Every pending token and approval stops working. Needed when the key is missing after `E_PARTIAL` or `key_missing`.
+- `nas audit reanchor`: accepts a broken audit chain and starts a new anchor.
+
+## State v2 and `nas migrate`
+
+State schema v2 adds users, groups, permission entries, a stable `uid` per resource, the approval ledger, the plan-token key and the audit hash chain. `nas init` creates v2 directly.
+
+A profile created by the first batch is v1. On a v1 profile:
+
+- `share.list`, `share.get`, `nas system info` and `nas doctor` still work.
+- Every write, and every v2-only query, returns `E_STATE_VERSION` (exit 8) with `details.direction = "older"`. It is not an empty result. Run `nas migrate`.
+
+`nas migrate` needs no terminal. It adds data and never deletes any: shares keep their content and receive a `uid`, the audit file keeps its old bytes and gets a chain start. Running it again on a healthy v2 profile succeeds and changes nothing:
+
+```sh
+nas migrate --json
+```
+
+```json
+{"ok":true,"capability":"cli.migrate","data":{"profile":"default","revision":0,"schema_version":2},"error":null,...}
+```
+
+If `nas migrate` ends with `E_PARTIAL` (exit 10), the upgrade is already committed. Do not run any other write. Run `nas doctor --json` and tell the user. If the plan-token key is missing (`E_PRECONDITION`, `key_missing`), no further migrate fixes it: a person runs `nas key rotate` at a terminal.
+
+## Audit trail
+
+Every committed write, every approval and every refused destructive or admin request is appended to `profiles/<profile>/audit.jsonl` as a hash chain. Check it with:
+
+```sh
+nas audit verify --json
+```
+
+`data.status` is `complete` when the whole chain checks out (`tail: "valid"`, exit 0). `pending_tail` means committed lines are still missing from the file after a crash: run `nas audit repair --json`, which only rewrites bytes that were already committed. `broken` (exit 7, `E_PRECONDITION`, `audit_chain_broken`) stops all writes; a person runs `nas audit reanchor` at a terminal.
+
+`audit verify` cannot detect someone who rewrites `state.json` and recomputes the whole chain, refusal lines cut off after the anchor, or state and audit restored together to an older snapshot. It is not tamper-proof.
+
 ## Use from an MCP client
 
 `nas-mcp` serves the same capabilities over stdio. Create state first with `nas init`, then start it with a state dir and a risk ceiling:
 
 ```sh
-nas-mcp --state-dir ./nas-state --max-risk read     # read-only tools
-nas-mcp --state-dir ./nas-state --max-risk write    # also share.create (default)
+nas-mcp --state-dir ./nas-state --max-risk read          # 11 read-only tools
+nas-mcp --state-dir ./nas-state --max-risk write         # 15 tools (default)
+nas-mcp --state-dir ./nas-state --max-risk destructive   # 17 tools; a person decides this
+nas-mcp --state-dir ./nas-state --max-risk admin         # 21 tools; a person decides this
 ```
 
-With `--max-risk read` write tools are not listed, and calling one anyway returns `E_PERMISSION_DENIED`. Start with `read` unless writes are needed. Write tools accept `"dry_run": true` in their arguments.
+Each ceiling lists the tools of every lower one plus:
+
+| Ceiling | Tools | Adds |
+|---|---|---|
+| `read` | 11 | `system.info`, `share.list`, `share.get`, `user.list`, `user.get`, `group.list`, `group.get`, `share.permission.get`, `share.permission.effective`, `audit.verify`, `doctor.run` |
+| `write` | 15 | `share.create`, `share.update`, `user.create`, `group.create` |
+| `destructive` | 17 | `share.delete`, `user.delete` |
+| `admin` | 21 | `group.delete`, `group.member.add`, `group.member.remove`, `share.permission.set` |
+
+The tool name is the capability id with `nas_` in front and `_` for `.` (`share.permission.set` is `nas_share_permission_set`). `user.password.set` is not an MCP tool at any ceiling: it takes a secret, so it is CLI only (see `nasone-users-permissions`). `nas init`, `nas migrate`, `nas approve`, `nas audit repair` and `nas audit reanchor` have no MCP tool either.
+
+The ceiling is per process; the profile in `config.toml` also has to allow the risk. Tools above the ceiling are not listed, and calling one anyway returns `E_PERMISSION_DENIED`. Start with `read` unless writes are needed. Write tools accept `"dry_run": true` in their arguments; destructive and admin tools need `dry_run` to get the token and then `confirm_token` to redeem, with the human approval in between. `--approval` defaults to `ledger`; `elicitation` needs `--max-risk destructive` or `admin`.
 
 Claude Code (`.mcp.json`, or `claude mcp add nasone -- nas-mcp --state-dir ./nas-state --max-risk read`):
 
@@ -136,10 +247,24 @@ Generated by `cargo xtask gen`; do not edit by hand. Full reference: `docs/refer
 |---|---|---|---|
 | `nas audit verify` | `nas_audit_verify` | read | Verify the audit hash chain line by line against the state's anchor. |
 | `nas doctor run [--category <string>] [--check <string>]` | `nas_doctor_run` | read | Run read-only diagnostics and report ok, warn, fail or skip per check. |
+| `nas group create <NAME> [--description <string>]` | `nas_group_create` | write, dry-run | Create a group |
+| `nas group delete <NAME>` | `nas_group_delete` | admin, dry-run | Delete a group |
+| `nas group get <NAME>` | `nas_group_get` | read | Show a group |
+| `nas group list` | `nas_group_list` | read | List groups |
+| `nas group member add <GROUP> <USER>` | `nas_group_member_add` | admin, dry-run | Add a group member |
+| `nas group member remove <GROUP> <USER>` | `nas_group_member_remove` | admin, dry-run | Remove a group member |
 | `nas share create <NAME> [--description <string>] --volume <string>` | `nas_share_create` | write, dry-run | Create a share |
 | `nas share delete <NAME>` | `nas_share_delete` | destructive, dry-run | Delete a share and its permissions |
 | `nas share get <NAME>` | `nas_share_get` | read | Show a share and its permission summary |
 | `nas share list` | `nas_share_list` | read | List shares |
+| `nas share permission effective <NAME> --user <string>` | `nas_share_permission_effective` | read | Explain a user's effective share access |
+| `nas share permission get <NAME>` | `nas_share_permission_get` | read | List explicit share permissions |
+| `nas share permission set <NAME> --access <rw\|ro\|deny\|none> --principal <string> --principal-kind <user\|group>` | `nas_share_permission_set` | admin, dry-run | Set or remove a share permission |
 | `nas share update <NAME> --description <string>` | `nas_share_update` | write, dry-run | Update a share description |
 | `nas system info` | `nas_system_info` | read | Show system and backend information |
+| `nas user create <NAME> [--description <string>]` | `nas_user_create` | write, dry-run | Create a user |
+| `nas user delete <NAME>` | `nas_user_delete` | destructive, dry-run | Delete a user |
+| `nas user get <NAME>` | `nas_user_get` | read | Show a user |
+| `nas user list` | `nas_user_list` | read | List users |
+| `nas user password set <NAME> (--password-stdin \| --password-file <path>)` | — (not available over MCP) | admin, dry-run | Set simulated password metadata |
 <!-- END GENERATED: commands -->

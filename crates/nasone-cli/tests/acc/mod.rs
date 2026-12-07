@@ -8,6 +8,7 @@
 pub mod mcp_common;
 
 pub mod high;
+pub mod ident;
 #[cfg(windows)]
 pub mod pty;
 
@@ -17,7 +18,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-pub use mcp_common::McpProc;
+#[allow(unused_imports)]
+pub use mcp_common::{McpProc, assert_no_secret_surface, assert_risk_projection};
 use serde_json::{Value, json};
 
 const NAS: &str = env!("CARGO_BIN_EXE_nas");

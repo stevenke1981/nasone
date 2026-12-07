@@ -102,16 +102,14 @@ fn build(root: &Path, release: bool) -> Result<(PathBuf, PathBuf), String> {
 const SUITES: &[(&str, &str, &[&str])] = &[
     ("CLI acceptance (G1-G11)", "nasone-cli", &["acceptance"]),
     (
-        "M2-1 gates H1-H15, H17, H18, H20, H21 (real nas-mcp), H24",
+        "M2-1 gates H1-H15, H17, H18, H20, H24",
         "nasone-cli",
-        &[
-            "h_tokens",
-            "h_state",
-            "h_audit",
-            "h_compat",
-            "h_terminal",
-            "h_elicit",
-        ],
+        &["h_tokens", "h_state", "h_audit", "h_compat", "h_terminal"],
+    ),
+    (
+        "M2-2 gates H6 rerun, H16, H19, H21 (real nas-mcp), H22 (n/a: no resources), H23, H24 (M2-2 capabilities)",
+        "nasone-cli",
+        &["h_access", "h_secret", "h_elicit", "h_surface", "h_skills"],
     ),
     (
         "MCP stdio (G5, G9) and harness self-tests",

@@ -4,18 +4,32 @@
 
 API version: `nasone/v2-draft`. Backend: `mock` (simulated: true).
 
-Every capability is available as a `nas` CLI command and as an MCP tool with the same input and the same output envelope. Write capabilities accept `--dry-run` on the CLI and `"dry_run": true` in MCP arguments.
+Every capability is available as a `nas` CLI command and as an MCP tool with the same input and the same output envelope, except capabilities with secret input, which are CLI-only and not available over MCP. Write capabilities accept `--dry-run` on the CLI and `"dry_run": true` in MCP arguments.
 
 | Capability | CLI | MCP tool | Risk |
 |---|---|---|---|
 | [`audit.verify`](#auditverify) | `nas audit verify` | `nas_audit_verify` | read |
 | [`doctor.run`](#doctorrun) | `nas doctor run` | `nas_doctor_run` | read |
+| [`group.create`](#groupcreate) | `nas group create` | `nas_group_create` | write |
+| [`group.delete`](#groupdelete) | `nas group delete` | `nas_group_delete` | admin |
+| [`group.get`](#groupget) | `nas group get` | `nas_group_get` | read |
+| [`group.list`](#grouplist) | `nas group list` | `nas_group_list` | read |
+| [`group.member.add`](#groupmemberadd) | `nas group member add` | `nas_group_member_add` | admin |
+| [`group.member.remove`](#groupmemberremove) | `nas group member remove` | `nas_group_member_remove` | admin |
 | [`share.create`](#sharecreate) | `nas share create` | `nas_share_create` | write |
 | [`share.delete`](#sharedelete) | `nas share delete` | `nas_share_delete` | destructive |
 | [`share.get`](#shareget) | `nas share get` | `nas_share_get` | read |
 | [`share.list`](#sharelist) | `nas share list` | `nas_share_list` | read |
+| [`share.permission.effective`](#sharepermissioneffective) | `nas share permission effective` | `nas_share_permission_effective` | read |
+| [`share.permission.get`](#sharepermissionget) | `nas share permission get` | `nas_share_permission_get` | read |
+| [`share.permission.set`](#sharepermissionset) | `nas share permission set` | `nas_share_permission_set` | admin |
 | [`share.update`](#shareupdate) | `nas share update` | `nas_share_update` | write |
 | [`system.info`](#systeminfo) | `nas system info` | `nas_system_info` | read |
+| [`user.create`](#usercreate) | `nas user create` | `nas_user_create` | write |
+| [`user.delete`](#userdelete) | `nas user delete` | `nas_user_delete` | destructive |
+| [`user.get`](#userget) | `nas user get` | `nas_user_get` | read |
+| [`user.list`](#userlist) | `nas user list` | `nas_user_list` | read |
+| [`user.password.set`](#userpasswordset) | `nas user password set` | — (not available over MCP) | admin |
 
 ## audit.verify
 
@@ -82,6 +96,187 @@ MCP `nas_doctor_run` arguments:
 
 ```json
 {"check":"state.file"}
+```
+
+## group.create
+
+Create a group
+
+Creates an empty group with no share permissions.
+
+- CLI: `nas group create <NAME> [--description <string>]`
+- MCP tool: `nas_group_create`
+- Risk: write
+- Idempotent: no
+- Dry-run: supported
+- Errors: `E_ALREADY_EXISTS`, `E_STATE_VERSION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `description` | `--description` | string | no |  |
+| `name` | `--name` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+
+Example: Create a group
+
+```sh
+nas group create editors
+```
+
+MCP `nas_group_create` arguments:
+
+```json
+{"name":"editors"}
+```
+
+## group.delete
+
+Delete a group
+
+Removes the group and its share permissions. Removing a deny entry can grant access.
+
+- CLI: `nas group delete <NAME>`
+- MCP tool: `nas_group_delete`
+- Risk: admin
+- Idempotent: no
+- Dry-run: supported
+- Errors: `E_NOT_FOUND`, `E_PRECONDITION`, `E_STATE_VERSION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `name` | `--name` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+
+Example: Preview deletion of a group
+
+Requires an existing non-built-in group.
+
+```sh
+nas group delete editors --dry-run
+```
+
+MCP `nas_group_delete` arguments:
+
+```json
+{"dry_run":true,"name":"editors"}
+```
+
+## group.get
+
+Show a group
+
+Looks up a group by name and returns its metadata and members.
+
+- CLI: `nas group get <NAME>`
+- MCP tool: `nas_group_get`
+- Risk: read
+- Idempotent: yes
+- Dry-run: not applicable (read-only)
+- Errors: `E_NOT_FOUND`, `E_STATE_VERSION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `name` | `--name` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+
+Example: Show the seeded users group
+
+Requires the home-4bay seed.
+
+```sh
+nas group get users
+```
+
+MCP `nas_group_get` arguments:
+
+```json
+{"name":"users"}
+```
+
+## group.list
+
+List groups
+
+Lists group metadata and membership in UID order.
+
+- CLI: `nas group list`
+- MCP tool: `nas_group_list`
+- Risk: read
+- Idempotent: yes
+- Dry-run: not applicable (read-only)
+- Errors: `E_STATE_VERSION`
+
+Example: List groups
+
+```sh
+nas group list
+```
+
+MCP `nas_group_list` arguments:
+
+```json
+{}
+```
+
+## group.member.add
+
+Add a group member
+
+Ensures the user is a member of the group. This can change the user's access.
+
+- CLI: `nas group member add <GROUP> <USER>`
+- MCP tool: `nas_group_member_add`
+- Risk: admin
+- Idempotent: yes
+- Dry-run: supported
+- Errors: `E_NOT_FOUND`, `E_STATE_VERSION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `group` | `--group` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+| `user` | `--user` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+
+Example: Preview a group membership change
+
+Requires an existing user and group.
+
+```sh
+nas group member add editors alice --dry-run
+```
+
+MCP `nas_group_member_add` arguments:
+
+```json
+{"dry_run":true,"group":"editors","user":"alice"}
+```
+
+## group.member.remove
+
+Remove a group member
+
+Ensures the user is absent from the group. Leaving a group with a deny entry can grant access.
+
+- CLI: `nas group member remove <GROUP> <USER>`
+- MCP tool: `nas_group_member_remove`
+- Risk: admin
+- Idempotent: yes
+- Dry-run: supported
+- Errors: `E_NOT_FOUND`, `E_STATE_VERSION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `group` | `--group` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+| `user` | `--user` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+
+Example: Preview a group membership change
+
+Requires an existing user and group.
+
+```sh
+nas group member remove editors alice --dry-run
+```
+
+MCP `nas_group_member_remove` arguments:
+
+```json
+{"dry_run":true,"group":"editors","user":"alice"}
 ```
 
 ## share.create
@@ -216,6 +411,103 @@ MCP `nas_share_list` arguments:
 {}
 ```
 
+## share.permission.effective
+
+Explain a user's effective share access
+
+Reports access and the matching user and group entries. Any matching deny takes precedence, followed by rw and ro.
+
+- CLI: `nas share permission effective <NAME> --user <string>`
+- MCP tool: `nas_share_permission_effective`
+- Risk: read
+- Idempotent: yes
+- Dry-run: not applicable (read-only)
+- Errors: `E_NOT_FOUND`, `E_STATE_VERSION`, `E_STATE_CORRUPT`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `name` | `--name` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+| `user` | `--user` | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+
+Example: Explain the admin user's access to media
+
+Requires an existing share and user.
+
+```sh
+nas share permission effective media --user admin
+```
+
+MCP `nas_share_permission_effective` arguments:
+
+```json
+{"name":"media","user":"admin"}
+```
+
+## share.permission.get
+
+List explicit share permissions
+
+Lists the explicit user and group permissions on a share.
+
+- CLI: `nas share permission get <NAME>`
+- MCP tool: `nas_share_permission_get`
+- Risk: read
+- Idempotent: yes
+- Dry-run: not applicable (read-only)
+- Errors: `E_NOT_FOUND`, `E_STATE_VERSION`, `E_STATE_CORRUPT`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `name` | `--name` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+
+Example: Inspect the media share permissions
+
+Requires an existing share.
+
+```sh
+nas share permission get media
+```
+
+MCP `nas_share_permission_get` arguments:
+
+```json
+{"name":"media"}
+```
+
+## share.permission.set
+
+Set or remove a share permission
+
+Sets one explicit user or group permission. Use none to remove it. Removing a deny can grant access.
+
+- CLI: `nas share permission set <NAME> --access <rw|ro|deny|none> --principal <string> --principal-kind <user|group>`
+- MCP tool: `nas_share_permission_set`
+- Risk: admin
+- Idempotent: yes
+- Dry-run: supported
+- Errors: `E_NOT_FOUND`, `E_STATE_VERSION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `access` | `--access` | enum(rw|ro|deny|none) | yes | Explicit access to store, or `none` to remove the entry. |
+| `name` | `--name` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+| `principal` | `--principal` | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+| `principal_kind` | `--principal-kind` | enum(user|group) | yes |  |
+
+Example: Preview granting the users group read access to media
+
+Requires an existing share and group.
+
+```sh
+nas share permission set media --access ro --principal users --principal-kind group --dry-run
+```
+
+MCP `nas_share_permission_set` arguments:
+
+```json
+{"access":"ro","dry_run":true,"name":"media","principal":"users","principal_kind":"group"}
+```
+
 ## share.update
 
 Update a share description
@@ -271,4 +563,147 @@ MCP `nas_system_info` arguments:
 
 ```json
 {}
+```
+
+## user.create
+
+Create a user
+
+Creates a user with no password metadata, group memberships, or permissions.
+
+- CLI: `nas user create <NAME> [--description <string>]`
+- MCP tool: `nas_user_create`
+- Risk: write
+- Idempotent: no
+- Dry-run: supported
+- Errors: `E_ALREADY_EXISTS`, `E_STATE_VERSION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `description` | `--description` | string | no |  |
+| `name` | `--name` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+
+Example: Create a user
+
+```sh
+nas user create alice
+```
+
+MCP `nas_user_create` arguments:
+
+```json
+{"name":"alice"}
+```
+
+## user.delete
+
+Delete a user
+
+Removes the user, its group memberships, and share permissions that name it.
+
+- CLI: `nas user delete <NAME>`
+- MCP tool: `nas_user_delete`
+- Risk: destructive
+- Idempotent: no
+- Dry-run: supported
+- Errors: `E_NOT_FOUND`, `E_PRECONDITION`, `E_STATE_VERSION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `name` | `--name` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+
+Example: Preview deletion of a user
+
+Requires an existing non-built-in user.
+
+```sh
+nas user delete alice --dry-run
+```
+
+MCP `nas_user_delete` arguments:
+
+```json
+{"dry_run":true,"name":"alice"}
+```
+
+## user.get
+
+Show a user
+
+Looks up a user by name and returns account metadata.
+
+- CLI: `nas user get <NAME>`
+- MCP tool: `nas_user_get`
+- Risk: read
+- Idempotent: yes
+- Dry-run: not applicable (read-only)
+- Errors: `E_NOT_FOUND`, `E_STATE_VERSION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `name` | `--name` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+
+Example: Show the seeded admin
+
+Requires the home-4bay seed.
+
+```sh
+nas user get admin
+```
+
+MCP `nas_user_get` arguments:
+
+```json
+{"name":"admin"}
+```
+
+## user.list
+
+List users
+
+Lists user metadata in UID order.
+
+- CLI: `nas user list`
+- MCP tool: `nas_user_list`
+- Risk: read
+- Idempotent: yes
+- Dry-run: not applicable (read-only)
+- Errors: `E_STATE_VERSION`
+
+Example: List users
+
+```sh
+nas user list
+```
+
+MCP `nas_user_list` arguments:
+
+```json
+{}
+```
+
+## user.password.set
+
+Set simulated password metadata
+
+Records that the simulated password was set and when it changed.
+
+- CLI: `nas user password set <NAME> (--password-stdin | --password-file <path>)`
+- MCP tool: not available over MCP (secret input is CLI-only)
+- Risk: admin
+- Idempotent: no
+- Dry-run: supported
+- Errors: `E_NOT_FOUND`, `E_STATE_VERSION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `name` | `--name` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+| `password` | `--password-stdin`, `--password-file <path>` | string | yes |  |
+
+Example: Preview a password metadata change
+
+Supply the password through the CLI's secret input.
+
+```sh
+nas user password set alice --dry-run
 ```

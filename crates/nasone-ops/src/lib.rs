@@ -1,5 +1,7 @@
-//! Built-in system and share capabilities.
+//! Built-in system, account, share, and permission capabilities.
 
+mod accounts;
+mod permissions;
 mod shares;
 
 use nasone_core::domain::SystemInfo;
@@ -9,13 +11,15 @@ use nasone_core::registry::{
     CapabilitySpec, Example, NoInput, ProbeCapability, Registry, RegistryError, Risk, Stability,
 };
 
-/// Registers the built-in system and share capabilities.
+/// Registers all built-in operations.
 ///
 /// If registration fails, the caller's registry is left intact.
 pub fn register_all(registry: &mut Registry) -> Result<(), RegistryError> {
     let mut candidate = registry.clone();
     candidate.register_probe(ProbeSystem)?;
     shares::register(&mut candidate)?;
+    accounts::register(&mut candidate)?;
+    permissions::register(&mut candidate)?;
     *registry = candidate;
     Ok(())
 }

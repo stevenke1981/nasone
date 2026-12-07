@@ -49,7 +49,8 @@ const NO_ANSWER: &str = "no_answer";
 /// holds, `affected = []`), the capability id. Both confirmation entries
 /// (the controlled terminal and `nas approve`) use this one rule; the plan
 /// is still verified in full under the lock when it is redeemed, where an
-/// empty plan is `Unchanged`.
+/// empty plan changes no resource but still commits to spend the token's
+/// nonce (ADR-002 §4.4 step 8).
 pub(crate) fn expected_name<'a>(
     cap: &'a str,
     affected: &'a [nasone_core::envelope::ResourceRef],

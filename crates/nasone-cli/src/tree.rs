@@ -225,21 +225,30 @@ pub fn capability_command(name: &str, cap: &RegisteredCapability) -> Command {
                 ),
         );
     }
-    for (index, pos) in spec.positional.iter().enumerate() {
-        let Some(field) = cap.fields().iter().find(|f| f.name == *pos && !f.secret) else {
-            continue;
-        };
-        let mut arg = with_values(
+    // Positionals take consecutive indexes. Only the trailing one may be
+    // variadic (an array field): clap requires every earlier positional to
+    // take exactly one value, and rejects a multi-valued positional that is
+    // not last (`Command::debug_assert`).
+    let positionals: Vec<&InputField> = spec
+        .positional
+        .iter()
+        .filter_map(|pos| cap.fields().iter().find(|f| f.name == *pos && !f.secret))
+        .collect();
+    let last = positionals.len().saturating_sub(1);
+    for (index, field) in positionals.into_iter().enumerate() {
+        let variadic = field.array && index == last;
+        let arg = with_values(
             Arg::new(positional_arg_id(&field.name))
                 .index(index + 1)
-                .action(ArgAction::Append),
+                .action(if variadic {
+                    ArgAction::Append
+                } else {
+                    ArgAction::Set
+                }),
             field,
         )
         .help(field_help(field));
-        if field.array {
-            arg = arg.num_args(1..);
-        }
-        cmd = cmd.arg(arg);
+        cmd = cmd.arg(if variadic { arg.num_args(1..) } else { arg });
     }
     for field in cap.fields() {
         let long = kebab(&field.name);

@@ -267,11 +267,19 @@ fn g5_smoke_through_acceptance_harness() {
         [
             "nas_audit_verify",
             "nas_doctor_run",
+            "nas_group_create",
+            "nas_group_get",
+            "nas_group_list",
             "nas_share_create",
             "nas_share_get",
             "nas_share_list",
+            "nas_share_permission_effective",
+            "nas_share_permission_get",
             "nas_share_update",
-            "nas_system_info"
+            "nas_system_info",
+            "nas_user_create",
+            "nas_user_get",
+            "nas_user_list"
         ]
     );
     let info = mcp_call(&mut p, "nas_system_info", json!({}));

@@ -135,16 +135,36 @@ fn g5_protocol_and_tool_calls_over_stdio() {
         [
             "nas_audit_verify",
             "nas_doctor_run",
+            "nas_group_create",
+            "nas_group_get",
+            "nas_group_list",
             "nas_share_create",
             "nas_share_get",
             "nas_share_list",
+            "nas_share_permission_effective",
+            "nas_share_permission_get",
             "nas_share_update",
-            "nas_system_info"
+            "nas_system_info",
+            "nas_user_create",
+            "nas_user_get",
+            "nas_user_list"
         ]
     );
     for t in &tools {
         assert!(t["outputSchema"].is_object(), "{t}");
         assert_eq!(t["annotations"]["openWorldHint"], json!(false), "{t}");
+    }
+    // Default max-risk is write: no destructive/admin tool, no secret capability.
+    common::assert_risk_projection(&tools, false);
+    common::assert_no_secret_surface(&tools);
+    for hidden in [
+        "nas_share_delete",
+        "nas_user_delete",
+        "nas_group_delete",
+        "nas_share_permission_set",
+        "nas_user_password_set",
+    ] {
+        assert!(!names.contains(&hidden), "{hidden} listed by default");
     }
 
     let env = envelope(&p.call_tool("nas_system_info", json!({})));
@@ -274,6 +294,8 @@ fn g9_max_risk_read_refuses_direct_write_calls() {
     let names = tool_names(&mut p);
     assert!(!names.iter().any(|n| n == "nas_share_create"), "{names:?}");
     assert!(names.iter().any(|n| n == "nas_share_list"), "{names:?}");
+    // Native verification of c50526d (BOARD 0277362): 11 tools at --max-risk read.
+    assert_eq!(names.len(), 11, "{names:?}");
 
     for args in [
         json!({"name": "media", "volume": "volume1"}),
@@ -430,14 +452,29 @@ fn high_risk_and_approval_startup_and_projection() {
         let list = p.request("tools/list", json!({}));
         let text = list.to_string();
         assert!(!text.contains("x-nasone-secret"), "{text}");
-        assert!(!text.contains("password"), "{text}");
-        for t in list["result"]["tools"].as_array().expect("tools") {
-            let props = &t["inputSchema"]["properties"];
-            let read_only = t["annotations"]["readOnlyHint"] == json!(true);
-            let destructive = t["annotations"]["destructiveHint"] == json!(true);
-            assert_eq!(props.get("dry_run").is_some(), !read_only, "{t}");
-            assert_eq!(props.get("confirm_token").is_some(), destructive, "{t}");
+        let tools = list["result"]["tools"].as_array().expect("tools");
+        common::assert_no_secret_surface(tools);
+        // destructive and admin tools alike carry `destructiveHint` and take
+        // `confirm_token` (ADR-002 §3); write tools never do.
+        common::assert_risk_projection(tools, true);
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        // --max-risk destructive lists destructive tools only; admin lists both.
+        let admin = extra.contains(&"admin");
+        // Native verification of c50526d (BOARD 0277362): 17 / 21 tools.
+        assert_eq!(names.len(), if admin { 21 } else { 17 }, "{extra:?}");
+        for (tool, is_admin) in [
+            ("nas_share_delete", false),
+            ("nas_user_delete", false),
+            ("nas_group_delete", true),
+            ("nas_share_permission_set", true),
+        ] {
+            assert_eq!(
+                names.contains(&tool),
+                admin || !is_admin,
+                "{extra:?}: {tool}"
+            );
         }
+        assert!(!names.contains(&"nas_user_password_set"), "{extra:?}");
         finish(p);
     }
     let mut p = spawn(

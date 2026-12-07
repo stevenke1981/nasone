@@ -14,6 +14,7 @@
 use std::io::Read;
 
 use clap::ArgMatches;
+use nasone_core::canon::{self, StrictParseError};
 use nasone_core::error::NasError;
 use nasone_core::registry::{FieldKind, InputField, RegisteredCapability};
 
@@ -250,14 +251,30 @@ fn read_input_text(
             "invalid_utf8",
         ));
     };
-    json::parse(&text).map_err(|e| {
-        // A parser message may quote input; withhold it for secret input.
-        let message = if secret_cap.is_some() {
-            "--input is not valid JSON".to_owned()
-        } else {
-            format!("--input is not valid JSON: {e}")
-        };
-        input_error(message, "invalid_json").with_detail("source", source)
+    let Some(cap) = secret_cap else {
+        return json::parse(&text).map_err(|e| {
+            input_error(format!("--input is not valid JSON: {e}"), "invalid_json")
+                .with_detail("source", source)
+        });
+    };
+    // Secret input must be unambiguous: a repeated key is an error, not
+    // "the last one wins" (ADR-002 §8). Neither message quotes input.
+    canon::parse_strict(&text).map_err(|e| match e {
+        StrictParseError::DuplicateKey { key, depth } => {
+            let mut err = input_error("--input has a duplicate key".to_owned(), "duplicate_key")
+                .with_detail("capability", cap.id())
+                .with_detail("source", source);
+            // Name the key only when it is one of the capability's own
+            // fields: any other key is user text and may be a secret.
+            if depth == 0 && cap.fields().iter().any(|f| f.name == key) {
+                err = err.with_detail("key", key);
+            }
+            err.with_hint("give each field once")
+        }
+        StrictParseError::Syntax(_) => {
+            input_error("--input is not valid JSON".to_owned(), "invalid_json")
+                .with_detail("source", source)
+        }
     })
 }
 

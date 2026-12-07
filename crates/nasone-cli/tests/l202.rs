@@ -408,10 +408,13 @@ fn no_change_plan_is_confirmed_at_the_terminal_with_the_capability_id() {
             "{}",
             o.stdout
         );
-        // Redeemed as `Unchanged`: no revision, no commit line.
-        assert_eq!(w.mem().state().revision, 0);
-        assert_eq!(kinds(&w), ["chain_start", "refusal"], "only the mismatch");
-        assert_eq!(w.mem().files().0, files.0, "state bytes unchanged");
+        // Redeemed with `changed: false`, but the token is spent: the
+        // commit consumes its nonce (ADR-002 §4.4 step 8), so the revision
+        // advances and one `commit` line follows the mismatch's refusal.
+        assert_eq!(w.mem().state().revision, 1);
+        assert_eq!(w.mem().state().consumed_nonces.len(), 1);
+        assert_eq!(kinds(&w), ["chain_start", "refusal", "commit"]);
+        assert_ne!(w.mem().files().0, files.0, "the nonce is recorded");
     }
 }
 
@@ -438,7 +441,8 @@ fn no_change_plan_is_approved_and_redeemed_as_unchanged() {
         assert_eq!(h.mem().state().approvals.len(), 1);
         assert_eq!(kinds(&h), ["chain_start", "approval"]);
         let revision = h.mem().state().revision;
-        // An agent (no terminal) redeems it: `Unchanged`, nothing committed.
+        // An agent (no terminal) redeems it: `changed: false`, and the
+        // commit spends the token (ADR-002 §4.4 step 8).
         h.terminal = None;
         h.tty = false;
         h.stderr_tty = false;
@@ -447,8 +451,19 @@ fn no_change_plan_is_approved_and_redeemed_as_unchanged() {
         let o = h.run(&redeem);
         assert_eq!(o.code, 0, "{i}: {}", o.stdout);
         assert_eq!(o.json()["data"]["changed"], false);
-        assert_eq!(h.mem().state().revision, revision, "no commit");
-        assert_eq!(kinds(&h), ["chain_start", "approval"], "nothing audited");
+        assert_eq!(h.mem().state().revision, revision + 1, "nonce committed");
+        assert!(
+            h.mem().state().approvals.is_empty(),
+            "ledger record removed"
+        );
+        assert_eq!(kinds(&h), ["chain_start", "approval", "commit"]);
+        // The same token again is replayed (step 5), not a second success.
+        let o = h.run(&redeem);
+        assert_eq!(o.code, 6, "{i}: {}", o.stdout);
+        assert_eq!(o.json()["error"]["code"], "E_PLAN_INVALID");
+        assert_eq!(o.json()["error"]["details"]["reason"], "replayed");
+        assert_eq!(h.mem().state().revision, revision + 1);
+        assert_eq!(kinds(&h), ["chain_start", "approval", "commit", "refusal"]);
     }
 }
 
@@ -815,10 +830,47 @@ fn adr_limits() -> Vec<String> {
         .collect()
 }
 
+/// ADR-002 §1 block exactly as written: from after the heading's blank line
+/// to the end of the user-approval paragraph, LF line endings.
+fn adr_limits_block() -> String {
+    let adr = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/design/ADR-002-batch2.md"
+    ))
+    .expect("ADR-002")
+    .replace("\r\n", "\n");
+    let start = adr.find("## 1.").expect("§1");
+    let body = &adr[start..];
+    let body = &body[body.find("\n\n").unwrap() + 2..];
+    let end = body.find("\n## 2.").expect("end of §1");
+    body[..end].trim_end().to_owned()
+}
+
+#[test]
+fn limits_constant_is_the_adr_block_byte_for_byte() {
+    let block = adr_limits_block();
+    assert!(block.ends_with("明載。"), "{block}");
+    let h = Harness::v2("limits-block");
+    for topic in [&["help"][..], &["help", "agent"]] {
+        let o = h.run(topic);
+        let limits = o.json()["data"]["limits"].as_str().unwrap().to_owned();
+        assert_eq!(limits.trim_end(), block, "{topic:?}");
+    }
+    for skill in ["nasone-basics", "nasone-shares", "nasone-users-permissions"] {
+        let path = format!(
+            "{}/../../skills/{skill}/SKILL.md",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        assert!(text.contains(&block), "{skill} lacks the ADR §1 block");
+    }
+}
+
 #[test]
 fn limits_appear_verbatim_in_help() {
     let lines = adr_limits();
     assert_eq!(lines.len(), 6, "{lines:?}");
+    let approval = "使用者已核定（2026-12-07）：在上述限制下於第二批公開 `share.delete`，並在 ADR、`nas help`、skill 明載。";
     let mut h = Harness::v2("help");
     h.tty = true;
     for topic in [&["help"][..], &["help", "agent"], &["help", "share.delete"]] {
@@ -827,6 +879,7 @@ fn limits_appear_verbatim_in_help() {
         for l in &lines {
             assert!(o.stdout.contains(l.as_str()), "{topic:?} lacks {l}");
         }
+        assert!(o.stdout.contains(approval), "{topic:?} lacks approval note");
     }
     h.tty = false;
     let o = h.run(&["help"]);
@@ -834,6 +887,7 @@ fn limits_appear_verbatim_in_help() {
     for l in &lines {
         assert!(limits.contains(l.as_str()));
     }
+    assert!(limits.contains(approval));
     let o = h.run(&["help", "agent"]);
     assert_eq!(o.json()["data"]["view"], "agent");
     assert_eq!(

@@ -493,7 +493,6 @@ fn h5_another_profile_has_another_key_so_the_signature_fails() {
 }
 
 #[test]
-#[ignore = "needs C2-04 public registration (user.delete); M2-2"]
 fn h5_a_token_is_bound_to_its_capability() {
     let root = Root::v2("h5c", &["media"]);
     let tok = ready_token(&root.state(), "media");
