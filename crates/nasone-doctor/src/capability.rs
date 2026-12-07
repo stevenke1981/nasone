@@ -58,7 +58,7 @@ impl DoctorEnv {
 #[serde(deny_unknown_fields)]
 pub struct DoctorRunInput {
     /// Only run checks of this category (`env`, `config`, `state`, `backend`,
-    /// `registry`, `audit`, `token`, `clock`).
+    /// `registry`, `audit`, `token`, `clock`, `storage`, `share`, `job`).
     pub category: Option<String>,
     /// Only run this check id, e.g. `state.file`.
     pub check: Option<String>,
@@ -206,7 +206,7 @@ fn unavailable(dcx: &DoctorCtx<'_>, taken: Taken<ChainData>) -> NasError {
         Taken::NotHealthy(StateProbe::Healthy { .. }) => {
             NasError::internal("unreachable: healthy state")
         }
-        Taken::V1 => v1_migration_required(),
+        Taken::V1 | Taken::Older(_) => v1_migration_required(),
         Taken::NoSnapshot(e) | Taken::Failed(e) => e,
     }
 }
