@@ -295,7 +295,7 @@ fn h17_two_migrates_at_once_give_the_result_of_one() {
 }
 
 #[test]
-fn h17_migrate_racing_a_writer_is_ordered_by_the_one_lock() {
+fn h17_migrate_racing_a_candidate_writer_is_ordered_by_the_one_lock() {
     for round in 0..3 {
         let (root, legacy) = legacy_root(&Case {
             tag: "race",
@@ -350,6 +350,140 @@ fn h17_migrate_racing_a_writer_is_ordered_by_the_one_lock() {
             file.starts_with(&legacy) || wrote,
             "legacy bytes are a prefix unless the first-batch write came first"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// H17 with the FIRST-BATCH `nas` (main c653f3e) as the writer and the
+// candidate as the migrator. `cargo xtask accept` builds the former into a
+// cache outside the repository, passes it in `NASONE_ACC_B1_NAS`, runs these
+// with `--ignored` and deletes the cache.
+// ---------------------------------------------------------------------------
+
+const LATE: [&str; 5] = ["share", "create", "late", "--volume", "volume1"];
+
+fn keep_case(tag: &'static str) -> Case {
+    Case {
+        tag,
+        fixture: "media",
+        audit: Audit::Keep,
+        gaps: json!([]),
+    }
+}
+
+fn assert_b1_newer(r: &acc::Run) {
+    assert_eq!(r.err_code(), "E_STATE_VERSION", "{}", r.env);
+    assert_eq!(r.env["error"]["details"]["found"], json!(2), "{}", r.env);
+    assert_eq!(
+        r.env["error"]["details"]["supported"],
+        json!(1),
+        "{}",
+        r.env
+    );
+    assert_eq!(r.code, 8, "{}", r.env);
+}
+
+#[test]
+#[ignore = "needs the batch-1 nas (c653f3e): run by `cargo xtask accept`"]
+fn h17_batch1_writer_first_then_migrate_keeps_the_legacy_prefix() {
+    let (root, before) = legacy_root(&keep_case("b1a"));
+    let w = b1(&root.state(), &LATE);
+    assert_eq!(w.code, 0, "{}", w.env);
+    assert_eq!(
+        w.env["api_version"],
+        json!("nasone/v1-draft"),
+        "really batch 1"
+    );
+    let legacy = std::fs::read(root.audit()).unwrap();
+    assert!(legacy.len() > before.len() && legacy.starts_with(&before));
+    let revision = root.revision();
+    let m = nas(&root.state(), &["migrate"]);
+    assert_eq!(m.code, 0, "{}", m.env);
+    assert_migrated(&root, &legacy, revision, &json!([]));
+    assert!(root.share_names().contains(&"late".to_owned()));
+}
+
+#[test]
+#[ignore = "needs the batch-1 nas (c653f3e): run by `cargo xtask accept`"]
+fn h17_migrate_first_then_batch1_writer_and_reader_get_newer() {
+    let (root, legacy) = legacy_root(&keep_case("b1b"));
+    let revision = root.revision();
+    assert_eq!(nas(&root.state(), &["migrate"]).code, 0);
+    let snap = root.snapshot();
+    assert_b1_newer(&b1(&root.state(), &LATE));
+    assert_b1_newer(&b1(&root.state(), &["share", "list"]));
+    assert!(root.snapshot() == snap, "a refused v1 process wrote");
+    assert_migrated(&root, &legacy, revision, &json!([]));
+}
+
+#[test]
+#[ignore = "needs the batch-1 nas (c653f3e): run by `cargo xtask accept`"]
+fn h17_queued_batch1_writer_and_migrate_share_one_lock_and_never_complete_reversed() {
+    for round in 0..6 {
+        let (root, before) = legacy_root(&keep_case("b1q"));
+        let revision = root.revision();
+        let lock = root.hold_state_lock();
+        // Both wait on the test's hold of the real state.lock: if the
+        // first-batch binary used another lock it would finish and the
+        // helper would fail the test.
+        let (w, m) = if round % 2 == 0 {
+            let w = b1_spawn(&root.state(), &LATE);
+            (w, nas_spawn(&root.state(), &["migrate"]))
+        } else {
+            let m = nas_spawn(&root.state(), &["migrate"]);
+            (b1_spawn(&root.state(), &LATE), m)
+        };
+        let (mut kids, order) = if round % 2 == 0 {
+            (vec![w, m], [0, 1])
+        } else {
+            (vec![m, w], [1, 0])
+        };
+        lock.release_after_children_queue(&mut kids, std::time::Duration::from_millis(400));
+        let mut it = kids.into_iter();
+        let first = it.next().unwrap();
+        let second = it.next().unwrap();
+        let (w, m) = if order[0] == 0 {
+            (wait(first), nas_wait(second))
+        } else {
+            (wait(second), nas_wait(first))
+        };
+        let m = settled(&root, m, &["migrate"]);
+        assert_eq!(m.code, 0, "round {round}: {}", m.env);
+        let wrote = if w.code == 0 {
+            true
+        } else {
+            // Queued past its wait (retryable), or ordered after the
+            // migration: either way a later attempt is `newer`.
+            if w.err_code() != "E_BUSY" {
+                assert_b1_newer(&w);
+            } else {
+                assert_b1_newer(&b1(&root.state(), &LATE));
+            }
+            false
+        };
+        assert_eq!(
+            root.share_names().contains(&"late".to_owned()),
+            wrote,
+            "round {round}"
+        );
+        assert_eq!(root.schema(), 2);
+        let file = std::fs::read(root.audit()).unwrap();
+        assert!(file.starts_with(&before), "round {round}: legacy prefix");
+        if wrote {
+            // v1 committed first: its line sits in the legacy section,
+            // before chain_start, and its revision is the migrated one.
+            let lines = json_lines(&file);
+            let start = lines
+                .iter()
+                .position(|l| l["kind"] == json!("chain_start"))
+                .expect("chain_start");
+            assert_eq!(start, json_lines(&before).len() + 1, "round {round}");
+            assert_eq!(root.revision(), revision + 1);
+        } else {
+            assert_eq!(root.revision(), revision);
+        }
+        let v = verify_report(&verify(&root));
+        assert_eq!(v["status"], json!("complete"), "round {round}: {v}");
     }
 }
 

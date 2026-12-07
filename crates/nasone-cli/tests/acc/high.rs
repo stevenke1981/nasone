@@ -607,3 +607,50 @@ pub fn assert_untouched(root: &Root, before: &[(PathBuf, Option<Vec<u8>>)], what
         "{what} changed bytes under the root"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The batch-1 `nas` (H17's v1 writer)
+// ---------------------------------------------------------------------------
+
+/// `NASONE_ACC_B1_NAS`: the `nas` built from batch-1 `main` c653f3e. `cargo
+/// xtask accept` builds it into a cache outside the repository, hands it
+/// over and deletes the cache afterwards.
+pub const ENV_B1_NAS: &str = "NASONE_ACC_B1_NAS";
+
+pub fn b1_nas() -> PathBuf {
+    let p = std::env::var_os(ENV_B1_NAS)
+        .unwrap_or_else(|| panic!("{ENV_B1_NAS} is not set; run `cargo xtask accept`"));
+    let p = PathBuf::from(p);
+    assert!(
+        p.is_file(),
+        "{ENV_B1_NAS} names {} (not a file)",
+        p.display()
+    );
+    p
+}
+
+fn b1_command(state: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(b1_nas());
+    c.arg("--state-dir")
+        .arg(state)
+        .args(args)
+        .env_remove("NASONE_PROFILE")
+        .env_remove("NASONE_STATE_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    c
+}
+
+/// The batch-1 `nas` to completion.
+pub fn b1(state: &Path, args: &[&str]) -> Run {
+    run_of(b1_command(state, args).output().expect("spawn batch-1 nas"))
+}
+
+pub fn b1_spawn(state: &Path, args: &[&str]) -> Child {
+    b1_command(state, args).spawn().expect("spawn batch-1 nas")
+}
+
+pub fn wait(child: Child) -> Run {
+    run_of(child.wait_with_output().expect("wait"))
+}

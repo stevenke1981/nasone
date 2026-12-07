@@ -102,9 +102,16 @@ fn build(root: &Path, release: bool) -> Result<(PathBuf, PathBuf), String> {
 const SUITES: &[(&str, &str, &[&str])] = &[
     ("CLI acceptance (G1-G11)", "nasone-cli", &["acceptance"]),
     (
-        "CLI/MCP gates H1-H24 (M2-1)",
+        "M2-1 gates H1-H15, H17, H18, H20, H21 (real nas-mcp), H24",
         "nasone-cli",
-        &["h_tokens", "h_state", "h_audit", "h_compat", "h_terminal"],
+        &[
+            "h_tokens",
+            "h_state",
+            "h_audit",
+            "h_compat",
+            "h_terminal",
+            "h_elicit",
+        ],
     ),
     (
         "MCP stdio (G5, G9) and harness self-tests",
@@ -113,7 +120,71 @@ const SUITES: &[(&str, &str, &[&str])] = &[
     ),
 ];
 
+/// The first-batch commit whose `nas` is H17's v1 writer.
+const BATCH1_COMMIT: &str = "c653f3e";
+
+/// Builds the batch-1 `nas` from `BATCH1_COMMIT` in a cache outside the
+/// repository (`<temp>/nasone-accept-b1`). Returns the cache directory (the
+/// caller deletes it) and the executable.
+fn build_batch1(root: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let cache = std::env::temp_dir().join("nasone-accept-b1");
+    let _ = std::fs::remove_dir_all(&cache);
+    let src = cache.join("src");
+    std::fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {e}", cache.display()))?;
+    let tar = cache.join("src.tar");
+    let ok = |s: std::io::Result<std::process::ExitStatus>| s.map(|s| s.success()).unwrap_or(false);
+    if !ok(Command::new("git")
+        .current_dir(root)
+        .args(["archive", "--format=tar", "-o"])
+        .arg(&tar)
+        .arg(BATCH1_COMMIT)
+        .status())
+    {
+        return Err(format!("git archive {BATCH1_COMMIT} failed"));
+    }
+    if !ok(Command::new("tar")
+        .arg("-xf")
+        .arg(&tar)
+        .arg("-C")
+        .arg(&src)
+        .status())
+    {
+        return Err("tar -x of the batch-1 source failed".into());
+    }
+    let target = cache.join("target");
+    if !ok(cargo()
+        .current_dir(&src)
+        .args(["build", "--locked", "-p", "nasone-cli", "--bin", "nas"])
+        .arg("--target-dir")
+        .arg(&target)
+        .status())
+    {
+        return Err(format!("building batch-1 nas ({BATCH1_COMMIT}) failed"));
+    }
+    let exe = target
+        .join("debug")
+        .join(format!("nas{}", std::env::consts::EXE_SUFFIX));
+    if exe.is_file() {
+        Ok((cache, exe))
+    } else {
+        Err(format!("no batch-1 binary at {}", exe.display()))
+    }
+}
+
 pub fn run(root: &Path, opts: &Options) -> ExitCode {
+    let b1 = match build_batch1(root) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("xtask accept: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = run_with(root, opts, &b1.1);
+    let _ = std::fs::remove_dir_all(&b1.0);
+    code
+}
+
+fn run_with(root: &Path, opts: &Options, b1: &Path) -> ExitCode {
     let (nas, mcp) = match build(root, opts.release) {
         Ok(p) => p,
         Err(e) => {
@@ -134,6 +205,7 @@ pub fn run(root: &Path, opts: &Options) -> ExitCode {
     println!("approver = {}", approver.display());
     println!("nas      = {}", nas.display());
     println!("nas-mcp  = {}", mcp.display());
+    println!("batch-1  = {} ({BATCH1_COMMIT})", b1.display());
     let mut report = Vec::new();
     for (label, package, targets) in SUITES {
         let mut cmd = cargo();
@@ -150,7 +222,8 @@ pub fn run(root: &Path, opts: &Options) -> ExitCode {
         }
         cmd.env("NASONE_ACC_NAS", &nas)
             .env("NASONE_ACC_NAS_MCP", &mcp)
-            .env("NASONE_ACC_APPROVER", &approver);
+            .env("NASONE_ACC_APPROVER", &approver)
+            .env("NASONE_ACC_B1_NAS", b1);
         println!(
             "\n== {label}: cargo test -p {package} {}",
             targets.join(" ")
@@ -158,6 +231,21 @@ pub fn run(root: &Path, opts: &Options) -> ExitCode {
         let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
         report.push((*label, ok));
     }
+    // H17 with the first-batch binary as the writer (ignored elsewhere).
+    let mut cmd = cargo();
+    cmd.current_dir(root)
+        .args(["test", "--locked", "-p", "nasone-cli", "--test", "h_audit"]);
+    if opts.release {
+        cmd.arg("--release");
+    }
+    cmd.args(["--", "--ignored", "batch1"])
+        .env("NASONE_ACC_NAS", &nas)
+        .env("NASONE_ACC_NAS_MCP", &mcp)
+        .env("NASONE_ACC_APPROVER", &approver)
+        .env("NASONE_ACC_B1_NAS", b1);
+    println!("\n== H17 with the batch-1 nas as writer: --ignored batch1");
+    let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+    report.push(("H17 first-batch writer vs candidate migrate", ok));
     println!("\naccept report");
     for (label, ok) in &report {
         println!("  {}  {label}", if *ok { "PASS" } else { "FAIL" });
