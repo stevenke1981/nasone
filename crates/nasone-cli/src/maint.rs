@@ -653,7 +653,13 @@ fn reanchor_inner(
     let mut report: Option<VerifyReport> = None;
     backend.read_locked(&mut |view: &dyn View| {
         let head = view.audit_head()?.clone();
-        let bytes = view.audit_bytes()?;
+        // A missing audit file is verified as empty history (the anchor
+        // then reports the break); other read errors pass through.
+        let bytes = match view.audit_bytes() {
+            Ok(bytes) => bytes,
+            Err(e) if e.code == ErrorCode::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
         report = Some(audit::verify_chain(&bytes, &anchor_of(&head)));
         Ok(())
     })?;

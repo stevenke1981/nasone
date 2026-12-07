@@ -497,7 +497,9 @@ struct Issued {
 /// [`Backend::write_v2`] call: the backend re-reads state and classifies
 /// the audit tail under its exclusive lock, the invoker plans (and
 /// applies), and the backend seals the audit line and commits in the
-/// ADR-002 §6.2 order.
+/// ADR-002 §6.2 order. A commit with a non-empty plan also advances
+/// `time_floor` to `max(clock, time_floor)` and purges expired nonces and
+/// approvals in the same transaction (§4.4 step 8).
 ///
 /// **High-risk** (`destructive`/`admin`) capabilities run the whole verdict
 /// of ADR-002 §4.4 inside the exclusive lock of one `write_v2` call:
@@ -996,6 +998,10 @@ impl LocalInvoker {
     }
 
     /// Write-level commit: plan, apply and let the backend seal and commit.
+    ///
+    /// A non-empty plan also advances `time_floor` to the effective time and
+    /// purges expired records in the same transaction (ADR-002 §4.4 step 8);
+    /// an unchanged plan or any failure before the commit writes nothing.
     #[allow(clippy::too_many_arguments)]
     fn commit_write(
         &self,
@@ -1014,6 +1020,8 @@ impl LocalInvoker {
             .backend
             .write_v2(V2WriteAttempt::Commit(&mut |txn: &mut dyn Txn| {
                 invoked.set(true);
+                // Step 0: effective time, as on the high-risk path.
+                let now = self.effective_now(&*txn)?;
                 let plan = h.plan(&cx, &*txn, input)?;
                 output = Some(h.apply(&cx, txn, input)?);
                 if plan.steps.is_empty() {
@@ -1021,6 +1029,9 @@ impl LocalInvoker {
                     // revision, no audit line (staged changes discarded).
                     return Ok(V2WriteDecision::Unchanged);
                 }
+                // Step 8 (ADR-002 §4.4): the time floor and the purge of
+                // expired nonces and approvals commit with the change.
+                txn.advance_time_floor(now)?;
                 Ok(V2WriteDecision::Commit {
                     kind: CommitKind::Change,
                     audit: self.commit_record(cap, req, request_id, &profile.name, input, None),
