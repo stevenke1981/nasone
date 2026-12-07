@@ -1,4 +1,4 @@
-//! X2-01a, ADR-002 section 10 gate H21 (MCP elicitation), through the REAL
+//! X2-01a + X2-01b, ADR-002 section 10 gate H21 (MCP elicitation), through the REAL
 //! `nas-mcp` binary over stdio: the client declares the `elicitation`
 //! capability, completes `initialize`, redeems a high-risk token and answers
 //! the server's `elicitation/create` request with accept or decline. (The
@@ -15,7 +15,7 @@ mod acc;
 use std::time::{Duration, Instant};
 
 use acc::high::*;
-use acc::{McpProc, Root, mcp_exe};
+use acc::{McpProc, Root, mcp_exe, nas};
 use serde_json::{Value, json};
 
 const CAP: &str = "share.delete";
@@ -33,6 +33,12 @@ fn warm_up() {
 /// A real `nas-mcp --approval elicitation` that has completed `initialize`
 /// with the given client capabilities.
 fn start(root: &Root, caps: Value) -> McpProc {
+    start_at(root, caps, "destructive")
+}
+
+/// Same with the process risk ceiling `ceiling` (`admin` for the admin
+/// capabilities).
+fn start_at(root: &Root, caps: Value, ceiling: &str) -> McpProc {
     warm_up();
     let state = root.state();
     let mut p = McpProc::spawn(
@@ -43,7 +49,7 @@ fn start(root: &Root, caps: Value) -> McpProc {
             "--state-dir",
             state.to_str().expect("utf-8"),
             "--max-risk",
-            "destructive",
+            ceiling,
             "--approval",
             "elicitation",
         ],
@@ -247,5 +253,412 @@ fn h21_a_client_that_did_not_declare_elicitation_is_never_asked() {
     assert!(root.share_names().contains(&"media".to_owned()));
     // No elicitation/create frame at all: not before the reply (consumed
     // while waiting for it), not after.
+    finish_expecting_prompts(p, 0);
+}
+
+// ===========================================================================
+// X2-01b: the rest of H21 against the real binary
+//
+// H21: "elicitation: accept, decline, cancel, timeout, disconnect, no
+// capability declared, a policy change during the wait, expiry" -> "only an
+// accept that survives the re-verification executes".
+//
+// "Expiry during the wait" cannot be reached with an accept in the real
+// binary: the server waits at most the token's remaining whole seconds, so
+// the wait ends (timeout, `approval_pending`) at or before the token expires
+// and a late accept is dropped. The in-process case (a fake clock moving past
+// `exp` during the wait, then an accept refused as `expired`) is
+// `nasone-mcp/tests/l204_high_risk.rs`; here the real-time path is the
+// timeout test below, followed by redeeming the now-expired token.
+// ===========================================================================
+
+use acc::ident::{effective, entries, perm};
+
+const TTL5: &str = "[profiles.default]\nmax_risk = \"admin\"\ntoken_ttl_secs = 5\n";
+
+/// The response to request `id`, waiting up to 60 s (the wait is for an
+/// observable event, never a tuned delay).
+fn response(p: &mut McpProc, id: u64) -> Value {
+    let end = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < end {
+        if let Some(v) = p.recv(Duration::from_millis(200))
+            && v.get("id") == Some(&json!(id))
+            && v.get("method").is_none()
+        {
+            return v;
+        }
+    }
+    panic!("no response to request {id} within 60 s");
+}
+
+fn answer(p: &mut McpProc, req: &Value, action: &str) {
+    p.send_raw(
+        &json!({"jsonrpc": "2.0", "id": req["id"], "result": {"action": action}}).to_string(),
+    );
+}
+
+fn tok_exp_ms(tok: &str) -> u128 {
+    u128::from(payload_of(tok)["exp"].as_u64().expect("exp")) * 1000
+}
+
+fn call_tool_start(p: &mut McpProc, id: u64, tool: &str, args: Value) {
+    p.send_raw(
+        &json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": tool, "arguments": args}})
+        .to_string(),
+    );
+}
+
+#[test]
+fn h21_timeout_approves_nothing_a_late_accept_is_dropped_and_the_token_then_expires() {
+    let root = Root::v2("h21t", &["media"]);
+    root.config(TTL5);
+    let mut p = start(&root, json!({"elicitation": {}}));
+    let tok = issue(&mut p);
+    let before = root.files();
+    call_start(&mut p, CALL, json!({"name": "media", "confirm_token": tok}));
+    let req = wait_request(&mut p, "elicitation/create");
+    // No answer: the wait ends by itself, at the latest when the token
+    // would expire.
+    let reply = response(&mut p, CALL);
+    let env = acc::envelope(&reply);
+    assert_refused(&env, "E_CONFIRMATION_REQUIRED", "approval_pending");
+    assert_eq!(
+        env["error"]["details"]["elicitation"],
+        json!("timeout"),
+        "{env}"
+    );
+    assert_one_refusal(
+        &before,
+        &root.files(),
+        CAP,
+        "E_CONFIRMATION_REQUIRED",
+        "approval_pending",
+        &tok,
+    );
+    assert!(root.share_names().contains(&"media".to_owned()));
+    assert_eq!(
+        root.state_doc()["approvals"].as_array().map(Vec::len),
+        Some(0)
+    );
+
+    // The accept that arrives after the wait ended is not a request any
+    // more: it approves nothing and nothing breaks.
+    answer(&mut p, &req, "accept");
+    let after_late = root.files();
+    let list = p.request("tools/list", json!({}));
+    assert!(list["result"]["tools"].is_array(), "{list}");
+    assert_eq!(root.files(), after_late, "a dropped answer wrote");
+    assert!(root.share_names().contains(&"media".to_owned()));
+
+    // Once the clock has passed the token's expiry the same token is
+    // `expired`, without a new prompt.
+    sleep_until_unix_ms(tok_exp_ms(&tok) + 300);
+    let before = root.files();
+    let r = p.call_tool(
+        "nas_share_delete",
+        json!({"name": "media", "confirm_token": tok}),
+    );
+    assert_refused(&acc::envelope(&r), "E_PLAN_STALE", "expired");
+    assert_one_refusal(&before, &root.files(), CAP, "E_PLAN_STALE", "expired", &tok);
+    assert!(root.share_names().contains(&"media".to_owned()));
+    finish_expecting_prompts(p, 1);
+}
+
+#[test]
+fn h21_disconnect_while_the_prompt_is_open_executes_nothing() {
+    let root = Root::v2("h21d", &["media"]);
+    let mut p = start(&root, json!({"elicitation": {}}));
+    let tok = issue(&mut p);
+    let before = root.files();
+    call_start(&mut p, CALL, json!({"name": "media", "confirm_token": tok}));
+    let _ = wait_request(&mut p, "elicitation/create");
+    // The client goes away without answering (stdin closes).
+    let status = p.close_and_wait_exit();
+    assert!(status.success(), "nas-mcp exit status {status:?}");
+    assert_eq!(prompts_seen(&p).len(), 1, "exactly the one prompt");
+    // Nothing ran, nothing was approved.
+    assert!(root.share_names().contains(&"media".to_owned()));
+    assert_eq!(
+        root.state_doc()["approvals"].as_array().map(Vec::len),
+        Some(0)
+    );
+    let after = root.files();
+    assert_eq!(
+        after.state, before.state,
+        "a disconnect committed something"
+    );
+    // The refusal is audited like any other `approval_pending` (4.5(c), 6.4):
+    // zero or one line, never a commit or an approval.
+    let added = json_lines(&after.appended_since(&before));
+    assert!(added.len() <= 1, "{added:?}");
+    for l in &added {
+        assert_eq!(l["kind"], json!("refusal"), "{l}");
+        assert_eq!(l["reason"], json!("approval_pending"), "{l}");
+    }
+}
+
+#[test]
+fn h21_an_error_answer_approves_nothing() {
+    let root = Root::v2("h21e", &["media"]);
+    let mut p = start(&root, json!({"elicitation": {}}));
+    let tok = issue(&mut p);
+    let before = root.files();
+    call_start(&mut p, CALL, json!({"name": "media", "confirm_token": tok}));
+    let req = wait_request(&mut p, "elicitation/create");
+    p.send_raw(
+        &json!({"jsonrpc": "2.0", "id": req["id"],
+                "error": {"code": -32603, "message": "client broke"}})
+        .to_string(),
+    );
+    let env = finish(&mut p, CALL);
+    assert_refused(&env, "E_CONFIRMATION_REQUIRED", "approval_pending");
+    assert_eq!(
+        env["error"]["details"]["elicitation"],
+        json!("failed"),
+        "{env}"
+    );
+    assert_one_refusal(
+        &before,
+        &root.files(),
+        CAP,
+        "E_CONFIRMATION_REQUIRED",
+        "approval_pending",
+        &tok,
+    );
+    assert!(root.share_names().contains(&"media".to_owned()));
+    finish_expecting_prompts(p, 1);
+}
+
+/// Opens the prompt for `media`'s delete, runs `during` while it is open and
+/// accepts afterwards; returns the final envelope.
+fn accept_after(p: &mut McpProc, tok: &str, during: impl FnOnce()) -> Value {
+    call_start(p, CALL, json!({"name": "media", "confirm_token": tok}));
+    let req = wait_request(p, "elicitation/create");
+    during();
+    answer(p, &req, "accept");
+    finish(p, CALL)
+}
+
+#[test]
+fn h21_a_policy_change_during_the_wait_is_refused_after_the_accept() {
+    // (1) the profile no longer allows the risk.
+    let root = Root::v2("h21p1", &["media"]);
+    let mut p = start(&root, json!({"elicitation": {}}));
+    let tok = issue(&mut p);
+    let before = root.files();
+    let env = accept_after(&mut p, &tok, || {
+        root.config("[profiles.default]\nmax_risk = \"write\"\n");
+    });
+    assert_eq!(env["ok"], json!(false), "{env}");
+    assert_eq!(env["error"]["code"], json!("E_PERMISSION_DENIED"), "{env}");
+    assert_eq!(
+        env["error"]["details"]["rule"],
+        json!("profile.max_risk"),
+        "{env}"
+    );
+    assert_one_refusal(
+        &before,
+        &root.files(),
+        CAP,
+        "E_PERMISSION_DENIED",
+        "profile.max_risk",
+        &tok,
+    );
+    assert!(root.share_names().contains(&"media".to_owned()));
+    finish_expecting_prompts(p, 1);
+
+    // (2) the policy changed but still allows it (an unrelated deny): the
+    // token was issued under the old policy.
+    let root = Root::v2("h21p2", &["media"]);
+    let mut p = start(&root, json!({"elicitation": {}}));
+    let tok = issue(&mut p);
+    let before = root.files();
+    let env = accept_after(&mut p, &tok, || {
+        root.config(&format!("{ADMIN}deny = [\"share.update\"]\n"));
+    });
+    assert_refused(&env, "E_PLAN_STALE", "policy_changed");
+    assert_one_refusal(
+        &before,
+        &root.files(),
+        CAP,
+        "E_PLAN_STALE",
+        "policy_changed",
+        &tok,
+    );
+    assert!(root.share_names().contains(&"media".to_owned()));
+    finish_expecting_prompts(p, 1);
+
+    // (3) the policy forbids exactly this capability.
+    let root = Root::v2("h21p3", &["media"]);
+    let mut p = start(&root, json!({"elicitation": {}}));
+    let tok = issue(&mut p);
+    let before = root.files();
+    let env = accept_after(&mut p, &tok, || {
+        root.config(&format!("{ADMIN}deny = [\"share.delete\"]\n"));
+    });
+    assert_eq!(env["error"]["code"], json!("E_PERMISSION_DENIED"), "{env}");
+    assert_eq!(
+        env["error"]["details"]["rule"],
+        json!("profile.deny"),
+        "{env}"
+    );
+    assert_one_refusal(
+        &before,
+        &root.files(),
+        CAP,
+        "E_PERMISSION_DENIED",
+        "profile.deny",
+        &tok,
+    );
+    assert!(root.share_names().contains(&"media".to_owned()));
+    finish_expecting_prompts(p, 1);
+}
+
+#[test]
+fn h21_a_state_change_during_the_wait_is_refused_after_the_accept() {
+    let root = Root::v2("h21s", &["media"]);
+    let mut p = start(&root, json!({"elicitation": {}}));
+    let tok = issue(&mut p);
+    let before = root.files();
+    let env = accept_after(&mut p, &tok, || {
+        // The real `nas` takes the lock the waiting server does not hold.
+        let u = nas(
+            &root.state(),
+            &[
+                "share",
+                "update",
+                "media",
+                "--description",
+                "changed during the wait",
+            ],
+        );
+        assert_eq!(u.code, 0, "{}", u.env);
+    });
+    assert_refused(&env, "E_PLAN_STALE", "state_changed");
+    // (The update committed one revision; the refusal is the only line the
+    // delete added.)
+    let after = root.files();
+    let added = json_lines(&after.appended_since(&before));
+    let kinds: Vec<_> = added
+        .iter()
+        .map(|l| l["kind"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(kinds, ["commit", "refusal"], "{added:?}");
+    assert!(root.share_names().contains(&"media".to_owned()));
+    finish_expecting_prompts(p, 1);
+}
+
+#[test]
+fn h21_an_admin_capability_is_approved_by_elicitation_too() {
+    let root = Root::people("h21a");
+    let st = root.state();
+    let mut p = start_at(&root, json!({"elicitation": {}}), "admin");
+    let args =
+        json!({"name": "media", "principal_kind": "user", "principal": "alice", "access": "rw"});
+    let tool = "nas_share_permission_set";
+    let tok = {
+        let mut a = args.clone();
+        a["dry_run"] = json!(true);
+        token_of(&acc::envelope(&p.call_tool(tool, a)))
+    };
+
+    // Decline: nothing changes.
+    let before = root.files();
+    let mut a = args.clone();
+    a["confirm_token"] = json!(tok);
+    call_tool_start(&mut p, CALL, tool, a.clone());
+    let req = wait_request(&mut p, "elicitation/create");
+    let msg = req["params"]["message"].as_str().expect("message");
+    for needle in [
+        "admin",
+        "share.permission.set",
+        "permission media/user/alice",
+        "profile `default`",
+    ] {
+        assert!(msg.contains(needle), "prompt lacks {needle:?}: {msg}");
+    }
+    assert!(!msg.contains(&tok), "the token is never shown");
+    answer(&mut p, &req, "decline");
+    let env = finish(&mut p, CALL);
+    assert_refused(&env, "E_CONFIRMATION_REQUIRED", "approval_pending");
+    assert_one_refusal(
+        &before,
+        &root.files(),
+        "share.permission.set",
+        "E_CONFIRMATION_REQUIRED",
+        "approval_pending",
+        &tok,
+    );
+    assert_eq!(entries(&st, "media"), vec![]);
+
+    // Accept (a new redeem of the same, still unspent token): it runs.
+    call_tool_start(&mut p, CALL + 1, tool, a);
+    let req = wait_request(&mut p, "elicitation/create");
+    answer(&mut p, &req, "accept");
+    let env = finish(&mut p, CALL + 1);
+    assert_eq!(env["ok"], json!(true), "{env}");
+    assert_eq!(effective(&st, "media", "alice")["access"], json!("rw"));
+    let _ = perm; // (the CLI builder is used by the other gates)
+    let commit = root.audit_lines().pop().expect("commit");
+    assert_eq!(commit["kind"], json!("commit"), "{commit}");
+    assert_eq!(commit["risk"], json!("admin"), "{commit}");
+    assert_eq!(
+        commit["approval"]["source"],
+        json!("elicitation"),
+        "{commit}"
+    );
+    assert_eq!(commit["approval"]["by"], json!("acc-elicit"), "{commit}");
+    finish_expecting_prompts(p, 2);
+
+    // user.delete (destructive) and group.delete (admin) are asked as well.
+    let mut p = start_at(&root, json!({"elicitation": {}}), "admin");
+    for (tool, name) in [("nas_user_delete", "bob"), ("nas_group_delete", "blocked")] {
+        let tok = {
+            let r = p.call_tool(tool, json!({"name": name, "dry_run": true}));
+            token_of(&acc::envelope(&r))
+        };
+        call_tool_start(
+            &mut p,
+            CALL,
+            tool,
+            json!({"name": name, "confirm_token": tok}),
+        );
+        let req = wait_request(&mut p, "elicitation/create");
+        assert!(
+            req["params"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Data loss: certain"),
+            "{req}"
+        );
+        answer(&mut p, &req, "accept");
+        let env = finish(&mut p, CALL);
+        assert_eq!(env["ok"], json!(true), "{tool}: {env}");
+    }
+    assert_eq!(nas(&st, &["user", "get", "bob"]).code, 3);
+    assert_eq!(nas(&st, &["group", "get", "blocked"]).code, 3);
+    finish_expecting_prompts(p, 2);
+}
+
+#[test]
+fn h21_the_secret_capability_is_never_offered_for_elicitation() {
+    // user.password.set has no MCP face at all, so no prompt can carry or
+    // approve it.
+    let root = Root::people("h21sec");
+    let mut p = start_at(&root, json!({"elicitation": {}}), "admin");
+    let before = root.snapshot();
+    let r = p.call_tool(
+        "nas_user_password_set",
+        json!({"name": "alice", "password": "x", "confirm_token": "nt1.a.b"}),
+    );
+    let env = acc::envelope(&r);
+    assert_eq!(env["error"]["code"], json!("E_PERMISSION_DENIED"), "{env}");
+    assert_eq!(
+        env["error"]["details"]["reason"],
+        json!("secret_input_not_allowed_via_mcp"),
+        "{env}"
+    );
+    assert!(root.snapshot() == before);
     finish_expecting_prompts(p, 0);
 }
