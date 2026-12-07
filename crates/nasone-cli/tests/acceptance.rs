@@ -547,7 +547,7 @@ fn g8_corrupt_state_json() {
 fn g8_newer_schema_version() {
     g8_run(
         "g8n",
-        br#"{"schema_version":2,"revision":0,"volumes":[],"shares":[],"future":true}"#,
+        br#"{"schema_version":3,"revision":0,"volumes":[],"shares":[],"future":true}"#,
         "E_STATE_VERSION",
         8,
     );

@@ -21,7 +21,13 @@ use nasone_core::registry::Registry;
 pub const BACKEND_INFO: BackendInfo = BackendInfo {
     kind: "mock",
     simulated: true,
-    supported: &["system.info", "share.list", "share.create", "doctor.run"],
+    supported: &[
+        "system.info",
+        "share.list",
+        "share.create",
+        "doctor.run",
+        "audit.verify",
+    ],
 };
 
 /// Runtime context for building the invoker's registry.
@@ -158,9 +164,8 @@ fn pending(entry: &str, task: &str) -> WriteError {
 }
 
 impl Maintenance for BackendMaintenance {
-    fn init_v2(&self, _seed: &str) -> Result<Revision, WriteError> {
-        // Becomes `self.0.init_v2(seed)` when C2-01 lands on main.
-        Err(pending("Backend::init_v2", "C2-01"))
+    fn init_v2(&self, seed: &str) -> Result<Revision, WriteError> {
+        self.0.init_v2(seed)
     }
 
     fn migrate(&self) -> Result<Revision, WriteError> {
@@ -168,8 +173,7 @@ impl Maintenance for BackendMaintenance {
     }
 
     fn rotate_key(&self) -> Result<Revision, WriteError> {
-        // Becomes `self.0.rotate_key()` when C2-01 lands on main.
-        Err(pending("Backend::rotate_key", "C2-01"))
+        self.0.rotate_key()
     }
 
     fn repair_audit(&self) -> Result<RepairOutcome, WriteError> {
@@ -178,6 +182,36 @@ impl Maintenance for BackendMaintenance {
 
     fn reanchor_audit(&self) -> Result<ReanchorOutcome, WriteError> {
         Err(pending("Backend::reanchor_audit", "C2-02"))
+    }
+}
+
+/// The mock's maintenance entry points, except that `nas init` keeps
+/// creating a v1 profile for now: on a v2 profile the mock cannot run any
+/// write yet (`share.create` answers `E_STATE_VERSION` newer until the
+/// C2-02 commit path and the C2-03 v2 handlers are wired), so a v2 `init`
+/// would leave the profile unwritable. `init_v2` answers `E_UNSUPPORTED`
+/// and `nas init` falls back to the first-batch initializer; `nas migrate`
+/// upgrades the profile. Remove this wrapper when v2 writes work.
+struct MockMaintenance(BackendMaintenance);
+
+impl Maintenance for MockMaintenance {
+    fn init_v2(&self, _seed: &str) -> Result<Revision, WriteError> {
+        Err(pending(
+            "v2 init through `nas init`",
+            "C2-02 write_v2 and C2-03 v2 share writes on the mock",
+        ))
+    }
+    fn migrate(&self) -> Result<Revision, WriteError> {
+        self.0.migrate()
+    }
+    fn rotate_key(&self) -> Result<Revision, WriteError> {
+        self.0.rotate_key()
+    }
+    fn repair_audit(&self) -> Result<RepairOutcome, WriteError> {
+        self.0.repair_audit()
+    }
+    fn reanchor_audit(&self) -> Result<ReanchorOutcome, WriteError> {
+        self.0.reanchor_audit()
     }
 }
 
@@ -209,6 +243,21 @@ impl Compose for Production {
 
     fn backend(&self, state_dir: &Path, profile: &str) -> Result<Arc<dyn Backend>, NasError> {
         open_backend(state_dir, profile)
+    }
+
+    /// The mock opened for one maintenance command, carrying its envelope
+    /// request ID and CLI actor into the audit line it writes (C2-01).
+    fn maintenance(
+        &self,
+        state_dir: &Path,
+        profile: &str,
+        request: &MaintenanceRequest,
+    ) -> Result<Box<dyn Maintenance>, NasError> {
+        let backend = MockBackend::new(state_dir, profile)?
+            .with_maintenance_request(request.request_id.clone(), request.actor.clone());
+        Ok(Box::new(MockMaintenance(BackendMaintenance(Arc::new(
+            backend,
+        )))))
     }
 }
 

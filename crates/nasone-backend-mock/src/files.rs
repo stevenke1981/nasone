@@ -11,9 +11,16 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Prefix};
 
 use nasone_core::error::NasError;
+use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::state::State;
+mod key;
+#[cfg(test)]
+pub(crate) mod test_support;
+mod v2;
+
+pub(crate) use key::read_token_key;
+pub(crate) use v2::{init_v2, migrate_v2, rotate_key};
 
 const LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 const LOCK_POLL: Duration = Duration::from_millis(10);
@@ -118,9 +125,21 @@ pub(crate) fn open_lock(path: &Path, create: bool) -> Result<Option<File>, NasEr
 }
 
 pub(crate) fn wait_for_lock(file: &File, path: &Path) -> Result<(), NasError> {
+    wait_for(file, path, File::try_lock)
+}
+
+pub(crate) fn wait_for_shared_lock(file: &File, path: &Path) -> Result<(), NasError> {
+    wait_for(file, path, File::try_lock_shared)
+}
+
+fn wait_for(
+    file: &File,
+    path: &Path,
+    acquire: fn(&File) -> Result<(), TryLockError>,
+) -> Result<(), NasError> {
     let start = Instant::now();
     loop {
-        match file.try_lock() {
+        match acquire(file) {
             Ok(()) => return Ok(()),
             Err(TryLockError::WouldBlock) => {
                 let remaining = LOCK_TIMEOUT.saturating_sub(start.elapsed());
@@ -139,7 +158,7 @@ pub(crate) fn wait_for_lock(file: &File, path: &Path) -> Result<(), NasError> {
     }
 }
 
-pub(crate) fn persist_state(path: &Path, state: &State) -> Result<(), NasError> {
+pub(crate) fn persist_state(path: &Path, state: &impl Serialize) -> Result<(), NasError> {
     let (temporary, mut file) = create_temp(path)?;
     let staged = (|| {
         let mut writer = BufWriter::new(&mut file);
@@ -180,11 +199,40 @@ pub(crate) fn append_audit(path: &Path, entry: Map<String, Value>) -> Result<(),
                 line.insert(0, b'\n');
             }
         }
-        file.write_all(&line)?;
-        file.flush()?;
-        file.sync_all()
+        append_and_sync(&mut file, &line)
     })();
     result.map_err(|error| io_error("append the audit entry", path, &error))
+}
+
+/// Reads the audit bytes exactly as stored. A missing file is distinct from
+/// an empty file so callers can apply the operation's creation rules.
+pub(crate) fn read_audit_bytes(path: &Path) -> Result<Option<Vec<u8>>, NasError> {
+    let Some(mut file) = open_regular(path, File::options().read(true), false)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| io_error("read the audit file", path, &error))?;
+    Ok(Some(bytes))
+}
+
+/// Appends sealed bytes under the caller's existing profile lock. Byte
+/// framing, including any needed separator LF, belongs to the audit anchor.
+pub(crate) fn append_audit_bytes(path: &Path, bytes: &[u8], create: bool) -> Result<(), NasError> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let mut file = open_regular(path, File::options().append(true), create)?.ok_or_else(|| {
+        NasError::backend(format!("Audit file is missing at {}.", path.display()))
+    })?;
+    append_and_sync(&mut file, bytes)
+        .map_err(|error| io_error("append the audit bytes", path, &error))
+}
+
+fn append_and_sync(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.sync_all()
 }
 
 fn create_temp(path: &Path) -> Result<(PathBuf, File), NasError> {

@@ -186,6 +186,9 @@ pub(crate) struct Session<'r, 'a> {
     pub started: Instant,
     pub profile_name: String,
     pub globals: Globals,
+    /// The run's request ID: one per `nas` invocation, shared by its
+    /// envelope and any audit line written for it.
+    request_id: String,
 }
 
 impl<'r, 'a> Session<'r, 'a> {
@@ -199,15 +202,12 @@ impl<'r, 'a> Session<'r, 'a> {
             started: Instant::now(),
             profile_name,
             globals: Globals::default(),
+            request_id: new_request_id(),
         }
     }
 
     pub fn request_id(&self) -> String {
-        let ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        format!("cli-{ms:x}-{:x}", std::process::id())
+        self.request_id.clone()
     }
 
     pub fn meta(&self, revision: Option<u64>) -> Meta {
@@ -665,6 +665,22 @@ fn suggest(flag: &str, allowed: &[String]) -> Option<String> {
 fn first_line(rendered: &str) -> String {
     let line = rendered.lines().next().unwrap_or("usage error").trim();
     line.strip_prefix("error: ").unwrap_or(line).to_owned()
+}
+
+/// `cli-<ms>-<pid>[-<n>]`: unique per run, also for several runs in one
+/// process (tests).
+fn new_request_id() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if n == 0 {
+        format!("cli-{ms:x}-{:x}", std::process::id())
+    } else {
+        format!("cli-{ms:x}-{:x}-{n:x}", std::process::id())
+    }
 }
 
 fn non_empty(v: Option<OsString>) -> Option<OsString> {
