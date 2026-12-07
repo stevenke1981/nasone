@@ -703,6 +703,27 @@ fn reanchor_reports_the_break_it_wrote_and_labels_the_preview() {
 }
 
 #[test]
+fn reanchor_never_claims_a_break_it_could_not_read_back() {
+    // The (fake) backend commits but its `reanchor` line cannot be read
+    // back: `break` is null and `break_read_error` says why.
+    let h = Harness::v2("reanchor-unread").interactive(&["default"]);
+    h.mem().edit_audit(|a, _| {
+        let pos = a.iter().position(|b| *b == b'"').unwrap();
+        a[pos + 1] ^= 1;
+    });
+    let o = h.run(&["audit", "reanchor"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let out = &o.stdout;
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("break ") && l.trim_end().ends_with('-')),
+        "{out}"
+    );
+    assert!(out.contains("break_read_error:"), "{out}");
+    assert!(out.contains("preview_break:"), "{out}");
+}
+
+#[test]
 fn reanchor_verifies_a_missing_audit_file_as_empty() {
     let h = Harness::v2("reanchor-missing");
     // One commit after the genesis line, so the anchor cannot be replayed

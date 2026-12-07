@@ -700,8 +700,12 @@ fn reanchor_inner(
         .reanchor_audit()
         .map_err(|e| write_error(e, request_id, "run `nas audit verify`"))?;
     // The backend re-verifies under its lock, so the break it records can
-    // differ from the one shown before the confirmation: `break` is the one
-    // in the written `reanchor` line, `preview_break` the one confirmed.
+    // differ from the one shown before the confirmation. `break` is the one
+    // in the written `reanchor` line, read back under the shared state lock;
+    // `preview_break` is the one the person confirmed. `AuditReanchor` only
+    // carries the new `seq`, so the read-back is the only source of the
+    // recorded break. If it fails after the commit, `break` is null and
+    // `break_read_error` says why: never a break that was not read.
     let mut data = vec![
         ("profile", Json::from(profile.as_str())),
         ("reanchored", Json::from(true)),
@@ -711,17 +715,24 @@ fn reanchor_inner(
             serde_json::to_value(brk).unwrap_or(Value::Null),
         ),
     ];
-    if let Some(written) = written_break(&*backend, outcome.seq) {
-        data.push(("break", written));
+    match written_break(&*backend, outcome.seq) {
+        Ok(written) => data.push(("break", written)),
+        Err(e) => {
+            data.push(("break", Value::Null));
+            data.push((
+                "break_read_error",
+                serde_json::to_value(&e).unwrap_or(Value::Null),
+            ));
+        }
     }
     Ok(obj(data))
 }
 
 /// The `break` field of the `reanchor` line with sequence `seq`, read back
-/// from the audit log; `None` if it cannot be read.
-fn written_break(backend: &dyn Backend, seq: u64) -> Option<Json> {
+/// from the audit log under the shared state lock (`read_locked`).
+fn written_break(backend: &dyn Backend, seq: u64) -> Result<Json, NasError> {
     let mut found = None;
-    let _ = backend.read(&mut |view: &dyn View| {
+    backend.read_locked(&mut |view: &dyn View| {
         let bytes = view.audit_bytes()?;
         found = bytes
             .split(|b| *b == b'\n')
@@ -733,8 +744,12 @@ fn written_break(backend: &dyn Backend, seq: u64) -> Option<Json> {
             })
             .and_then(|line| line.get("break").cloned());
         Ok(())
-    });
-    found
+    })?;
+    found.ok_or_else(|| {
+        NasError::internal(format!(
+            "the audit log has no `reanchor` line with seq {seq} and a `break`"
+        ))
+    })
 }
 
 // ---------------------------------------------------------------------------

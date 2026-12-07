@@ -122,9 +122,22 @@ fn serialize(state: &V2State) -> Vec<u8> {
 
 /// A locked snapshot: view and transaction.
 pub struct Snap<'a> {
+    /// Taken under the state lock (`read_locked`, `write_v2`). Like the
+    /// real mock, audit and key observations need it (`read` is unlocked).
+    locked: bool,
     st: V2State,
     audit: &'a [u8],
     key: KeyFile,
+}
+
+impl Snap<'_> {
+    fn require_lock(&self) -> Result<(), NasError> {
+        if self.locked {
+            Ok(())
+        } else {
+            Err(NasError::precondition("A locked v2 snapshot is required."))
+        }
+    }
 }
 
 impl View for Snap<'_> {
@@ -158,6 +171,7 @@ impl View for Snap<'_> {
         Ok(&self.st.audit_head)
     }
     fn audit_tail_status(&self) -> Result<AuditTailStatus, NasError> {
+        self.require_lock()?;
         Ok(
             match audit::classify_tail(self.audit, &to_anchor(&self.st.audit_head)).status {
                 TailStatus::Valid => AuditTailStatus::Valid,
@@ -171,6 +185,7 @@ impl View for Snap<'_> {
         Ok(None)
     }
     fn audit_bytes(&self) -> Result<Vec<u8>, NasError> {
+        self.require_lock()?;
         Ok(self.audit.to_vec())
     }
     fn time_floor(&self) -> Result<u64, NasError> {
@@ -180,6 +195,7 @@ impl View for Snap<'_> {
         Ok(self.st.key_generation)
     }
     fn token_key(&self) -> Result<TokenKey, NasError> {
+        self.require_lock()?;
         match &self.key {
             KeyFile::Ok(k) if k.generation() == self.st.key_generation => Ok(k.clone()),
             KeyFile::Ok(_) => Err(NasError::precondition("generation mismatch")
@@ -446,6 +462,7 @@ impl Backend for MemV2 {
     fn read(&self, f: &mut dyn FnMut(&dyn View) -> Result<(), NasError>) -> Result<(), NasError> {
         let d = lock(&self.disk);
         let snap = Snap {
+            locked: false,
             st: d.state.clone(),
             audit: &d.audit,
             key: d.key.clone(),
@@ -468,6 +485,7 @@ impl Backend for MemV2 {
             hook();
         }
         let snap = Snap {
+            locked: true,
             st: d.state.clone(),
             audit: &d.audit,
             key: d.key.clone(),
@@ -486,6 +504,7 @@ impl Backend for MemV2 {
             V2WriteAttempt::DryRun(f) => {
                 self.callbacks.fetch_add(1, Ordering::SeqCst);
                 let snap = Snap {
+                    locked: true,
                     st: d.state.clone(),
                     audit: &d.audit,
                     key: d.key.clone(),
@@ -499,6 +518,7 @@ impl Backend for MemV2 {
                 }
                 self.callbacks.fetch_add(1, Ordering::SeqCst);
                 let mut snap = Snap {
+                    locked: true,
                     st: d.state.clone(),
                     audit: &d.audit,
                     key: d.key.clone(),
