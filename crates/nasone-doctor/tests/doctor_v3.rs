@@ -1,5 +1,5 @@
 //! L3-04: the six ADR-003 §9 rows on in-memory v3 fixtures (real-binary
-//! cases that need the v3 mock are `#[ignore = "needs C3-01"]`).
+//! cases are in `crates/nasone-cli/tests/m31.rs`).
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -561,22 +561,7 @@ fn missing_lock_file_skips_and_creates_nothing() {
     );
 }
 
-#[test]
-#[ignore = "needs C3-01"]
-fn real_binary_home_4bay_v3_all_six_ok() {}
-
-#[test]
-#[ignore = "needs C3-01"]
-fn real_binary_home_4bay_degraded_exit_21_and_repair_dry_run() {}
-
-#[test]
-#[ignore = "needs C3-01"]
-fn real_binary_due_unsettled_doctor_never_writes_bytes_unchanged() {}
-
-#[test]
-#[ignore = "needs C3-01"]
-fn real_binary_corrupt_fixture_six_rows_skip() {}
-
-#[test]
-#[ignore = "needs C3-01"]
-fn real_binary_v2_profile_six_rows_skip_with_migrate_hint() {}
+// The real-binary cases (J13/J14 on `home-4bay`, `home-4bay-degraded`, a
+// due unsettled Job, corrupt fixtures and a v2 profile) need the `nas`
+// binary, which this crate does not build: they live in
+// `crates/nasone-cli/tests/m31.rs` (`j14_*`, `j8a_*`, `j13_*`).
