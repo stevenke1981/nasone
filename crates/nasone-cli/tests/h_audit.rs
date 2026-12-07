@@ -487,6 +487,63 @@ fn h17_queued_batch1_writer_and_migrate_share_one_lock_and_never_complete_revers
     }
 }
 
+/// Waits until `child` exits on its own, at most `limit`; kills it and fails
+/// the test otherwise (so a hang cannot stall accept).
+fn exit_within(child: &mut std::process::Child, who: &str, limit: std::time::Duration) {
+    let end = std::time::Instant::now() + limit;
+    loop {
+        if child.try_wait().expect("try_wait").is_some() {
+            return;
+        }
+        if std::time::Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{who} did not give up on state.lock within {limit:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+#[ignore = "needs the batch-1 nas (c653f3e): run by `cargo xtask accept`"]
+fn h17_both_versions_wait_on_the_held_state_lock_until_e_busy_and_change_nothing() {
+    // Positive evidence for "one OS lock": while the test holds the real
+    // state.lock, the first-batch writer and the candidate's migrate each
+    // wait their ~1 s and answer the retryable E_BUSY. A version using a
+    // different lock would complete instead.
+    let (root, _legacy) = legacy_root(&keep_case("b1busy"));
+    let lock = root.hold_state_lock();
+    let before = root.snapshot();
+    assert!(!root.key_path().exists());
+    let limit = std::time::Duration::from_secs(30);
+    let started = std::time::Instant::now();
+    let mut w = b1_spawn(&root.state(), &LATE);
+    let mut m = nas_spawn(&root.state(), &["migrate"]);
+    exit_within(&mut w, "the batch-1 writer", limit);
+    exit_within(&mut m, "migrate", limit);
+    let waited = started.elapsed();
+    let w = wait(w);
+    let m = nas_wait(m);
+    for (who, r) in [("batch-1 writer", &w), ("migrate", &m)] {
+        assert_eq!(r.code, 9, "{who}: {}", r.env);
+        assert_eq!(r.err_code(), "E_BUSY", "{who}: {}", r.env);
+        assert!(r.is_busy(), "{who}: {}", r.env);
+    }
+    // They really waited for the lock (about 1 s), not failed at once.
+    assert!(
+        waited >= std::time::Duration::from_millis(500),
+        "gave up after only {waited:?}"
+    );
+    // The fixture (state.json, audit.jsonl, everything) is byte-identical
+    // and no key was created, with the lock still held.
+    assert!(root.snapshot() == before, "a lock-blocked process wrote");
+    assert!(!root.key_path().exists());
+    drop(lock);
+    // Once released, the same commands succeed: nothing was left half done.
+    assert_eq!(nas(&root.state(), &["migrate"]).code, 0);
+    assert_b1_newer(&b1(&root.state(), &LATE));
+}
+
 #[test]
 fn h17_i_a_failure_before_the_commit_point_leaves_v1_bytes_and_no_key() {
     for c in cases() {
