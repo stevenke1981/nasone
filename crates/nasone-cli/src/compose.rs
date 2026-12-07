@@ -78,6 +78,14 @@ pub trait Compose {
     /// Capability registry; `env` is `None` when only the command tree is
     /// needed. An error leaves built-in commands working.
     fn registry(&self, env: Option<&RegistryEnv>) -> Result<Registry, NasError>;
+    /// Whether the backend opened by [`Compose::backend`] injects faults
+    /// (`NASONE_MOCK_FAULT`, ADR-002 §9). `false` until a backend has been
+    /// opened successfully; when `true`, [`crate::run`] adds
+    /// `W_FAULT_INJECTION_ACTIVE` to every envelope it emits.
+    fn fault_injection_active(&self) -> bool {
+        false
+    }
+
     /// Called once with the shared registry handed to the invoker.
     fn registry_shared(&self, _registry: &Arc<Registry>) {}
     /// Opens (never creates) the backend for `profile`.
@@ -219,6 +227,24 @@ impl Maintenance for MockMaintenance {
 #[derive(Debug, Default)]
 pub struct Production {
     doctor_handle: std::sync::Mutex<Option<nasone_doctor::RegistryHandle>>,
+    fault_active: std::sync::atomic::AtomicBool,
+}
+
+/// Seam for `Backend::fault_injection_active` (C2-02): the method is not on
+/// `main` yet, so this reports `false`. When C2-02 lands it becomes
+/// `backend.fault_injection_active()`.
+fn backend_reports_fault(_backend: &dyn Backend) -> bool {
+    false
+}
+
+impl Production {
+    /// Records that a successfully opened backend injects faults.
+    fn note_backend(&self, backend: &dyn Backend) {
+        if backend_reports_fault(backend) {
+            self.fault_active
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 }
 
 impl Compose for Production {
@@ -242,7 +268,13 @@ impl Compose for Production {
     }
 
     fn backend(&self, state_dir: &Path, profile: &str) -> Result<Arc<dyn Backend>, NasError> {
-        open_backend(state_dir, profile)
+        let backend = open_backend(state_dir, profile)?;
+        self.note_backend(&*backend);
+        Ok(backend)
+    }
+
+    fn fault_injection_active(&self) -> bool {
+        self.fault_active.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The mock opened for one maintenance command, carrying its envelope
@@ -255,6 +287,7 @@ impl Compose for Production {
     ) -> Result<Box<dyn Maintenance>, NasError> {
         let backend = MockBackend::new(state_dir, profile)?
             .with_maintenance_request(request.request_id.clone(), request.actor.clone());
+        self.note_backend(&backend);
         Ok(Box::new(MockMaintenance(BackendMaintenance(Arc::new(
             backend,
         )))))

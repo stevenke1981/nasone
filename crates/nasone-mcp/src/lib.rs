@@ -110,6 +110,7 @@ pub struct NasMcpServer {
     invoker: SharedInvoker,
     opts: ServeOptions,
     elicitation: Option<Arc<ElicitationApproval>>,
+    fault_injection: bool,
 }
 
 /// The client side of one `tools/call`, for elicitation.
@@ -128,7 +129,26 @@ impl NasMcpServer {
             invoker,
             opts,
             elicitation: None,
+            fault_injection: false,
         }
+    }
+
+    /// The backend injects faults (`NASONE_MOCK_FAULT`, ADR-002 §9): every
+    /// tool-call envelope then carries `W_FAULT_INJECTION_ACTIVE`. Set it
+    /// once the backend was opened ([`compose::fault_injection_active`]).
+    #[must_use]
+    pub fn with_fault_injection(mut self, active: bool) -> Self {
+        self.fault_injection = active;
+        self
+    }
+
+    fn result(&self, envelope: &Envelope) -> CallToolResult {
+        if !self.fault_injection {
+            return envelope_result(envelope);
+        }
+        let mut e = envelope.clone();
+        note_fault_injection(&mut e);
+        envelope_result(&e)
     }
 
     /// Enables `--approval elicitation` ([`approval`]). `elicitation` must
@@ -205,13 +225,13 @@ impl NasMcpServer {
         };
         let Some((el, peer, token)) = elicit else {
             let envelope = self.invoke(req).await.map_err(internal)?;
-            return Ok(envelope_result(&envelope));
+            return Ok(self.result(&envelope));
         };
 
         if let Err(why) = client_can_elicit(peer.peer, peer.protocol.as_ref()) {
             let mut envelope = self.invoke(req).await.map_err(internal)?;
             note_not_asked(&mut envelope, why);
-            return Ok(envelope_result(&envelope));
+            return Ok(self.result(&envelope));
         }
         let started = std::time::Instant::now();
         let preview = {
@@ -230,7 +250,7 @@ impl NasMcpServer {
         let Some(preview) = preview else {
             // Not something to show a human: the invoker reports it.
             let envelope = self.invoke(req).await.map_err(internal)?;
-            return Ok(envelope_result(&envelope));
+            return Ok(self.result(&envelope));
         };
         let message = el.message(cap, &preview);
         let timeout = el.timeout(&preview);
@@ -239,7 +259,7 @@ impl NasMcpServer {
             // The whole §4.4 verdict runs again under the exclusive lock.
             let req = req.with_approval(Approval::elicitation(actor_name));
             let envelope = self.invoke(req).await.map_err(internal)?;
-            return Ok(envelope_result(&envelope));
+            return Ok(self.result(&envelope));
         }
         let registry = Arc::clone(&self.registry);
         let id = cap.id();
@@ -250,7 +270,7 @@ impl NasMcpServer {
         .await
         .map_err(internal)?
         .ok_or_else(|| ErrorData::internal_error("capability vanished", None))?;
-        Ok(envelope_result(&envelope))
+        Ok(self.result(&envelope))
     }
 
     async fn invoke(
@@ -335,6 +355,21 @@ pub fn project_tool(cap: &RegisteredCapability) -> Tool {
     )
     .with_raw_output_schema(schema_object(cap.mcp_output_schema()))
     .with_annotations(annotations(cap))
+}
+
+/// Adds `W_FAULT_INJECTION_ACTIVE` once (ADR-002 §9).
+pub fn note_fault_injection(env: &mut Envelope) {
+    use nasone_core::envelope::{Warning, warning::W_FAULT_INJECTION_ACTIVE};
+    if !env
+        .warnings
+        .iter()
+        .any(|w| w.code == W_FAULT_INJECTION_ACTIVE)
+    {
+        env.warnings.push(Warning::new(
+            W_FAULT_INJECTION_ACTIVE,
+            "NASONE_MOCK_FAULT is set: the mock backend injects failures",
+        ));
+    }
 }
 
 /// Wraps an envelope: `structuredContent` = envelope, `content` = the same

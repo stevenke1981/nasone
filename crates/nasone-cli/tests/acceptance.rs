@@ -824,3 +824,25 @@ fn create_args_ref(name: &str) -> Vec<&str> {
         .collect();
     owned
 }
+
+#[test]
+#[ignore = "needs C2-02"]
+fn fault_warning_is_on_every_envelope_via_both_entries() {
+    let root = Root::with_shares("fwarn", 1);
+    let env = [(FAULT, "state_persist")];
+    // A read that triggers no fault still carries the warning.
+    let r = nas_env(&root.state(), &["share", "list"], &env);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert!(has_warning(&r.env, "W_FAULT_INJECTION_ACTIVE"), "{}", r.env);
+    let mut p = spawn_mcp_env(&root.state(), &[], &env);
+    let l = mcp_call(&mut p, "nas_share_list", json!({}));
+    assert!(has_warning(&l, "W_FAULT_INJECTION_ACTIVE"), "{l}");
+    mcp_finish(p);
+    // A usage error never reaches the backend: no warning.
+    let u = nas_env(&root.state(), &["no-such-command"], &env);
+    assert!(
+        !has_warning(&u.env, "W_FAULT_INJECTION_ACTIVE"),
+        "{}",
+        u.env
+    );
+}

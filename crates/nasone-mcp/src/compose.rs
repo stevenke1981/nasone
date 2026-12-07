@@ -41,3 +41,9 @@ pub fn build_registry(
 pub fn share_registry(handle: &nasone_doctor::RegistryHandle, registry: &Arc<Registry>) {
     let _ = handle.set(Arc::clone(registry));
 }
+
+/// Seam for `Backend::fault_injection_active` (C2-02): not on `main` yet, so
+/// `false`. When C2-02 lands it becomes `backend.fault_injection_active()`.
+pub fn fault_injection_active(_backend: &dyn Backend) -> bool {
+    false
+}

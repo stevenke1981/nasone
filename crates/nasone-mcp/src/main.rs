@@ -100,7 +100,9 @@ fn main() -> ExitCode {
     let serve_opts = ServeOptions {
         max_risk: opts.max_risk,
     };
-    let mut server = NasMcpServer::new(registry, Arc::new(invoker), serve_opts);
+    let fault = compose::fault_injection_active(&*backend);
+    let mut server =
+        NasMcpServer::new(registry, Arc::new(invoker), serve_opts).with_fault_injection(fault);
     if opts.approval == ApprovalMode::Elicitation {
         server = server.with_elicitation(ElicitationApproval::new(backend, profile_name));
     }
