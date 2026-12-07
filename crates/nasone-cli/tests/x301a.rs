@@ -12,7 +12,12 @@
 //! - J18: 256-record terminal retention through `nas-mcp` and `nas`.
 //! - J12 completeness: sub-cases of the J12 row that the L3-05 tests leave
 //!   open (these need the batch-1/2 writers and are `#[ignore]`d under plain
-//!   `cargo test`; `cargo xtask accept` runs them).
+//!   `cargo test`; `cargo xtask accept` runs them): old tokens, the missing
+//!   key, the `broken` v2 chain and its terminal reanchor (v2 kept, checked
+//!   by the batch-2 `nas`), the batch-2 writer strictly before and strictly
+//!   after the migrate commit on independent fresh fixtures, two concurrent
+//!   migrates, and the batch-1 profile's fault matrix with the exact effect
+//!   of every re-run.
 
 mod acc;
 
@@ -445,6 +450,11 @@ fn faulted(s: &mut Scene, op: Op, tail: Tail, what: &str) -> (u64, usize, usize)
         let a = ["share", "create", "p1", "--volume", "volume1"];
         let r = nas_env(&s.root.state(), &a, &[(FAULT, "audit_append")]);
         assert_partial(&r, what);
+        assert_eq!(
+            r.env["error"]["details"]["revision"],
+            json!(rev + 1),
+            "{what}"
+        );
         extra = 1;
         extra_rev = 1;
         assert!(
@@ -457,9 +467,16 @@ fn faulted(s: &mut Scene, op: Op, tail: Tail, what: &str) -> (u64, usize, usize)
         Tail::Complete => Some("audit_flush"),
         Tail::Half | Tail::PendingThenCommit => None,
     };
+    let pre = s.root.files();
     let r = op_run(s, op, fault);
     if fault.is_some() {
         assert_partial(&r, what);
+        assert_eq!(
+            r.env["error"]["details"]["revision"],
+            json!(rev + extra_rev + 1),
+            "{what}: E_PARTIAL names the committed revision: {}",
+            r.env
+        );
     } else {
         assert_eq!(r.code, 0, "{what}: {}", r.env);
     }
@@ -472,16 +489,56 @@ fn faulted(s: &mut Scene, op: Op, tail: Tail, what: &str) -> (u64, usize, usize)
         );
     }
     assert_eq!(s.root.revision(), rev + extra_rev + 1, "{what}: committed");
-    if tail == Tail::Half {
-        let bytes = std::fs::read(s.root.audit()).unwrap();
-        let start = bytes[..bytes.len() - 1]
-            .iter()
-            .rposition(|b| *b == b'\n')
-            .unwrap()
-            + 1;
-        std::fs::write(s.root.audit(), &bytes[..start + (bytes.len() - start) / 2]).unwrap();
+    // The actual tail bytes the op left (before any restart query).
+    let id = s.job.unwrap();
+    let appended = s.root.files().appended_since(&pre);
+    let op_line = |line: &Value| {
+        assert_eq!(line["kind"], json!("commit"), "{what}: {line}");
+        assert_eq!(
+            line["job"],
+            json!({ "id": id, "event": op_event(op) }),
+            "{what}"
+        );
+        assert_eq!(line["revision"], json!(rev + extra_rev + 1), "{what}");
+    };
+    let pending = unconfirmed(&s.root);
+    match tail {
+        // Nothing reached the file; the committed line is only in the
+        // state's unconfirmed bytes.
+        Tail::Missing | Tail::PendingThenFault => {
+            assert!(appended.is_empty(), "{what}: {} bytes", appended.len());
+            let owed = json_lines(&pending);
+            op_line(owed.last().expect("owed line"));
+            assert_eq!(owed.len(), 1 + extra, "{what}: owed lines");
+        }
+        // Exactly one whole line, byte-equal to the committed bytes.
+        Tail::Complete => {
+            assert_eq!(raw_lines(&appended).len(), 1, "{what}");
+            assert!(appended.ends_with(b"\n"), "{what}");
+            assert!(pending.ends_with(&appended), "{what}: the committed bytes");
+            op_line(&json_lines(&appended)[0]);
+        }
+        // The pending line and then the op's own, both whole.
+        Tail::PendingThenCommit => {
+            let lines = json_lines(&appended);
+            assert_eq!(raw_lines(&appended).len(), 2, "{what}");
+            assert_eq!(lines[0]["input"]["name"], json!("p1"), "{what}");
+            op_line(&lines[1]);
+        }
+        Tail::Half => {
+            assert_eq!(raw_lines(&appended).len(), 1, "{what}");
+            op_line(&json_lines(&appended)[0]);
+            let full = appended.clone();
+            let bytes = s.root.files().audit.unwrap();
+            let cut = pre.audit_bytes().len() + full.len() / 2;
+            std::fs::write(s.root.audit(), &bytes[..cut]).unwrap();
+            // Half a line: a strict prefix of the committed line, no LF.
+            let half = s.root.files().appended_since(&pre);
+            assert_eq!(half, full[..full.len() / 2], "{what}");
+            assert!(!half.contains(&b'\n'), "{what}");
+        }
     }
-    (s.job.unwrap(), base_lines, extra)
+    (id, base_lines, extra)
 }
 
 /// The Job of a root with exactly one (read through a fresh process).
@@ -521,7 +578,9 @@ fn j7a_after_commit_failures_are_e_partial_and_every_tail_recovers_by_repair_or_
                 let root = &s.root;
 
                 // A restart: fresh processes (CLI and MCP) agree on the
-                // committed Job.
+                // committed Job, and these reads leave the chain tail (and
+                // the state) byte for byte as the fault left it.
+                let tail_bytes = root.files();
                 assert_eq!(phase_of(root, id), expected_phase(op), "{what}");
                 let mut p = acc::spawn_mcp_env(&root.state(), &[], &[]);
                 let g = envelope(&p.call_tool("nas_job_get", json!({ "id": id })));
@@ -532,6 +591,7 @@ fn j7a_after_commit_failures_are_e_partial_and_every_tail_recovers_by_repair_or_
                     "{what}"
                 );
                 acc::mcp_finish(p);
+                assert_eq!(root.files(), tail_bytes, "{what}: a read touched the tail");
 
                 // A re-settle / re-cancel of a terminal Job writes nothing.
                 if op != Op::Start {
@@ -733,6 +793,15 @@ fn terminal_ids(root: &Root) -> Vec<(u64, u64)> {
 #[test]
 fn j18_retention_keeps_the_newest_256_terminal_jobs_by_finished_rev_and_never_trims_running() {
     let root = seeded("x301a-j18", "home-4bay");
+    // Every process of this test judges time at the state's floor, set one
+    // day ahead of the wall clock (a valid state: the clock is behind the
+    // floor, `now_eff = time_floor`). So every transition below happens in
+    // the same effective second, and retention can only order the terminal
+    // Jobs by `finished_rev`.
+    let floor = u64::try_from(now_unix_ms() / 1000).unwrap() + 86_400;
+    let mut doc = root.state_doc();
+    doc["time_floor"] = json!(floor);
+    std::fs::write(root.state_json(), serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
     // A running Job that must survive everything (started first, lowest
     // `started_rev`).
     let running = start(&root, "disk4", "3600");
@@ -764,6 +833,21 @@ fn j18_retention_keeps_the_newest_256_terminal_jobs_by_finished_rev_and_never_tr
         finished.insert(id, j["finished_rev"].as_u64().unwrap());
     }
     assert!(finished[&c] < finished[&b] && finished[&b] < finished[&a]);
+    // The same second, explicitly: equal `finished_at` for all three, so the
+    // trim order below is decided by `finished_rev` alone (not id, not time).
+    let doc = root.state_doc();
+    let finished_at = |id: u64| {
+        doc["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == json!(id))
+            .and_then(|j| j["finished_at"].as_u64())
+            .expect("finished_at")
+    };
+    assert_eq!(finished_at(a), floor, "settled at the floor second");
+    assert_eq!(finished_at(b), floor);
+    assert_eq!(finished_at(c), floor);
 
     // 254 more on the same disk (two Jobs on one target, the earlier one
     // settled): 3 + 254 = 257 terminal Jobs are 1 over the bound.
@@ -789,13 +873,22 @@ fn j18_retention_keeps_the_newest_256_terminal_jobs_by_finished_rev_and_never_tr
     assert_eq!(g.err_code(), "E_NOT_FOUND");
     assert!(job_present(&root, running), "running is never trimmed");
 
-    // One more trims B, then A, in finished_rev order.
-    for expect_gone in [b, a] {
+    // One more trims B, then A, in finished_rev order: B (larger id, settled
+    // first in the same second) goes while A (smaller id, settled after B in
+    // that second) stays; the next one trims A.
+    for (expect_gone, expect_kept) in [(b, Some(a)), (a, None)] {
         let id = note_start(&p.start("disk1"), &mut started);
         let j = p.settle(id);
+        assert_eq!(j["finished_at"], json!(floor), "{j}");
         finished.insert(id, j["finished_rev"].as_u64().unwrap());
         same_target.push(id);
         assert!(!job_present(&root, expect_gone), "{expect_gone} trimmed");
+        if let Some(k) = expect_kept {
+            assert!(
+                job_present(&root, k),
+                "{k} kept: same second, later finished_rev"
+            );
+        }
     }
     // And a few more: steady state.
     for _ in 0..4 {
@@ -931,16 +1024,18 @@ fn b2_issue_approved(root: &Root, name: &str) -> String {
 const TTL5: &str = "[profiles.default]\nmax_risk = \"admin\"\ntoken_ttl_secs = 5\n";
 
 /// J12: tokens the batch-2 writer left behind. After the migrate the approved
-/// unredeemed one redeems exactly once, the used one stays `replayed`, the
-/// expired one stays `expired` and the one whose policy changed stays
-/// `policy_changed`; each refusal is one audit line and changes no state.
+/// unredeemed one redeems exactly once, the used one stays `replayed` and the
+/// expired one stays `expired`; each refusal is one audit line and changes no
+/// state. The policy-mismatch token has its own fixture (the mismatch is made
+/// on v2, before the migrate): see
+/// `j12_batch2_policy_mismatch_made_on_v2_keeps_policy_changed_after_migrate`.
 #[test]
 #[ignore = "needs the batch-2 nas (2ccfc3f): run by `cargo xtask accept`"]
-fn j12_batch2_tokens_unredeemed_once_and_expired_used_policy_mismatch_keep_their_refusals() {
+fn j12_batch2_tokens_unredeemed_once_and_expired_used_keep_their_refusals() {
     let root = Root::new("x301a-j12tok");
     root.config(ADMIN);
     b2_ok(&root, &["init", "--seed", "home-4bay"]);
-    for n in ["ok", "used", "pol", "exp"] {
+    for n in ["ok", "used", "exp"] {
         b2_ok(&root, &["share", "create", n, "--volume", "volume1"]);
     }
     let tok_used = b2_issue_approved(&root, "used");
@@ -950,7 +1045,6 @@ fn j12_batch2_tokens_unredeemed_once_and_expired_used_policy_mismatch_keep_their
     );
     assert_eq!(r.code, 0, "batch-2 redeems: {}", r.env);
     let tok_ok = b2_issue_approved(&root, "ok");
-    let tok_pol = b2_issue_approved(&root, "pol");
     root.config(TTL5);
     let tok_exp = b2_ok(&root, &["share", "delete", "exp", "--dry-run"]).token();
     let exp = payload_of(&tok_exp)["exp"].as_u64().expect("exp");
@@ -1004,10 +1098,51 @@ fn j12_batch2_tokens_unredeemed_once_and_expired_used_policy_mismatch_keep_their
         &tok_exp,
     );
 
-    // Policy changed after the issue.
+    let mut names = root.share_names();
+    names.sort();
+    assert_eq!(names, ["exp"], "only the redeemed deletes happened");
+    assert_eq!(migrate_lines(&root), 1);
+    assert_complete(&root, "j12 tokens");
+}
+
+/// J12: the policy-mismatch token is made on v2. The batch-2 `nas` issues
+/// and its approver approves a `share.delete` token; the profile policy then
+/// changes on the v2 fixture (config `deny`), and the batch-2 `nas` itself
+/// refuses that token there as `policy_changed`. Only then the migrate runs;
+/// afterwards the candidate keeps the original refusal: `E_PLAN_STALE` /
+/// `policy_changed`, one refusal line, no state change, nonce unconsumed.
+#[test]
+#[ignore = "needs the batch-2 nas (2ccfc3f): run by `cargo xtask accept`"]
+fn j12_batch2_policy_mismatch_made_on_v2_keeps_policy_changed_after_migrate() {
+    let root = Root::new("x301a-j12pol");
+    root.config(ADMIN);
+    b2_ok(&root, &["init", "--seed", "home-4bay"]);
+    b2_ok(&root, &["share", "create", "pol", "--volume", "volume1"]);
+    let tok = b2_issue_approved(&root, "pol");
+    // The mismatch is created on v2, before any migrate.
     root.config(&format!("{ADMIN}deny = [\"share.update\"]\n"));
     let before = root.files();
-    let r = redeem(&root.state(), "pol", &tok_pol);
+    let r = b2(
+        &root.state(),
+        &["share", "delete", "pol", "--confirm-token", &tok],
+    );
+    assert_eq!(r.err_code(), "E_PLAN_STALE", "batch-2 on v2: {}", r.env);
+    assert_eq!(r.reason(), "policy_changed", "batch-2 on v2: {}", r.env);
+    let after = root.files();
+    assert_eq!(after.state, before.state, "batch-2 refusal keeps the state");
+    assert_eq!(root.schema(), 2);
+
+    let m = nas(&root.state(), &["migrate"]);
+    assert_eq!(m.code, 0, "{}", m.env);
+    assert_eq!(root.schema(), CURRENT_SCHEMA);
+    assert!(
+        root.state_doc()["consumed_nonces"]
+            .as_array()
+            .is_none_or(|v| v.is_empty())
+    );
+
+    let before = root.files();
+    let r = redeem(&root.state(), "pol", &tok);
     r.assert_refused("E_PLAN_STALE", "policy_changed");
     assert_one_refusal(
         &before,
@@ -1015,14 +1150,11 @@ fn j12_batch2_tokens_unredeemed_once_and_expired_used_policy_mismatch_keep_their
         "share.delete",
         "E_PLAN_STALE",
         "policy_changed",
-        &tok_pol,
+        &tok,
     );
-
-    let mut names = root.share_names();
-    names.sort();
-    assert_eq!(names, ["exp", "pol"], "only the redeemed deletes happened");
+    assert_eq!(root.share_names(), ["pol"]);
     assert_eq!(migrate_lines(&root), 1);
-    assert_complete(&root, "j12 tokens");
+    assert_complete(&root, "j12 policy mismatch");
 }
 
 fn migrate_lines(root: &Root) -> usize {
@@ -1094,6 +1226,28 @@ fn j12_batch2_broken_chain_is_refused_until_reanchor_then_migrates() {
     assert_eq!(c.code, Some(0), "{:?}", c.screen);
     assert_eq!(root.schema(), 2, "reanchor does not upgrade");
     assert_eq!(root.kinds().last().map(String::as_str), Some("reanchor"));
+    // The reanchor kept the v2 format: the same top-level state fields as
+    // the batch-2 state, no storage or Job members, and the batch-2 `nas`
+    // itself verifies the chain as complete and keeps writing to it.
+    let keys = |d: &Value| {
+        d.as_object()
+            .expect("state object")
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    };
+    let doc = root.state_doc();
+    assert_eq!(
+        keys(&doc),
+        keys(&serde_json::from_slice(&snap_state(&snap)).unwrap())
+    );
+    for k in ["disks", "pools", "jobs"] {
+        assert!(doc.get(k).is_none(), "v3 member {k} after a v2 reanchor");
+    }
+    let v = b2_ok(&root, &["audit", "verify"]);
+    assert_eq!(v.env["data"]["status"], json!("complete"), "{}", v.env);
+    b2_ok(&root, &["share", "create", "e", "--volume", "volume1"]);
+    assert_eq!(root.schema(), 2);
 
     let m = nas(&root.state(), &["migrate"]);
     assert_eq!(m.code, 0, "{}", m.env);
@@ -1104,7 +1258,455 @@ fn j12_batch2_broken_chain_is_refused_until_reanchor_then_migrates() {
     assert_eq!(migrate_lines(&root), 1, "a second migrate adds no line");
     let mut names = root.share_names();
     names.sort();
-    assert_eq!(names, ["a", "b", "c", "d"]);
+    assert_eq!(names, ["a", "b", "c", "d", "e"]);
+}
+
+/// `state.json` bytes inside a [`Root::snapshot`].
+fn snap_state(snap: &[(std::path::PathBuf, Option<Vec<u8>>)]) -> Vec<u8> {
+    snap.iter()
+        .find(|(p, _)| p.file_name().is_some_and(|n| n == "state.json"))
+        .and_then(|(_, b)| b.clone())
+        .expect("state.json in the snapshot")
+}
+
+// ===========================================================================
+// J12 ordering and faults on independent fresh fixtures (Codex 543fae7)
+// ===========================================================================
+//
+// Every test below starts from its own profile written by an old binary; no
+// profile is shared between orderings, so a v2 case never runs on a state an
+// earlier round already migrated.
+
+/// A fresh v2 `home-4bay` profile written by the batch-2 `nas` only: share
+/// `media`, user `alice`.
+fn b2_fresh(tag: &str) -> Root {
+    let root = Root::new(tag);
+    root.config(ADMIN);
+    b2_ok(&root, &["init", "--seed", "home-4bay"]);
+    b2_ok(&root, &["share", "create", "media", "--volume", "volume1"]);
+    b2_ok(&root, &["user", "create", "alice"]);
+    assert_eq!(root.schema(), 2, "the batch-2 nas writes v2");
+    root
+}
+
+/// `(kind, revision)` of each audit line in `bytes`.
+fn kinds_revs(bytes: &[u8]) -> Vec<(String, Option<u64>)> {
+    json_lines(bytes)
+        .iter()
+        .map(|l| {
+            (
+                l["kind"].as_str().unwrap_or("").to_owned(),
+                l["revision"].as_u64(),
+            )
+        })
+        .collect()
+}
+
+fn share_uid_in(doc: &Value, name: &str) -> Option<u64> {
+    doc["shares"]
+        .as_array()?
+        .iter()
+        .find(|s| s["name"] == json!(name))?["uid"]
+        .as_u64()
+}
+
+/// The batch-2 `nas` finds a newer state: `E_STATE_VERSION` with
+/// `found = 3`, `supported = 2`, and not one byte (or file) of the root
+/// changes.
+fn assert_b2_newer_unchanged(root: &Root, args: &[&str]) {
+    let files = root.files();
+    let snap = root.snapshot();
+    let r = b2(&root.state(), args);
+    assert_eq!(r.err_code(), "E_STATE_VERSION", "{args:?}: {}", r.env);
+    let d = &r.env["error"]["details"];
+    assert_eq!(
+        (d["found"].clone(), d["supported"].clone()),
+        (json!(3), json!(2)),
+        "{args:?}: {}",
+        r.env
+    );
+    assert_eq!(root.files(), files, "{args:?}: state/audit bytes changed");
+    assert!(root.snapshot() == snap, "{args:?}: a file changed");
+}
+
+/// J12, old writer first: the batch-2 writer runs to completion and its
+/// commit is observed on disk (revision + 1, still v2) before the migrate
+/// process even exists. The migrate then carries the share (same `uid`) into
+/// v3 and the writer's audit line comes before the `migrate` line. With the
+/// writer's own audit append failing (`E_PARTIAL`, tail `pending`) the
+/// migrate appends the missing old line first, then its own (§5.2 step 2).
+#[test]
+#[ignore = "needs the batch-2 nas (2ccfc3f): run by `cargo xtask accept`"]
+fn j12_batch2_writer_committed_before_the_migrate_is_carried_into_v3_before_the_migrate_line() {
+    for pending in [false, true] {
+        let what = if pending {
+            "pending tail"
+        } else {
+            "valid tail"
+        };
+        let root = b2_fresh(&format!("x301a-j12pre{}", u8::from(pending)));
+        let rev0 = root.revision();
+        let before = root.files();
+        let create = ["share", "create", "early", "--volume", "volume1"];
+        let w = if pending {
+            b2_env(&root.state(), &create, &[(FAULT, "audit_append")])
+        } else {
+            b2(&root.state(), &create)
+        };
+        if pending {
+            assert_eq!(w.err_code(), "E_PARTIAL", "{what}: {}", w.env);
+            assert_eq!(w.env["error"]["details"]["committed"], json!(true));
+        } else {
+            assert_eq!(w.code, 0, "{what}: {}", w.env);
+        }
+        // The old writer's commit is on disk before the migrate starts.
+        assert_eq!(root.schema(), 2, "{what}");
+        assert_eq!(
+            root.revision(),
+            rev0 + 1,
+            "{what}: the old writer committed"
+        );
+        let v2 = root.state_doc();
+        let uid = share_uid_in(&v2, "early").expect("early in the v2 state");
+        let mid = root.files();
+        let by_writer = json_lines(&mid.appended_since(&before));
+        if pending {
+            assert!(by_writer.is_empty(), "{what}: {by_writer:?}");
+            assert!(!unconfirmed(&root).is_empty(), "{what}: tail is pending");
+        } else {
+            assert_eq!(by_writer.len(), 1, "{what}: {by_writer:?}");
+            assert_eq!(by_writer[0]["kind"], json!("commit"));
+            assert_eq!(by_writer[0]["revision"], json!(rev0 + 1));
+            assert_eq!(by_writer[0]["input"]["name"], json!("early"));
+        }
+
+        let m = nas(&root.state(), &["migrate"]);
+        assert_eq!(m.code, 0, "{what}: {}", m.env);
+        assert_eq!(m.env["data"]["schema_version"], json!(3));
+        assert_eq!(m.env["data"]["revision"], json!(rev0 + 2));
+        let after = root.files();
+        let added = after.appended_since(&mid);
+        let mut want = Vec::new();
+        if pending {
+            want.push(("commit".to_owned(), Some(rev0 + 1)));
+        }
+        want.push(("migrate".to_owned(), Some(rev0 + 2)));
+        assert_eq!(kinds_revs(&added), want, "{what}");
+        if pending {
+            assert_eq!(json_lines(&added)[0]["input"]["name"], json!("early"));
+        }
+        // Across the whole log: the old writer's line, then the migrate line.
+        let lines = root.audit_lines();
+        let at_w = lines
+            .iter()
+            .position(|l| l["kind"] == json!("commit") && l["input"]["name"] == json!("early"))
+            .expect("the old writer's line");
+        let at_m = lines
+            .iter()
+            .position(|l| l["kind"] == json!("migrate"))
+            .expect("the migrate line");
+        assert!(at_w < at_m, "{what}: {at_w} vs {at_m}");
+        assert_eq!(migrate_lines(&root), 1, "{what}");
+        assert_eq!(root.schema(), CURRENT_SCHEMA);
+        assert_eq!(
+            share_uid_in(&root.state_doc(), "early"),
+            Some(uid),
+            "{what}: the share keeps its uid"
+        );
+        assert_complete(&root, what);
+        assert_b2_newer_unchanged(&root, &["share", "create", "late", "--volume", "volume1"]);
+    }
+}
+
+/// J12, migrate first: the test holds `state.lock`, the migrate queues on it
+/// and commits once released; the commit (v3, one `migrate` line) is observed
+/// before any batch-2 process starts. Every batch-2 entry then answers the
+/// newer-version error (`found = 3`, `supported = 2`) and leaves state, audit
+/// and the file list byte-identical, including the redemption of a token the
+/// batch-2 approver approved before the migrate.
+#[test]
+#[ignore = "needs the batch-2 nas (2ccfc3f): run by `cargo xtask accept`"]
+fn j12_batch2_writer_after_the_migrate_commit_is_newer_and_changes_no_byte() {
+    let root = b2_fresh("x301a-j12post");
+    b2_ok(&root, &["share", "create", "docs", "--volume", "volume1"]);
+    let tok = b2_issue_approved(&root, "docs");
+    let rev0 = root.revision();
+    let lock = root.hold_state_lock();
+    let mut kids = vec![acc::nas_spawn(&root.state(), &["migrate"])];
+    lock.release_after_children_queue(&mut kids, Duration::from_millis(300));
+    let mut m = nas_wait(kids.pop().expect("migrate"));
+    if m.is_busy() {
+        m = nas(&root.state(), &["migrate"]);
+    }
+    assert_eq!(m.code, 0, "{}", m.env);
+    assert_eq!(root.schema(), CURRENT_SCHEMA);
+    assert_eq!(root.revision(), rev0 + 1);
+    assert_eq!(migrate_lines(&root), 1);
+
+    let delete = ["share", "delete", "docs", "--confirm-token", tok.as_str()];
+    let writes: [&[&str]; 9] = [
+        &["share", "create", "late", "--volume", "volume1"],
+        &[
+            "share",
+            "create",
+            "late",
+            "--volume",
+            "volume1",
+            "--dry-run",
+        ],
+        &["user", "create", "bob"],
+        &["share", "delete", "media", "--dry-run"],
+        &delete,
+        &["audit", "repair"],
+        &["migrate"],
+        &["share", "list"],
+        &["audit", "verify"],
+    ];
+    for args in writes {
+        assert_b2_newer_unchanged(&root, args);
+    }
+    assert_eq!(migrate_lines(&root), 1);
+    assert_eq!(root.revision(), rev0 + 1);
+    // The candidate still redeems the approved batch-2 token exactly once.
+    let r = redeem(&root.state(), "docs", &tok);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_complete(&root, "after the old writer's refusals");
+}
+
+/// J12: two `nas migrate` queued on the same lock: both answer v3 at the
+/// same revision and exactly one `2 -> 3` line is written.
+#[test]
+#[ignore = "needs the batch-2 nas (2ccfc3f): run by `cargo xtask accept`"]
+fn j12_batch2_profile_two_concurrent_migrates_write_one_2_to_3_line() {
+    let root = b2_fresh("x301a-j12dbl");
+    let rev0 = root.revision();
+    let before = root.files();
+    let spec: Spec = (vec!["migrate".to_owned()], vec![]);
+    let runs = queued(&root, &[spec.clone(), spec]);
+    for r in &runs {
+        assert_eq!(r.code, 0, "{}", r.env);
+        assert_eq!(r.env["data"]["schema_version"], json!(3), "{}", r.env);
+        assert_eq!(r.env["data"]["revision"], json!(rev0 + 1), "{}", r.env);
+    }
+    assert_eq!(root.revision(), rev0 + 1, "one commit");
+    let added = root.files().appended_since(&before);
+    assert_eq!(kinds_revs(&added), [("migrate".to_owned(), Some(rev0 + 1))]);
+    let line = &json_lines(&added)[0];
+    assert_eq!(
+        (line["from"].clone(), line["to"].clone()),
+        (json!(2), json!(3))
+    );
+    assert_complete(&root, "double migrate");
+}
+
+/// A fresh v1 `home-4bay` profile written by the batch-1 `nas` (share
+/// `media`); returns it with its legacy audit bytes.
+fn b1_fresh(tag: &str) -> (Root, Vec<u8>) {
+    let root = Root::new(tag);
+    let i = b1(&root.state(), &["init", "--seed", "home-4bay"]);
+    assert_eq!(i.code, 0, "batch-1 init: {}", i.env);
+    let c = b1(
+        &root.state(),
+        &["share", "create", "media", "--volume", "volume1"],
+    );
+    assert_eq!(c.code, 0, "batch-1 share create: {}", c.env);
+    assert_eq!(root.schema(), 1, "the batch-1 nas writes v1");
+    assert!(!root.key_path().exists(), "v1 has no key");
+    let legacy = std::fs::read(root.audit()).expect("batch-1 audit");
+    (root, legacy)
+}
+
+fn key_bytes(root: &Root) -> Option<Vec<u8>> {
+    std::fs::read(root.key_path()).ok()
+}
+
+/// `E_PARTIAL` with `committed: true` at schema `schema` and `revision`.
+fn assert_partial_at(r: &Run, schema: u64, revision: u64, what: &str) {
+    assert_eq!(r.err_code(), "E_PARTIAL", "{what}: {}", r.env);
+    let d = &r.env["error"]["details"];
+    assert_eq!(d["committed"], json!(true), "{what}: {}", r.env);
+    assert_eq!(d["schema_version"], json!(schema), "{what}: {}", r.env);
+    assert_eq!(d["revision"], json!(revision), "{what}: {}", r.env);
+}
+
+/// The audit after a full v1 migrate: the legacy bytes unchanged, then
+/// exactly `chain_start` (revision = the v1 revision) and `migrate`
+/// (`2 -> 3`, revision + 1), each one whole line.
+fn assert_v1_migrated_log(root: &Root, legacy: &[u8], rev: u64, what: &str) {
+    let audit = root.files().audit.expect("audit");
+    assert!(audit.starts_with(legacy), "{what}: legacy bytes kept");
+    let tail = &audit[legacy.len()..];
+    let lines = raw_lines(tail);
+    assert!(
+        lines.iter().all(|l| l.ends_with(b"\n")),
+        "{what}: whole lines"
+    );
+    assert_eq!(
+        kinds_revs(tail),
+        [
+            ("chain_start".to_owned(), Some(rev)),
+            ("migrate".to_owned(), Some(rev + 1)),
+        ],
+        "{what}"
+    );
+    let m = &json_lines(tail)[1];
+    assert_eq!((m["from"].clone(), m["to"].clone()), (json!(2), json!(3)));
+}
+
+/// J12 on a real v1 profile (batch-1 `nas`): a fault at each point of the
+/// v1->v2 step (before the commit point, the audit append, the flush of the
+/// whole line, the key creation) and at the v2->v3 step of the same
+/// profile. A failure before a commit point changes no byte; after it
+/// `E_PARTIAL` names the schema actually committed (`details.schema_version`
+/// 2 or 3, `details.revision`). The audit bytes are captured before and
+/// after each re-run and the re-run's exact effect is asserted: which whole
+/// lines it appends (none when the faulted run already wrote them), that the
+/// key is never created after v2, and one `migrate` line in the end.
+#[test]
+#[ignore = "needs the batch-1 nas (c653f3e): run by `cargo xtask accept`"]
+fn j12_batch1_profile_faults_at_each_step_report_the_committed_version_and_reruns_exactly() {
+    // v1->v2, before the commit point.
+    let (root, _) = b1_fresh("x301a-j12v1-persist");
+    let snap = root.snapshot();
+    let r = nas_env(&root.state(), &["migrate"], &[(FAULT, "state_persist")]);
+    assert_eq!(r.err_code(), "E_BACKEND", "{}", r.env);
+    assert_eq!(r.reason(), "state_persist", "{}", r.env);
+    assert!(root.snapshot() == snap, "state_persist on v1 wrote");
+    assert_eq!(root.schema(), 1);
+
+    for point in ["audit_append", "audit_flush", "key_create"] {
+        let (root, legacy) = b1_fresh(&format!("x301a-j12v1-{point}"));
+        let rev = root.revision();
+        let r = nas_env(&root.state(), &["migrate"], &[(FAULT, point)]);
+        assert_partial_at(&r, 2, rev, point);
+        assert_eq!(root.schema(), 2, "{point}: stopped at v2");
+        assert_eq!(root.revision(), rev, "{point}: v1->v2 keeps the revision");
+        let a1 = root.files();
+        let first = a1.audit_bytes();
+        assert!(first.starts_with(&legacy), "{point}");
+        let written = &first[legacy.len()..];
+        match point {
+            // Nothing reached the file.
+            "audit_append" => assert!(written.is_empty(), "{point}: {written:?}"),
+            // The whole `chain_start` line is on disk; only its flush failed.
+            _ => {
+                assert_eq!(
+                    kinds_revs(written),
+                    [("chain_start".to_owned(), Some(rev))],
+                    "{point}"
+                );
+                assert!(written.ends_with(b"\n"), "{point}: a whole line");
+            }
+        }
+        assert_eq!(
+            key_bytes(&root).is_some(),
+            point != "key_create",
+            "{point}: key after v1->v2"
+        );
+        let key1 = key_bytes(&root);
+
+        // Re-run without a fault: capture, run, diff.
+        let before = root.files();
+        let r = nas(&root.state(), &["migrate"]);
+        let after = root.files();
+        let appended = after.appended_since(&before);
+        match point {
+            "key_create" => {
+                // §5.2: the second call reaches v3 and reports the key.
+                assert_partial_at(&r, 3, rev + 1, point);
+                assert_eq!(r.reason(), "key_missing", "{}", r.env);
+            }
+            _ => {
+                assert_eq!(r.code, 0, "{point}: {}", r.env);
+                assert_eq!(r.env["data"]["schema_version"], json!(3));
+            }
+        }
+        let want: Vec<(String, Option<u64>)> = match point {
+            "audit_append" => vec![
+                ("chain_start".to_owned(), Some(rev)),
+                ("migrate".to_owned(), Some(rev + 1)),
+            ],
+            _ => vec![("migrate".to_owned(), Some(rev + 1))],
+        };
+        assert_eq!(kinds_revs(&appended), want, "{point}: the re-run appends");
+        assert_eq!(root.schema(), CURRENT_SCHEMA, "{point}");
+        assert_eq!(root.revision(), rev + 1, "{point}");
+        assert_eq!(key_bytes(&root), key1, "{point}: no key change after v2");
+        assert_v1_migrated_log(&root, &legacy, rev, point);
+        if point == "key_create" {
+            // §5.3 on v3 without a key: refused, byte for byte, no key.
+            let snap = root.snapshot();
+            nas(&root.state(), &["migrate"]).assert_refused("E_PRECONDITION", "key_missing");
+            assert!(root.snapshot() == snap, "{point}: the third run wrote");
+            assert!(!root.key_path().exists());
+        } else {
+            // A further run changes nothing at all.
+            let snap = root.snapshot();
+            assert_eq!(nas(&root.state(), &["migrate"]).code, 0);
+            assert!(root.snapshot() == snap, "{point}: the third run wrote");
+            assert_complete(&root, point);
+        }
+        assert_eq!(migrate_lines(&root), 1, "{point}");
+    }
+
+    // The v2->v3 step of a profile that came from v1: the first run stops at
+    // v2 with nothing appended (audit_append), the second faults at step two.
+    for point in ["state_persist", "audit_append", "audit_flush"] {
+        let (root, legacy) = b1_fresh(&format!("x301a-j12v1s2-{point}"));
+        let rev = root.revision();
+        let r = nas_env(&root.state(), &["migrate"], &[(FAULT, "audit_append")]);
+        assert_partial_at(&r, 2, rev, point);
+        let key1 = key_bytes(&root);
+        assert!(key1.is_some(), "{point}");
+        let snap = root.snapshot();
+        let before = root.files();
+        let r = nas_env(&root.state(), &["migrate"], &[(FAULT, point)]);
+        if point == "state_persist" {
+            assert_eq!(r.err_code(), "E_BACKEND", "{}", r.env);
+            assert!(
+                root.snapshot() == snap,
+                "before the v3 commit point: no byte"
+            );
+            assert_eq!(root.schema(), 2);
+        } else {
+            assert_partial_at(&r, 3, rev + 1, point);
+            assert_eq!(root.schema(), CURRENT_SCHEMA, "{point}");
+            assert_eq!(root.revision(), rev + 1, "{point}");
+            let written = root.files().appended_since(&before);
+            let want: Vec<(String, Option<u64>)> = match point {
+                "audit_append" => vec![],
+                _ => vec![
+                    ("chain_start".to_owned(), Some(rev)),
+                    ("migrate".to_owned(), Some(rev + 1)),
+                ],
+            };
+            assert_eq!(kinds_revs(&written), want, "{point}: step two wrote");
+        }
+        let before = root.files();
+        let state_before = before.state.clone();
+        let r = nas(&root.state(), &["migrate"]);
+        assert_eq!(r.code, 0, "{point}: {}", r.env);
+        let after = root.files();
+        let appended = after.appended_since(&before);
+        let want: Vec<(String, Option<u64>)> = match point {
+            "audit_flush" => vec![],
+            _ => vec![
+                ("chain_start".to_owned(), Some(rev)),
+                ("migrate".to_owned(), Some(rev + 1)),
+            ],
+        };
+        assert_eq!(kinds_revs(&appended), want, "{point}: the re-run appends");
+        if point != "state_persist" {
+            assert_eq!(
+                after.state, state_before,
+                "{point}: completing the tail only"
+            );
+        }
+        assert_eq!(key_bytes(&root), key1, "{point}");
+        assert_v1_migrated_log(&root, &legacy, rev, point);
+        assert_eq!(migrate_lines(&root), 1, "{point}");
+        assert_complete(&root, point);
+    }
 }
 
 /// X3-01a: the group is registered in `cargo xtask accept`, both in the
@@ -1117,4 +1719,33 @@ fn xtask_accept_registers_the_x301a_tests() {
     .expect("xtask/src/accept.rs");
     assert!(text.contains("&[\"x301a\"]"), "regular run");
     assert!(text.contains("\"--test\", \"x301a\""), "old-writer run");
+    assert!(text.contains("\"--test\", \"m31\""), "old-writer run");
+    assert!(
+        text.contains("\"--ignored\", \"batch\""),
+        "old-writer filter"
+    );
+    // The old-writer run selects `--ignored batch`: every ignored test of
+    // these targets must carry `batch` in its name, or accept skips it.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut ignored = 0;
+    for target in ["x301a.rs", "m31.rs"] {
+        let src = std::fs::read_to_string(dir.join(target)).expect("test source");
+        let lines: Vec<&str> = src.lines().collect();
+        for (i, l) in lines.iter().enumerate() {
+            if !l.trim_start().starts_with("#[ignore") {
+                continue;
+            }
+            let name = lines[i + 1..]
+                .iter()
+                .find_map(|l| l.trim_start().strip_prefix("fn "))
+                .and_then(|r| r.split('(').next())
+                .unwrap_or_else(|| panic!("{target}:{}: no fn after #[ignore]", i + 1));
+            assert!(
+                name.contains("batch"),
+                "{target}: ignored test `{name}` is not selected by `--ignored batch`"
+            );
+            ignored += 1;
+        }
+    }
+    assert!(ignored >= 12, "{ignored} old-writer tests found");
 }

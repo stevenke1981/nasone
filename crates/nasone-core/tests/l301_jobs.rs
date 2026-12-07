@@ -22,7 +22,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use nasone_core::backend::{JobKind, JobSettlement, Txn, View};
 use nasone_core::canon::{self, Basis};
 use nasone_core::domain::{
-    Disk, DiskHealth, Job, JobObservation, JobPhase, ShareV2, SmartTestKind,
+    Disk, DiskHealth, DiskStatus, Job, JobObservation, JobPhase, JobRepair, Pool, PoolStatus,
+    ShareV2, SmartTestKind, Uid,
 };
 use nasone_core::envelope::{DataLoss, Envelope, Plan, PlanStep, ResourceRef};
 use nasone_core::error::{ErrorCode, NasError};
@@ -76,6 +77,8 @@ const SUPPORTED: &[&str] = &[
     "storage.fixture.test",
     "storage.fixture.scrub",
     "storage.fixture.rogue",
+    "storage.fixture.repair",
+    "storage.fixture.hold",
     "job.get",
     "job.settle",
     "job.cancel",
@@ -283,6 +286,176 @@ impl WriteCapability for FixtureRogue {
     }
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RepairIn {
+    pool: String,
+    disk: String,
+}
+
+const EX_REPAIR: &[Example] = &[Example {
+    title: "t",
+    args: r#"{"pool":"pool1","disk":"disk4","dry_run":true}"#,
+    note: "",
+}];
+
+const REPAIR_KEYS: &[&str] = &["target.id", "target.status", "semantics.replacement"];
+
+fn find_pool(view: &dyn View, name: &str) -> Result<Pool, NasError> {
+    view.pool(name)?
+        .cloned()
+        .ok_or_else(|| NasError::not_found(format!("pool `{name}` not found")))
+}
+
+/// The claim set of a pool repair (ADR-003 §6.5): the pool, every member
+/// (the failed one included), the replacement disk and every volume on the
+/// pool.
+fn repair_claims(view: &dyn View, pool: &Pool, replacement: Uid) -> Result<Vec<Uid>, NasError> {
+    let mut claims = vec![pool.uid];
+    claims.extend(pool.disks.iter().copied());
+    claims.push(replacement);
+    claims.extend(
+        view.volumes()?
+            .iter()
+            .filter(|v| v.pool == pool.uid)
+            .map(|v| v.uid),
+    );
+    Ok(claims)
+}
+
+/// A destructive repair-shaped Job start (the shape of M3-2's
+/// `storage.pool.repair`, registered only here): claims the whole
+/// [`repair_claims`] set, records [`JobRepair`] and stages the start effects
+/// (pool `repairing`, the replacement in the failed member's slot,
+/// `rebuilding`) in the same commit as the Job and the nonce.
+struct FixtureRepair;
+impl WriteCapability for FixtureRepair {
+    type Input = RepairIn;
+    type Output = JobOut;
+    const SPEC: CapabilitySpec = spec(
+        "storage.fixture.repair",
+        Risk::Destructive,
+        EX_REPAIR,
+        &["job"],
+    );
+    const STARTS_JOB: bool = true;
+    const FACT_KEYS: &'static [&'static str] = REPAIR_KEYS;
+    fn plan(&self, _: &Ctx<'_>, view: &dyn View, i: &RepairIn) -> Result<Plan, NasError> {
+        let pool = find_pool(view, &i.pool)?;
+        let disk = find_disk(view, &i.disk)?;
+        ensure_unclaimed(view, &repair_claims(view, &pool, disk.uid)?)?;
+        Ok(Plan {
+            steps: vec![step("repair", "pool", &i.pool)],
+            affected: vec![ResourceRef::new("pool", i.pool.as_str())],
+            data_loss: DataLoss::None,
+            reversible: false,
+            fingerprint: String::new(),
+        })
+    }
+    fn apply(&self, cx: &Ctx<'_>, txn: &mut dyn Txn, i: RepairIn) -> Result<JobOut, NasError> {
+        let mut pool = find_pool(&*txn, &i.pool)?;
+        let mut replacement = find_disk(&*txn, &i.disk)?;
+        let claims = repair_claims(&*txn, &pool, replacement.uid)?;
+        ensure_unclaimed(&*txn, &claims)?;
+        let mut slot = None;
+        for (n, uid) in pool.disks.iter().enumerate() {
+            if txn.disk_by_uid(*uid)?.map(|d| d.status) == Some(DiskStatus::Failed) {
+                slot = Some(n);
+                break;
+            }
+        }
+        let slot = slot.ok_or_else(|| NasError::precondition("no failed member"))?;
+        let failed_disk = pool.disks[slot];
+        let job = JobDraft {
+            capability: Self::SPEC.id,
+            input: json!({ "pool": i.pool, "disk": i.disk }),
+            target: pool.uid,
+            claims,
+            duration_secs: txn.job_duration_secs(JobKind::SmartTest(SmartTestKind::Short))?,
+            repair: Some(JobRepair {
+                pool: pool.uid,
+                slot: u32::try_from(slot).unwrap_or(u32::MAX),
+                failed_disk,
+                replacement: replacement.uid,
+                pool_size_bytes: pool.size_bytes,
+                replacement_size_bytes: replacement.size_bytes,
+            }),
+        }
+        .start(cx, txn)?;
+        pool.disks[slot] = replacement.uid;
+        pool.status = PoolStatus::Repairing;
+        txn.update_pool(pool.clone())?;
+        replacement.pool = Some(pool.uid);
+        replacement.status = DiskStatus::Rebuilding;
+        txn.update_disk(replacement)?;
+        Ok(JobOut { job })
+    }
+    fn basis(&self, _: &Ctx<'_>, view: &dyn View, i: &RepairIn) -> Result<Basis, NasError> {
+        let pool = find_pool(view, &i.pool)?;
+        Ok(Basis {
+            target: json!({ "uid": pool.uid, "id": i.pool, "status": pool.status }),
+            dependents: Map::new(),
+            semantics: json!({ "replacement": i.disk }),
+        })
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HoldIn {
+    kind: String,
+    name: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Held {
+    uid: Uid,
+}
+
+const EX_HOLD: &[Example] = &[Example {
+    title: "t",
+    args: r#"{"kind":"pool","name":"pool1"}"#,
+    note: "",
+}];
+
+/// A write that needs one pool, volume or disk unclaimed (the §6.5 check
+/// every storage write makes on its target) and changes nothing else.
+struct FixtureHold;
+impl FixtureHold {
+    fn uid(view: &dyn View, i: &HoldIn) -> Result<Uid, NasError> {
+        match i.kind.as_str() {
+            "pool" => Ok(find_pool(view, &i.name)?.uid),
+            "volume" => view
+                .volumes()?
+                .iter()
+                .find(|v| v.name.as_str() == i.name)
+                .map(|v| v.uid)
+                .ok_or_else(|| NasError::not_found("volume")),
+            _ => Ok(find_disk(view, &i.name)?.uid),
+        }
+    }
+}
+impl WriteCapability for FixtureHold {
+    type Input = HoldIn;
+    type Output = Held;
+    const SPEC: CapabilitySpec = spec("storage.fixture.hold", Risk::Write, EX_HOLD, &[]);
+    fn plan(&self, _: &Ctx<'_>, view: &dyn View, i: &HoldIn) -> Result<Plan, NasError> {
+        ensure_unclaimed(view, &[Self::uid(view, i)?])?;
+        Ok(Plan {
+            steps: vec![step("hold", &i.kind, &i.name)],
+            affected: vec![ResourceRef::new(i.kind.as_str(), i.name.as_str())],
+            data_loss: DataLoss::None,
+            reversible: true,
+            fingerprint: "own".into(),
+        })
+    }
+    fn apply(&self, _: &Ctx<'_>, txn: &mut dyn Txn, i: HoldIn) -> Result<Held, NasError> {
+        let uid = Self::uid(&*txn, &i)?;
+        ensure_unclaimed(&*txn, &[uid])?;
+        Ok(Held { uid })
+    }
+}
+
 fn transition_plan(id: u64, action: &str) -> Plan {
     Plan {
         steps: vec![step(action, "job", &id.to_string())],
@@ -421,6 +594,8 @@ fn registry() -> Registry {
     r.register_write(FixtureTest).expect("test");
     r.register_write(FixtureScrub).expect("scrub");
     r.register_write(FixtureRogue).expect("rogue");
+    r.register_write(FixtureRepair).expect("repair");
+    r.register_write(FixtureHold).expect("hold");
     r.register_write(Settle).expect("settle");
     r.register_write(Cancel).expect("cancel");
     r.register_read(JobGet).expect("job.get");
@@ -1218,4 +1393,185 @@ fn concurrent_starts_on_one_disk_commit_exactly_once() {
     assert_eq!(err(loser).details["job_id"], json!(ok_job(winners[0]).id));
     // Two disks of the same kind can each run one.
     start(&w.invoker(Risk::Write), "disk3");
+}
+
+// ---------------------------------------------------------------------------
+// J11a: the claims of a repair-shaped Job (in-memory fixture, not a product
+// capability)
+// ---------------------------------------------------------------------------
+
+/// J11a (ADR-003 §12, §6.5): on the `home-4bay-degraded` shape a repair Job
+/// started through the full token path claims exactly the pool, every
+/// member (the failed one too), the replacement disk and every volume on the
+/// pool; records the repair (pool, slot, failed member, replacement, sizes);
+/// commits the Job, its start effects and the consumed nonce in one commit
+/// with one audit line. While it runs every claimed resource is
+/// `resource_busy` naming the Job (a second repair too, without consuming
+/// its nonce or writing a byte); the unclaimed disk is free. A write-level
+/// process may not cancel it (`job_origin_not_permitted`, no byte); after
+/// the admin's cancel every claim is released.
+#[test]
+fn j11a_repair_fixture_claims_pool_members_replacement_and_volumes() {
+    let w = World {
+        backend: Arc::new(support::mem_v3::MemV3::new(3, 5, SUPPORTED)),
+        clock: TestClock::at(T0),
+    };
+    let (pool, volume) = w.backend.seed_degraded_pool();
+    let st = w.backend.state();
+    let id_of = |uid: Uid| {
+        st.disks
+            .iter()
+            .find(|d| d.uid == uid)
+            .map(|d| d.id.clone())
+            .expect("disk")
+    };
+    let members: Vec<String> = pool.disks.iter().map(|u| id_of(*u)).collect();
+    assert_eq!(members, ["disk1", "disk2", "disk3"]);
+    let replacement = st
+        .disks
+        .iter()
+        .find(|d| d.id == "disk4")
+        .expect("disk4")
+        .clone();
+    let outsider = "disk5";
+
+    let admin = w.invoker(Risk::Destructive);
+    let input = json!({ "pool": "pool1", "disk": "disk4" });
+    let issue = || {
+        let mut dry = input.clone();
+        dry["dry_run"] = json!(true);
+        let env = admin.invoke(InvokeRequest::new("storage.fixture.repair", dry, human()));
+        assert!(env.ok, "{env:?}");
+        env.plan.unwrap().confirmation.expect("token").token
+    };
+    let redeem = |token: &str| {
+        admin.invoke(
+            InvokeRequest::new("storage.fixture.repair", input.clone(), human())
+                .with_confirm_token(token.to_owned())
+                .with_approval(Approval::terminal("alex")),
+        )
+    };
+    let token = issue();
+    // A second token for the same repair, issued before the first starts.
+    let token2 = issue();
+    let rev0 = w.revision();
+    let lines0 = w.backend.audit_lines().len();
+    let job = ok_job(&redeem(&token));
+
+    // The claim set and the repair record.
+    let mut want: Vec<Uid> = vec![pool.uid];
+    want.extend(pool.disks.iter().copied());
+    want.push(replacement.uid);
+    want.push(volume.uid);
+    let set = |v: &[Uid]| v.iter().copied().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(set(&job.claims), set(&want), "{:?}", job.claims);
+    assert_eq!(job.claims.len(), want.len(), "no duplicate claim");
+    assert_eq!(job.target, pool.uid);
+    assert_eq!(
+        job.repair,
+        Some(JobRepair {
+            pool: pool.uid,
+            slot: 1,
+            failed_disk: pool.disks[1],
+            replacement: replacement.uid,
+            pool_size_bytes: pool.size_bytes,
+            replacement_size_bytes: replacement.size_bytes,
+        })
+    );
+    // One commit: Job, start effects, consumed nonce, one audit line.
+    let st = w.backend.state();
+    assert_eq!(st.revision, rev0 + 1);
+    assert_eq!(job.started_rev, st.revision);
+    assert_eq!(st.consumed_nonces.len(), 1);
+    assert_eq!(st.jobs.len(), 1);
+    assert_eq!(st.pools[0].status, PoolStatus::Repairing);
+    assert_eq!(
+        st.pools[0].disks[1], replacement.uid,
+        "replacement in the slot"
+    );
+    let rep = st
+        .disks
+        .iter()
+        .find(|d| d.uid == replacement.uid)
+        .expect("disk4");
+    assert_eq!(
+        (rep.status, rep.pool),
+        (DiskStatus::Rebuilding, Some(pool.uid))
+    );
+    let lines = w.backend.audit_lines();
+    assert_eq!(lines.len(), lines0 + 1);
+    assert_eq!(
+        lines.last().unwrap()["job"],
+        json!({ "id": job.id, "event": "started" })
+    );
+
+    // Every claimed resource is busy, naming the Job; nothing is written.
+    let writer = w.invoker(Risk::Write);
+    let before = w.files();
+    let mut targets: Vec<(&str, String)> =
+        vec![("pool", "pool1".into()), ("volume", "volume1".into())];
+    targets.extend(members.iter().map(|m| ("disk", m.clone())));
+    targets.push(("disk", "disk4".into()));
+    for (kind, name) in &targets {
+        let env = call(
+            &writer,
+            "storage.fixture.hold",
+            json!({ "kind": kind, "name": name }),
+        );
+        assert_reason(&env, ErrorCode::Conflict, "resource_busy");
+        assert_eq!(err(&env).details["job_id"], json!(job.id), "{kind} {name}");
+        if *kind == "disk" {
+            let env = call(&writer, "storage.fixture.test", json!({ "disk": name }));
+            assert_reason(&env, ErrorCode::Conflict, "resource_busy");
+        }
+    }
+    assert_eq!(w.files(), before, "busy refusals write nothing");
+    // A second repair of the same pool: its dry-run is busy, and the token
+    // issued before the first started is busy at redemption, its nonce kept.
+    assert!(issue_after_busy(&admin, &input).is_none());
+    let env = redeem(&token2);
+    assert_reason(&env, ErrorCode::Conflict, "resource_busy");
+    assert_eq!(err(&env).details["job_id"], json!(job.id));
+    assert_eq!(w.files(), before, "no refusal line, nonce not consumed");
+    assert_eq!(w.backend.state().consumed_nonces.len(), 1);
+    // The disk outside every claim is free.
+    let free = call(
+        &writer,
+        "storage.fixture.hold",
+        json!({ "kind": "disk", "name": outsider }),
+    );
+    assert!(free.ok, "{free:?}");
+    start(&writer, outsider);
+
+    // A write-level process may not cancel the destructive Job.
+    let before = w.files();
+    assert_reason(
+        &cancel(&writer, job.id),
+        ErrorCode::PermissionDenied,
+        "job_origin_not_permitted",
+    );
+    assert_eq!(w.files(), before);
+    let cancelled = ok_job(&cancel(&admin, job.id));
+    assert_eq!(cancelled.phase, JobPhase::Cancelled);
+    for (kind, name) in &targets {
+        let env = call(
+            &writer,
+            "storage.fixture.hold",
+            json!({ "kind": kind, "name": name }),
+        );
+        assert!(env.ok, "{kind} {name} released: {env:?}");
+    }
+}
+
+/// The dry-run of a repair while its pool is claimed: `None` when it is
+/// refused `resource_busy` (it issues no token).
+fn issue_after_busy(admin: &LocalInvoker, input: &Value) -> Option<String> {
+    let mut dry = input.clone();
+    dry["dry_run"] = json!(true);
+    let env = admin.invoke(InvokeRequest::new("storage.fixture.repair", dry, human()));
+    if env.ok {
+        return env.plan.and_then(|p| p.confirmation).map(|c| c.token);
+    }
+    assert_reason(&env, ErrorCode::Conflict, "resource_busy");
+    None
 }

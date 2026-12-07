@@ -380,12 +380,15 @@ fn run_with(root: &Path, opts: &Options, old: &OldWriters) -> ExitCode {
         report.push((*label, ok));
     }
     // The tests that need an old writer (ignored elsewhere): H17 with the
-    // batch-1 nas, J12/J13 with the batch-1 and batch-2 nas.
+    // batch-1 nas, J12/J13 with the batch-1 and batch-2 nas (X3-01a: the
+    // old writer before / after the migrate commit on fresh fixtures, double
+    // migrate, the v1 fault matrix, the v2 reanchor). Every such test has
+    // `batch` in its name (checked by `x301a.rs`).
     let mut cmd = test_command(root, opts, "nasone-cli", &bins);
     cmd.args(["--test", "h_audit", "--test", "m31", "--test", "x301a"])
         .args(["--", "--ignored", "batch"]);
     println!(
-        "\n== old writers (H17 batch-1, J12/J13 batch-1 and batch-2, X3-01a J12): --ignored batch"
+        "\n== old writers (H17 batch-1, J12/J13 batch-1 and batch-2, X3-01a J12 ordering, faults, reanchor): --ignored batch"
     );
     let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
     report.push((

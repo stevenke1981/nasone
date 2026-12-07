@@ -11,8 +11,8 @@ use nasone_core::backend::{
     Backend, BackendInfo, StateProbe, View, WriteAttempt, WriteError, WriteOutcome,
 };
 use nasone_core::domain::{
-    Disk, DiskHealth, DiskStatus, Job, JobPhase, Name, Pool, PoolStatus, Raid, Revision, Share,
-    ShareV2, SmartAttributes, Volume, VolumeFs,
+    Disk, DiskHealth, DiskStatus, Job, JobPhase, JobRepair, Name, Pool, PoolStatus, Raid, Revision,
+    Share, ShareV2, SmartAttributes, Volume, VolumeFs,
 };
 use nasone_core::error::NasError;
 use nasone_core::invoke::Ctx;
@@ -428,6 +428,75 @@ fn repairing_pool_warns_with_job_id() {
     assert_eq!(p.status, CheckStatus::Warn);
     assert_eq!(p.evidence["unhealthy"][0]["job_id"], 30);
     assert_eq!(st(&r, "job.unsettled"), CheckStatus::Ok);
+}
+
+/// J14 repairing fixture with the complete repair claim set of ADR-003
+/// §6.5: the pool (10), every member (1-3 and the failed 4), the
+/// replacement (5, rebuilding in slot 3) and the volume on the pool (11),
+/// with the repair record. The pool row warns naming the Job, the disk rows
+/// see the rebuilding replacement as healthy, volume and share rows stay ok,
+/// the Job (not due) is not unsettled, and no repair command is suggested.
+#[test]
+fn repairing_pool_with_the_full_repair_claim_set() {
+    let mut d = home();
+    d.disks[3].status = DiskStatus::Failed;
+    d.disks[3].pool = None;
+    d.disks.push(disk(
+        5,
+        5,
+        DiskStatus::Rebuilding,
+        DiskHealth::Healthy,
+        Some(10),
+    ));
+    d.pools[0].disks[3] = 5;
+    d.pools[0].status = PoolStatus::Repairing;
+    let mut repair = job(30, vec![10, 1, 2, 3, 4, 5, 11], NOW, 120);
+    repair.capability = "storage.pool.repair".into();
+    repair.repair = Some(JobRepair {
+        pool: 10,
+        slot: 3,
+        failed_disk: 4,
+        replacement: 5,
+        pool_size_bytes: 12 * GIB,
+        replacement_size_bytes: d.disks[4].size_bytes,
+    });
+    d.jobs.push(repair);
+    let (r, _) = run(d, healthy(), None, true);
+    let p = row(&r, "storage.pool.health");
+    assert_eq!(p.status, CheckStatus::Warn, "{:?}", p.evidence);
+    assert_eq!(p.evidence["unhealthy"][0]["job_id"], 30);
+    assert!(
+        p.suggestion
+            .as_ref()
+            .is_none_or(|s| s.commands.iter().all(|c| !c.contains("pool repair"))),
+        "{:?}",
+        p.suggestion
+    );
+    // disk4 is failed but no longer a member: it is still reported.
+    assert_eq!(st(&r, "storage.disk.health"), CheckStatus::Fail);
+    assert_eq!(st(&r, "storage.volume.usage"), CheckStatus::Ok);
+    assert_eq!(st(&r, "share.volume"), CheckStatus::Ok);
+    assert_eq!(st(&r, "job.unsettled"), CheckStatus::Ok);
+    assert_eq!(st(&r, "audit.size"), CheckStatus::Ok);
+}
+
+/// §9: the repair command needs the pool itself unclaimed. A degraded pool
+/// claimed by a running Job gets no command even with an eligible spare.
+#[test]
+fn degraded_pool_claimed_by_a_job_gets_no_repair_command() {
+    let mut d = home();
+    degraded(&mut d);
+    d.disks
+        .push(disk(5, 5, DiskStatus::Unused, DiskHealth::Healthy, None));
+    d.jobs.push(job(50, vec![10, 1, 2, 3, 4, 11], NOW, 60));
+    let (r, _) = run(d, healthy(), None, true);
+    let p = row(&r, "storage.pool.health");
+    assert_eq!(p.status, CheckStatus::Fail);
+    assert!(
+        p.suggestion.as_ref().is_none_or(|s| s.commands.is_empty()),
+        "{:?}",
+        p.suggestion
+    );
 }
 
 #[test]

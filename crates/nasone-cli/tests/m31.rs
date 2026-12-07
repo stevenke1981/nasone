@@ -5,10 +5,15 @@
 //!   processes (`nas-mcp`, `nas`), with the mock's simulation controls passed
 //!   to each child explicitly (`NASONE_MOCK_JOB_SECS`, `NASONE_MOCK_FAULT`).
 //! - J8a: with a due, unsettled Job every read, doctor and a high-risk
-//!   dry-run leave `state.json` and `audit.jsonl` byte-identical.
+//!   dry-run leave `state.json` and `audit.jsonl` byte-identical; with the
+//!   real `state.lock` held by the test the doctor skips all six rows; a
+//!   settle commit placed between known points (a shared lock held by the
+//!   test) shows every doctor snapshot as the six rows of one revision that
+//!   existed.
 //! - J11a: the five M3-2 capabilities do not exist on either entry.
 //! - J14 (the subcases that need no repair): doctor on `home-4bay`,
-//!   `home-4bay-degraded`, a due unsettled Job and a corrupt fixture.
+//!   `home-4bay-degraded`, a due unsettled Job, a corrupt fixture and the
+//!   80 % / 90 % and 100,000-line / 64 MiB thresholds on both sides.
 //! - J12 / J13 with real v2 (and v1) profiles written by the batch-2 `nas`
 //!   (2ccfc3f) and the batch-1 `nas` (c653f3e). Those binaries are built by
 //!   `cargo xtask accept` into a per-run directory and handed over in
@@ -301,49 +306,253 @@ fn j8a_with_a_due_unsettled_job_reads_doctor_and_dry_runs_change_no_byte() {
     assert_eq!(root.revision(), rev);
 }
 
-/// J8a: doctor racing a settle reports one real revision: either the Job
-/// unsettled at `rev` or settled at `rev + 1`, never a mix.
-#[test]
-fn j8a_doctor_racing_a_settle_reports_one_real_revision() {
-    for round in 0..4 {
-        let root = seeded(&format!("m31-race{round}"), "home-4bay");
-        let id = start_smart(&root, "disk1", "0");
-        let rev = root.revision();
-        let ids = id.to_string();
-        let (settle, doctor) = if round % 2 == 0 {
-            let s = nas_spawn(&root.state(), &["job", "settle", &ids]);
-            (s, nas_spawn(&root.state(), &["doctor"]))
-        } else {
-            let d = nas_spawn(&root.state(), &["doctor"]);
-            (nas_spawn(&root.state(), &["job", "settle", &ids]), d)
-        };
-        let s = nas_wait(settle);
-        let d = nas_wait(doctor);
-        assert_eq!(s.code, 0, "round {round}: {}", s.env);
-        // §9: a doctor that finds the lock held by the settle takes no
-        // snapshot and skips all six rows; it never mixes revisions.
-        if status(&d.env, "job.unsettled") == "skip" {
-            for id in ROWS {
-                assert_eq!(status(&d.env, id), "skip", "round {round}: {id}");
+/// A shared lock on the real `state.lock`, held by the test: readers (the
+/// doctor's own shared try-lock) still get in, a writer cannot commit.
+struct SharedLock(#[allow(dead_code)] std::fs::File);
+
+fn hold_shared(root: &Root) -> SharedLock {
+    let path = root.profile_dir().join("state.lock");
+    let file = std::fs::File::open(&path).expect("state.lock");
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => return SharedLock(file),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(10));
             }
-            continue;
-        }
-        let seen: Vec<u64> = ROWS[..5]
-            .iter()
-            .map(|id| row(&d.env, id)["evidence"]["state_revision"].as_u64())
-            .map(|r| r.unwrap_or_else(|| panic!("round {round}: {}", d.env)))
-            .collect();
-        assert!(
-            seen.iter().all(|r| *r == seen[0]),
-            "round {round}: rows from different revisions {seen:?}"
-        );
-        let unsettled = status(&d.env, "job.unsettled");
-        match seen[0] {
-            r if r == rev => assert_eq!(unsettled, "warn", "round {round}"),
-            r if r == rev + 1 => assert_eq!(unsettled, "ok", "round {round}"),
-            r => panic!("round {round}: revision {r} never existed"),
+            Err(e) => panic!("shared lock: {e}"),
         }
     }
+}
+
+/// The six rows of one doctor run, without the observation instant (the
+/// only field sampled per run rather than read from the state).
+fn six(d: &Value) -> Vec<Value> {
+    ROWS.iter()
+        .map(|id| {
+            let mut r = row(d, id).clone();
+            if let Some(e) = r["evidence"].as_object_mut() {
+                e.remove("observed_at");
+            }
+            r
+        })
+        .collect()
+}
+
+/// One revision that existed: its number and the six rows a doctor run with
+/// no writer around reports for it, checked against the files themselves.
+struct AtRev {
+    rev: u64,
+    rows: Vec<Value>,
+}
+
+fn at_rev(root: &Root) -> AtRev {
+    let rev = root.revision();
+    let audit = std::fs::read(root.audit()).expect("audit");
+    let d = nas(&root.state(), &["doctor"]);
+    for id in ROWS {
+        let r = row(&d.env, id);
+        assert_ne!(r["status"], json!("skip"), "{id}: {r}");
+        assert_eq!(r["evidence"]["state_revision"], json!(rev), "{id}: {r}");
+    }
+    let size = &row(&d.env, "audit.size")["evidence"];
+    assert_eq!(size["bytes"], json!(audit.len()), "{size}");
+    let lf = audit.iter().filter(|b| **b == b'\n').count();
+    assert_eq!(size["lines"], json!(lf), "{size}");
+    assert!(root.revision() == rev, "nothing else writes here");
+    AtRev {
+        rev,
+        rows: six(&d.env),
+    }
+}
+
+/// What one doctor run saw: `None` when it could not take the snapshot (all
+/// six rows `skip`, "write in progress"), else the revision whose rows it
+/// reports, all six from that one revision.
+fn seen_rev(d: &Value, known: &[&AtRev], what: &str) -> Option<u64> {
+    let skipped: Vec<bool> = ROWS.iter().map(|id| status(d, id) == "skip").collect();
+    if skipped.iter().any(|s| *s) {
+        assert!(
+            skipped.iter().all(|s| *s),
+            "{what}: skip mixed with data: {d}"
+        );
+        for id in ROWS {
+            let r = row(d, id);
+            assert_eq!(
+                r["evidence"]["reason"],
+                json!("write in progress"),
+                "{what}: {r}"
+            );
+        }
+        return None;
+    }
+    let rows = six(d);
+    let hit = known.iter().find(|k| k.rows == rows).unwrap_or_else(|| {
+        let revs: Vec<_> = rows
+            .iter()
+            .map(|r| r["evidence"]["state_revision"].clone())
+            .collect();
+        panic!("{what}: the six rows match no revision that existed (revisions {revs:?}): {d}")
+    });
+    Some(hit.rev)
+}
+
+/// The rows of the existing doctor checks whose evidence does not depend on
+/// the lock: unchanged whether or not a writer holds `state.lock`.
+const LOCK_FREE_ROWS: [&str; 6] = [
+    "env.platform",
+    "config.parse",
+    "state.dir",
+    "state.file",
+    "backend.mode",
+    "registry.selfcheck",
+];
+
+/// The existing rows that read the batch-2 shared-lock snapshot: they skip
+/// for the same reason as the six new rows (ADR-002 §6.3).
+const SNAPSHOT_ROWS: [&str; 3] = ["audit.gap", "audit.chain", "token.key"];
+
+/// Every path under the root with its bytes; `state.lock` (which the test
+/// itself holds and Windows will not let anyone read) by path only.
+fn unlocked_listing(root: &Root) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+    root.snapshot()
+        .into_iter()
+        .map(|(p, b)| {
+            let lock = p.file_name().is_some_and(|n| n == "state.lock");
+            (p, if lock { None } else { b })
+        })
+        .collect()
+}
+
+/// J8a (a): while the test holds the real `state.lock` exclusively (a write
+/// in progress), every doctor run reports all six rows `skip` for that
+/// reason, never `ok`; the existing rows keep their meaning (the lock-free
+/// ones are unchanged, the lock row reports the holder, the snapshot rows of
+/// the audit skip as well); and no file is created or changed.
+#[test]
+fn j8a_doctor_while_state_lock_is_held_skips_all_six_rows_and_writes_nothing() {
+    let root = seeded("m31-j8a-lock", "home-4bay");
+    let c = nas(
+        &root.state(),
+        &["share", "create", "media", "--volume", "volume1"],
+    );
+    assert_eq!(c.code, 0, "{}", c.env);
+    start_smart(&root, "disk1", "0");
+    let free = nas(&root.state(), &["doctor"]);
+    let base = at_rev(&root);
+    let snap = root.snapshot();
+    let listing = unlocked_listing(&root);
+    let lock = root.hold_state_lock();
+    for round in 0..3 {
+        let d = nas(&root.state(), &["doctor"]);
+        assert_eq!(seen_rev(&d.env, &[&base], "held"), None, "round {round}");
+        for id in ROWS {
+            let r = row(&d.env, id);
+            assert_eq!(
+                r["title"],
+                json!("Cannot take a consistent snapshot"),
+                "{r}"
+            );
+        }
+        for id in LOCK_FREE_ROWS {
+            assert_eq!(row(&d.env, id), row(&free.env, id), "{id}: round {round}");
+        }
+        assert_eq!(status(&free.env, "state.lock"), "ok");
+        assert_ne!(status(&d.env, "state.lock"), "ok", "{}", d.env);
+        for id in SNAPSHOT_ROWS {
+            assert_eq!(status(&free.env, id), "ok", "{id}");
+            assert_eq!(status(&d.env, id), "skip", "{id}: {}", d.env);
+        }
+        assert!(
+            unlocked_listing(&root) == listing,
+            "round {round}: doctor created or changed a file"
+        );
+    }
+    drop(lock);
+    assert_eq!(
+        seen_rev(&nas(&root.state(), &["doctor"]).env, &[&base], "released"),
+        Some(base.rev)
+    );
+    assert!(root.snapshot() == snap);
+}
+
+/// J8a (b): a settle commit placed between known points. The test holds a
+/// shared `state.lock`, starts the settle (it cannot commit) and runs the
+/// doctor in between: each run takes its snapshot and reports exactly the
+/// revision before the settle. Once released the settle commits and the
+/// doctor reports exactly the next revision. Then free-running rounds of a
+/// settle and three doctors at once: each doctor either skipped all six rows
+/// or reports the six rows (incl. `audit.size` bytes and lines) of one of
+/// the two revisions that existed, never a mix.
+#[test]
+fn j8a_doctor_around_a_settle_commit_reports_exactly_one_existing_revision() {
+    let root = seeded("m31-j8a-bar", "home-4bay");
+    let c = nas(
+        &root.state(),
+        &["share", "create", "media", "--volume", "volume1"],
+    );
+    assert_eq!(c.code, 0, "{}", c.env);
+    let id = start_smart(&root, "disk1", "0");
+    let before = at_rev(&root);
+    assert_eq!(
+        status(&nas(&root.state(), &["doctor"]).env, "job.unsettled"),
+        "warn"
+    );
+
+    let shared = hold_shared(&root);
+    let settle = nas_spawn(&root.state(), &["job", "settle", &id.to_string()]);
+    for round in 0..2 {
+        let d = nas(&root.state(), &["doctor"]);
+        assert_eq!(
+            seen_rev(&d.env, &[&before], "settle pending"),
+            Some(before.rev),
+            "round {round}: a doctor between the settle's start and its commit"
+        );
+    }
+    assert_eq!(root.revision(), before.rev, "the settle cannot commit yet");
+    drop(shared);
+    let mut s = nas_wait(settle);
+    if s.is_busy() {
+        // It waited past its lock timeout on a slow machine and changed
+        // nothing; run it again.
+        s = nas(&root.state(), &["job", "settle", &id.to_string()]);
+    }
+    assert_eq!(s.code, 0, "{}", s.env);
+    assert_eq!(s.env["data"]["job"]["phase"], json!("succeeded"));
+    let after = at_rev(&root);
+    assert_eq!(after.rev, before.rev + 1);
+    assert_ne!(after.rows, before.rows);
+    assert_eq!(after.rows[4]["status"], json!("ok"), "job.unsettled after");
+
+    let mut snapshots = 0;
+    for round in 0..4 {
+        let id = start_smart(&root, "disk1", "0");
+        let base = at_rev(&root);
+        let mut kids = vec![nas_spawn(
+            &root.state(),
+            &["job", "settle", &id.to_string()],
+        )];
+        for _ in 0..3 {
+            kids.push(nas_spawn(&root.state(), &["doctor"]));
+        }
+        let mut runs: Vec<acc::Run> = kids.into_iter().map(nas_wait).collect();
+        let s = runs.remove(0);
+        if s.is_busy() {
+            let s = nas(&root.state(), &["job", "settle", &id.to_string()]);
+            assert_eq!(s.code, 0, "round {round}: {}", s.env);
+        } else {
+            assert_eq!(s.code, 0, "round {round}: {}", s.env);
+        }
+        let next = at_rev(&root);
+        assert_eq!(next.rev, base.rev + 1, "round {round}");
+        for d in &runs {
+            if let Some(rev) = seen_rev(&d.env, &[&base, &next], &format!("round {round}")) {
+                assert!(rev == base.rev || rev == next.rev);
+                snapshots += 1;
+            }
+        }
+    }
+    eprintln!("free-running doctor runs with a snapshot: {snapshots} of 12");
 }
 
 // ===========================================================================
@@ -413,6 +622,78 @@ fn j14_doctor_on_home_4bay_six_rows_ok_and_no_byte_changes() {
         assert_eq!(status(&d.env, id), "ok", "{id}: {}", d.env);
     }
     assert!(root.snapshot() == snap, "doctor wrote");
+}
+
+/// J14 thresholds on the real binary, both sides of each (the doctor test
+/// backend covers the same edges in `crates/nasone-doctor/tests/doctor_v3.rs`
+/// `volume_usage_thresholds_both_sides`, `audit_size_thresholds_both_sides`,
+/// `audit_size_byte_threshold_both_sides`): `storage.volume.usage` just below
+/// and at 80 % and 90 % of `size_bytes`; `audit.size` at 99,999 and 100,000
+/// lines and at 64 MiB - 1 and 64 MiB. The audit rows only measure the file
+/// (length, LF count), so it is padded with empty lines after the chain.
+#[test]
+fn j14_doctor_thresholds_on_the_real_binary_both_sides() {
+    let root = seeded("m31-j14thr", "home-4bay");
+    let pristine = root.state_doc();
+    let size = pristine["volumes"][0]["size_bytes"].as_u64().expect("size");
+    let at = |pct: u64| size / 100 * pct;
+    for (used, want) in [
+        (at(80) - 1, "ok"),
+        (at(80), "warn"),
+        (at(90) - 1, "warn"),
+        (at(90), "fail"),
+    ] {
+        let mut doc = pristine.clone();
+        doc["volumes"][0]["used_bytes"] = json!(used);
+        std::fs::write(root.state_json(), serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        let snap = root.snapshot();
+        let d = nas(&root.state(), &["doctor"]);
+        assert_eq!(status(&d.env, "state.file"), "ok", "{}", d.env);
+        assert_eq!(
+            status(&d.env, "storage.volume.usage"),
+            want,
+            "used {used} of {size}: {}",
+            d.env
+        );
+        assert!(root.snapshot() == snap, "doctor wrote");
+    }
+    std::fs::write(
+        root.state_json(),
+        serde_json::to_vec_pretty(&pristine).unwrap(),
+    )
+    .unwrap();
+
+    let chain = std::fs::read(root.audit()).expect("audit");
+    let lf = chain.iter().filter(|b| **b == b'\n').count();
+    let padded = |lines: usize| {
+        let mut b = chain.clone();
+        b.resize(chain.len() + (lines - lf), b'\n');
+        b
+    };
+    for (lines, want) in [(99_999, "ok"), (100_000, "warn")] {
+        std::fs::write(root.audit(), padded(lines)).unwrap();
+        let d = nas(&root.state(), &["doctor"]);
+        let r = row(&d.env, "audit.size");
+        assert_eq!(r["status"], json!(want), "{lines} lines: {r}");
+        assert_eq!(r["evidence"]["lines"], json!(lines), "{r}");
+    }
+    const MIB64: usize = 64 * 1024 * 1024;
+    for (bytes, want) in [(MIB64 - 1, "ok"), (MIB64, "warn")] {
+        // One long line after the chain: few lines, the byte size decides.
+        let mut b = chain.clone();
+        b.resize(bytes - 1, b'x');
+        b.push(b'\n');
+        std::fs::write(root.audit(), &b).unwrap();
+        let d = nas(&root.state(), &["doctor"]);
+        let r = row(&d.env, "audit.size");
+        assert_eq!(r["status"], json!(want), "{bytes} bytes: {r}");
+        assert_eq!(r["evidence"]["bytes"], json!(bytes), "{r}");
+        if want == "warn" {
+            assert_eq!(r["evidence"]["lines"], Value::Null, "no line count: {r}");
+        } else {
+            assert_eq!(r["evidence"]["lines"], json!(lf + 1), "{r}");
+        }
+    }
 }
 
 #[test]
@@ -755,55 +1036,10 @@ fn j13_batch2_profile_unmigrated_reads_work_and_everything_else_is_older() {
     assert_doctor_on_v2(root);
 }
 
-/// J12: a batch-2 write before the commit point is migrated with the rest;
-/// one after it is refused as newer.
-#[test]
-#[ignore = "needs the batch-2 nas (2ccfc3f): run by `cargo xtask accept`"]
-fn j12_batch2_writer_before_the_migrate_is_kept_and_after_it_is_newer() {
-    let root = Root::new("m31-j12w");
-    b2_ok(&root, &["init", "--seed", "home-4bay"]);
-    for round in 0..4 {
-        let name = format!("w{round}");
-        let lock = root.hold_state_lock();
-        let create = ["share", "create", name.as_str(), "--volume", "volume1"];
-        let b2_first = round % 2 == 0;
-        let mut kids = Vec::new();
-        let spawn_b2 = || b2_spawn(&root.state(), &create);
-        if b2_first {
-            kids.push(spawn_b2());
-            kids.push(nas_spawn(&root.state(), &["migrate"]));
-        } else {
-            kids.push(nas_spawn(&root.state(), &["migrate"]));
-            kids.push(spawn_b2());
-        }
-        lock.release_after_children_queue(&mut kids, Duration::from_millis(400));
-        let mut runs: Vec<acc::Run> = kids.into_iter().map(nas_wait).collect();
-        let (w, m) = if b2_first {
-            (runs.remove(0), runs.remove(0))
-        } else {
-            let m = runs.remove(0);
-            (runs.remove(0), m)
-        };
-        assert_eq!(m.code, 0, "round {round}: {}", m.env);
-        let wrote = w.code == 0;
-        if !wrote {
-            assert!(
-                matches!(w.err_code(), "E_STATE_VERSION" | "E_BUSY"),
-                "round {round}: {}",
-                w.env
-            );
-        }
-        assert_eq!(root.share_names().contains(&name), wrote, "round {round}");
-        assert_eq!(root.schema(), CURRENT_SCHEMA);
-        assert_eq!(migrate_line_count(&root), 1, "round {round}");
-        let v = nas(&root.state(), &["audit", "verify"]);
-        assert_eq!(v.env["data"]["status"], json!("complete"), "{}", v.env);
-        if round == 0 {
-            // Later rounds start from v3: the batch-2 writer is newer.
-            assert_b2_refuses_newer(&root, &create);
-        }
-    }
-}
+// J12 old-writer ordering (writer before / after the migrate commit, each
+// on its own fresh v2 fixture), double migrate and the v1 fault matrix are
+// in `x301a.rs` (`j12_batch2_writer_*`, `j12_batch2_profile_two_*`,
+// `j12_batch1_profile_faults_*`).
 
 /// J12: faults at the v2→v3 step of a batch-2 profile: before the commit
 /// point nothing changes; after it `E_PARTIAL` at v3 and a re-run completes

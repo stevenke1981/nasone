@@ -23,8 +23,8 @@ use nasone_core::backend::{
     WriteError, WriteOutcome, require_v3,
 };
 use nasone_core::domain::{
-    Disk, DiskHealth, DiskStatus, Job, JobPhase, Name, Revision, Share, ShareInput, ShareV2,
-    SmartAttributes, Uid,
+    Disk, DiskHealth, DiskStatus, Job, JobPhase, Name, Pool, PoolStatus, Raid, Revision, Share,
+    ShareInput, ShareV2, SmartAttributes, Uid, Volume, VolumeFs,
 };
 use nasone_core::error::{ErrorCode, NasError, reason};
 use nasone_core::token::TokenKey;
@@ -42,6 +42,8 @@ pub struct V3State {
     pub next_uid: Uid,
     pub shares: Vec<ShareV2>,
     pub disks: Vec<Disk>,
+    pub pools: Vec<Pool>,
+    pub volumes: Vec<Volume>,
     pub jobs: Vec<Job>,
     pub consumed_nonces: Vec<ConsumedNonce>,
     pub approvals: Vec<ApprovalRecord>,
@@ -210,6 +212,14 @@ impl View for Snap<'_> {
         self.v3()?;
         Ok(&self.st.disks)
     }
+    fn pools(&self) -> Result<&[Pool], NasError> {
+        self.v3()?;
+        Ok(&self.st.pools)
+    }
+    fn volumes(&self) -> Result<&[Volume], NasError> {
+        self.v3()?;
+        Ok(&self.st.volumes)
+    }
     fn jobs(&self) -> Result<&[Job], NasError> {
         self.v3()?;
         Ok(&self.st.jobs)
@@ -285,6 +295,17 @@ impl Txn for Snap<'_> {
         *slot = disk;
         Ok(())
     }
+    fn update_pool(&mut self, pool: Pool) -> Result<(), NasError> {
+        self.v3()?;
+        let slot = self
+            .st
+            .pools
+            .iter_mut()
+            .find(|p| p.uid == pool.uid)
+            .ok_or_else(|| NasError::not_found("no such pool"))?;
+        *slot = pool;
+        Ok(())
+    }
     fn start_job(&mut self, job: Job) -> Result<(), NasError> {
         self.v3()?;
         if job.phase != JobPhase::Running || job.id >= self.st.next_uid {
@@ -355,6 +376,8 @@ impl MemV3 {
             next_uid: Uid::from(disks) + 1,
             shares: Vec::new(),
             disks: (1..=disks).map(|n| disk(Uid::from(n), n)).collect(),
+            pools: Vec::new(),
+            volumes: Vec::new(),
             jobs: Vec::new(),
             consumed_nonces: Vec::new(),
             approvals: Vec::new(),
@@ -413,6 +436,43 @@ impl MemV3 {
 
     pub fn faults(&self, f: impl FnOnce(&mut Faults)) {
         f(&mut lock(&self.files).faults);
+    }
+
+    /// Seeds the `home-4bay-degraded` shape (persisted, no audit): `pool1`
+    /// (RAID 5) over `disk1`..`disk3` with `disk2` failed, `degraded`, and
+    /// `volume1` on it; the other disks stay unused. Returns the pool and
+    /// the volume.
+    pub fn seed_degraded_pool(&self) -> (Pool, Volume) {
+        let mut f = lock(&self.files);
+        let pool_uid = f.state.next_uid;
+        let volume_uid = pool_uid + 1;
+        f.state.next_uid += 2;
+        let members: Vec<Uid> = f.state.disks.iter().take(3).map(|d| d.uid).collect();
+        for d in f.state.disks.iter_mut().take(3) {
+            d.pool = Some(pool_uid);
+            d.status = DiskStatus::InPool;
+        }
+        f.state.disks[1].status = DiskStatus::Failed;
+        let pool = Pool {
+            uid: pool_uid,
+            name: Name::new("pool1").unwrap_or_else(|_| unreachable!()),
+            raid: Raid::Raid5,
+            disks: members,
+            status: PoolStatus::Degraded,
+            size_bytes: 8_000_000_000_000,
+        };
+        let volume = Volume {
+            uid: volume_uid,
+            name: Name::new("volume1").unwrap_or_else(|_| unreachable!()),
+            pool: pool_uid,
+            fs: VolumeFs::Btrfs,
+            size_bytes: 6_000_000_000_000,
+            used_bytes: 1_000_000_000_000,
+        };
+        f.state.pools.push(pool.clone());
+        f.state.volumes.push(volume.clone());
+        f.state_bytes = serialize(&f.state);
+        (pool, volume)
     }
 
     /// Adds a share (persisted, no audit).
