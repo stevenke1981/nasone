@@ -1,0 +1,24 @@
+# L2-00 spike: standalone crate, intentionally NOT part of the main workspace.
+[workspace]
+
+[package]
+name = "elicitation-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "elic-server"
+path = "src/bin/elic_server.rs"
+
+[[bin]]
+name = "elic-client"
+path = "src/bin/elic_client.rs"
+
+[[bin]]
+name = "term-probe"
+path = "src/bin/term_probe.rs"
+
+[dependencies]
+rmcp = { version = "=3.12.1", default-features = false, features = ["server", "client", "macros", "transport-io", "elicitation"] }
+tokio = { version = "=1.52.1", features = ["rt-multi-thread", "macros", "io-std", "process", "time", "io-util"] }
