@@ -81,11 +81,13 @@ fn g2_duplicate_cli_then_mcp_and_reverse_have_equal_errors() {
         second_mcp["error"]["retryable"]
     );
 
-    // Exactly one share and one audit line in each root.
+    // Exactly one share and one commit in each root; the duplicate is not
+    // a commit (the log is `chain_start` + that commit).
     for r in [&a, &b] {
         let l = nas(&r.state(), &["share", "list"]);
         assert_eq!(shares_of(&l.env), ["media"]);
-        assert_eq!(r.audit_lines().len(), 1);
+        assert_eq!(r.commit_lines().len(), 1);
+        assert_eq!(r.audit_lines().len(), 2);
     }
 }
 
@@ -187,8 +189,13 @@ fn g3_concurrent_different_names_both_kept() {
     assert_eq!(shares_of(&l.env).len(), pairs * 2);
     assert_eq!(l.env["meta"]["revision"], json!(pairs * 2));
 
-    let audit = root.audit_lines();
+    let audit = root.commit_lines();
     assert_eq!(audit.len(), pairs * 2, "one audit line per commit");
+    assert_eq!(
+        root.audit_lines().len(),
+        pairs * 2 + 1,
+        "only chain_start besides"
+    );
     let mut revs: Vec<u64> = audit
         .iter()
         .map(|a| a["revision"].as_u64().expect("revision"))
@@ -233,9 +240,14 @@ fn g4_concurrent_same_name_exactly_one_wins() {
         assert_eq!(l.env["meta"]["revision"], json!(round + 1));
     }
     assert_eq!(
-        root.audit_lines().len(),
+        root.commit_lines().len(),
         rounds,
         "one audit line per winner"
+    );
+    assert_eq!(
+        root.audit_lines().len(),
+        rounds + 1,
+        "only chain_start besides"
     );
 }
 
@@ -256,7 +268,9 @@ fn g5_smoke_through_acceptance_harness() {
             "nas_audit_verify",
             "nas_doctor_run",
             "nas_share_create",
+            "nas_share_get",
             "nas_share_list",
+            "nas_share_update",
             "nas_system_info"
         ]
     );
@@ -638,11 +652,22 @@ fn g11_deleted_middle_audit_line() {
         .lines()
         .filter(|l| !l.contains("\"revision\":2,") && !l.contains("\"revision\":2}"))
         .collect();
-    assert_eq!(kept.len(), 3);
+    assert_eq!(kept.len(), 4, "chain_start and commits 1, 3, 4");
     std::fs::write(root.audit(), kept.join("\n") + "\n").unwrap();
 
+    // On a v2 chain a deleted line also breaks the hash chain: doctor fails
+    // (`audit.chain`) and still reports the revision gap (`audit.gap`).
     let d = nas(&root.state(), &["doctor", "--json"]);
-    assert_eq!(d.code, 20, "{}", d.env);
+    assert_eq!(d.code, 21, "{}", d.env);
+    let chain = doctor_check(&d.env, "audit.chain");
+    assert_eq!(chain["status"], json!("fail"), "{chain}");
+    let codes: Vec<&str> = chain["evidence"]["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .filter_map(|f| f["code"].as_str())
+        .collect();
+    assert!(codes.contains(&"prev_mismatch"), "{chain}");
     let ev = audit_evidence(&d.env);
     assert_eq!(ev["state_revision"], json!(4));
     assert_eq!(
@@ -668,13 +693,6 @@ fn g11_deleted_middle_audit_line() {
     );
 }
 
-/// Makes the audit append fail for real: `audit.jsonl` is a directory.
-fn break_audit(root: &Root) {
-    let p = root.audit();
-    let _ = std::fs::remove_file(&p);
-    std::fs::create_dir(&p).expect("mkdir audit.jsonl");
-}
-
 fn assert_partial(env: &Value, revision: u64) {
     assert_eq!(env["ok"], json!(false), "{env}");
     let e = &env["error"];
@@ -687,10 +705,15 @@ fn assert_partial(env: &Value, revision: u64) {
 
 #[test]
 fn g11_audit_append_failure_is_e_partial_via_cli() {
+    // The append fails after the state replacement (ADR-002 §9 / K16: the
+    // mock's `audit_append` fault point, not a hand-made broken file).
     let root = Root::with_shares("g11pc", 1);
-    break_audit(&root);
 
-    let r = nas_create(&root.state(), "half");
+    let r = nas_env(
+        &root.state(),
+        &create_args_ref("half"),
+        &[(FAULT, "audit_append")],
+    );
     assert_eq!(r.code, 10, "{}", r.env);
     assert_partial(&r.env, 2);
     assert_eq!(r.env["data"], Value::Null);
@@ -712,9 +735,8 @@ fn g11_audit_append_failure_is_e_partial_via_cli() {
 #[test]
 fn g11_audit_append_failure_is_e_partial_via_mcp() {
     let root = Root::with_shares("g11pm", 1);
-    break_audit(&root);
 
-    let mut p = root.mcp(&[]);
+    let mut p = spawn_mcp_env(&root.state(), &[], &[(FAULT, "audit_append")]);
     let e = mcp_create(&mut p, "half");
     assert_partial(&e, 2);
     let l = mcp_call(&mut p, "nas_share_list", json!({}));
@@ -723,10 +745,8 @@ fn g11_audit_append_failure_is_e_partial_via_mcp() {
 }
 
 // ---------------------------------------------------------------------------
-// Fault injection (ADR-002 §9): NASONE_MOCK_FAULT=<point>[:once]. These are
-// the NASONE_MOCK_FAULT versions of the hand-made failures above (audit.jsonl
-// as a directory). The mock's reader is C2-02; until it lands they are
-// ignored and the hand-made tests keep the coverage.
+// Fault injection (ADR-002 §9): NASONE_MOCK_FAULT=<point>[:once], read by the
+// mock (C2-02) and only passed to the child process under test.
 // ---------------------------------------------------------------------------
 
 const FAULT: &str = "NASONE_MOCK_FAULT";

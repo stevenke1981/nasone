@@ -30,7 +30,7 @@ pub struct RegistryEnv {
 }
 
 /// Opens the mock backend for `profile` under `state_dir`. Creates nothing
-/// (only `Backend::init` does).
+/// (only the init entry points do).
 pub fn open_backend(state_dir: &Path, profile: &str) -> Result<Arc<dyn Backend>, NasError> {
     let backend = MockBackend::new(state_dir, profile)?;
     Ok(Arc::new(backend))
@@ -161,34 +161,6 @@ impl Maintenance for BackendMaintenance {
     }
 }
 
-/// The mock's maintenance entry points, except that `nas init` keeps
-/// creating a v1 profile for now: until the C2-03 v2 share handlers are
-/// registered, `share.create` on a v2 profile answers `E_STATE_VERSION`
-/// newer, so a v2 `init` would leave the profile unwritable. `init_v2` answers `E_UNSUPPORTED`
-/// and `nas init` falls back to the first-batch initializer; `nas migrate`
-/// upgrades the profile. Remove this wrapper when v2 writes work.
-struct MockMaintenance(BackendMaintenance);
-
-impl Maintenance for MockMaintenance {
-    fn init_v2(&self, _seed: &str) -> Result<Revision, WriteError> {
-        Err(WriteError::Uncommitted(NasError::unsupported(
-            "v2 init through `nas init` waits for the C2-03 v2 share handlers",
-        )))
-    }
-    fn migrate(&self) -> Result<Revision, WriteError> {
-        self.0.migrate()
-    }
-    fn rotate_key(&self) -> Result<Revision, WriteError> {
-        self.0.rotate_key()
-    }
-    fn repair_audit(&self) -> Result<RepairOutcome, WriteError> {
-        self.0.repair_audit()
-    }
-    fn reanchor_audit(&self) -> Result<ReanchorOutcome, WriteError> {
-        self.0.reanchor_audit()
-    }
-}
-
 /// The composition used by the `nas` binary.
 #[derive(Debug, Default)]
 pub struct Production {
@@ -247,9 +219,7 @@ impl Compose for Production {
         let backend = MockBackend::new(state_dir, profile)?
             .with_maintenance_request(request.request_id.clone(), request.actor.clone());
         self.note_backend(&backend);
-        Ok(Box::new(MockMaintenance(BackendMaintenance(Arc::new(
-            backend,
-        )))))
+        Ok(Box::new(BackendMaintenance(Arc::new(backend))))
     }
 }
 

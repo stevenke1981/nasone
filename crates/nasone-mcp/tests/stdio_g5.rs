@@ -47,7 +47,8 @@ impl TempState {
     fn initialised(tag: &str) -> Self {
         let s = Self::new(tag);
         let backend = MockBackend::new(&s.0, "default").expect("mock backend");
-        assert_eq!(backend.init("home-4bay").expect("init"), 0);
+        // What `nas init` creates: a v2 profile (ADR-002 §7).
+        assert_eq!(backend.init_v2("home-4bay").expect("init_v2"), 0);
         s
     }
 
@@ -135,7 +136,9 @@ fn g5_protocol_and_tool_calls_over_stdio() {
             "nas_audit_verify",
             "nas_doctor_run",
             "nas_share_create",
+            "nas_share_get",
             "nas_share_list",
+            "nas_share_update",
             "nas_system_info"
         ]
     );
@@ -216,10 +219,14 @@ fn g5_protocol_and_tool_calls_over_stdio() {
 
     finish(p);
 
-    // The committed write left exactly one audit line.
+    // The committed write left exactly one audit line after `chain_start`.
     let audit = std::fs::read_to_string(state.path().join("profiles/default/audit.jsonl"))
         .expect("audit file");
-    assert_eq!(audit.lines().count(), 1, "{audit}");
+    let kinds: Vec<Value> = audit
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("audit line")["kind"].clone())
+        .collect();
+    assert_eq!(kinds, [json!("chain_start"), json!("commit")], "{audit}");
 }
 
 /// Sends `line`, expects one JSON-RPC error `code` with `id: null`, then a
@@ -260,6 +267,8 @@ fn unidentifiable_invalid_request_gets_minus_32600_with_null_id() {
 #[test]
 fn g9_max_risk_read_refuses_direct_write_calls() {
     let state = TempState::initialised("g9");
+    let audit_path = state.path().join("profiles/default/audit.jsonl");
+    let audit_before = std::fs::read(&audit_path).expect("audit");
     let mut p = spawn(&state, &["--max-risk", "read"]);
     p.initialize();
     let names = tool_names(&mut p);
@@ -281,8 +290,9 @@ fn g9_max_risk_read_refuses_direct_write_calls() {
         "nothing was created: {env}"
     );
     finish(p);
-    assert!(
-        !state.path().join("profiles/default/audit.jsonl").exists(),
+    assert_eq!(
+        std::fs::read(&audit_path).expect("audit"),
+        audit_before,
         "refused calls write nothing"
     );
 }

@@ -5,7 +5,7 @@ use std::io::Write;
 
 use nasone_core::backend::WriteError;
 use nasone_core::envelope::API_VERSION;
-use nasone_core::error::{ErrorCode, NasError};
+use nasone_core::error::NasError;
 use nasone_core::registry::Risk;
 
 use crate::compose::MaintenanceRequest;
@@ -97,16 +97,8 @@ pub(crate) fn init(s: &mut Session<'_, '_>, seed: &str, err: &mut dyn Write) -> 
         Ok(m) => m,
         Err(e) => return s.failure(CAP_INIT, e),
     };
-    // v2 init: state, `chain_start`, then the key (ADR-002 §7). A backend
-    // that answers E_UNSUPPORTED (the production mock until v2 writes work,
-    // see `compose::MockMaintenance`) keeps the first-batch init.
+    // v2 init: state, `chain_start`, then the key (ADR-002 §7).
     let result = match maintenance.init_v2(seed) {
-        Err(WriteError::Uncommitted(e)) if e.code == ErrorCode::Unsupported => {
-            match s.rt.compose.backend(&state_dir, &resolved.profile.name) {
-                Ok(b) => b.init(seed),
-                Err(e) => Err(e),
-            }
-        }
         Err(WriteError::Uncommitted(e)) => Err(e),
         Err(WriteError::Committed { revision, source }) => Err(NasError::partial(
             format!(
