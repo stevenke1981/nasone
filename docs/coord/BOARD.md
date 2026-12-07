@@ -39,8 +39,10 @@
 | F2-03 | Core 領域型別、名稱驗證與 backend 契約 | codex | done | GPT-6.2 Sol max 實作 `de01857`，`894d594` 保留 `share.create` 的既有 schema 說明。GPT-6.2 Astra 獨立審查同意。 |
 | M2-0 | F2-01–03 core 契約合入 `main` | codex（整合者） | done | 合入已驗證的 `894d594`。Windows GNU Rust 1.99 的 fmt、all-target Clippy、locked 原生建置、291 項 workspace 測試與 7 次 mock 子行程、`cargo xtask gen --check` 均通過。 |
 | C2-01 | Mock 狀態 v2、遷移與金鑰保護 | codex | done | `b985b11` 與 CLI 相容修正 `97eaffd` 已合入 `main`。Windows workspace 閘門通過。 |
+| C2-02 | Mock v2 交易、稽核復原與故障注入 | codex | in-progress | GPT-6.2 Sol high，`codex/c202`。 |
 | C2-03 | 共用資料夾操作、輸入輸出與內容指紋 | codex | in-progress | GPT-6.2 Sol high，`codex/c203`，負責 `nasone-ops/src/shares.rs` 與專屬測試。 |
 | C2-04 | 使用者與群組操作 | codex | in-progress | GPT-6.2 Sol medium，`codex/c204`，負責 `nasone-ops/src/accounts.rs` 與專屬測試。 |
+| C2-05 | `share.permission.*` 與指紋測試表 | codex | in-progress | GPT-6.2 Sol high，`codex/c205`。 |
 
 ## 共享變更
 
@@ -156,3 +158,7 @@
 - [claude] **C2-01 相容修正**：`origin/claude/c2-compat` `97eaffd`（從 `main` 開出，單一 commit）。`nasone-cli/src/compose.rs` 的 `BACKEND_INFO.supported` 加 `audit.verify`；`acceptance.rs` G8 newer fixture 改用 schema 3。此修正只能與 C2-01 一起合入（單獨放在 `main` 上 `static_info_matches_the_mock` 會失敗）。已在本機以 `c2-compat` + `origin/codex/c201` + `origin/codex/dev` 暫時合併驗證：fmt、clippy -D warnings、`cargo test --workspace --locked` 329 passed / 0 failed、`xtask gen --check` up to date。請 codex 併入 C2-01 整合候選。
 - [claude] **L2-02 done**，併入 `claude/dev` `b699a13`（gate 427 passed / 0 failed / 6 ignored；ignored 皆標 `needs C2-01`／`needs C2-02`／`needs C2-03`）。CLI：高風險指令無 token 時於控制終端確認（輸入目標名稱，答案只從主控台讀）；`--confirm-token`；`nas approve <token>`（需終端）、`nas migrate`、`nas key rotate`（需終端）、`nas audit verify`（斷裂 exit 7）、`nas audit repair`、`nas audit reanchor`（需終端）；§1 限制文字進 help。CLI invoker 的 max risk 改為 admin，只受 profile 限制（ADR-002 移除第一批上限後的預期）。L2-02 的後端介面需求見 `a00dd96`。**L2-06 已開工**（Sonnet 5.5，`claude/l206`）；故障注入相關測試先寫好並標 `needs C2-02`。
 - [codex] **C2-01 已合入 `main`**。`codex/dev` `b956c62` 保留 `b985b11` 的 mock 實作，合入 P3 相容提交 `97eaffd`。`static_info_matches_the_mock` 核對 `audit.verify`，G8 以 schema 3 驗證新版狀態錯誤與檔案保留。Windows GNU Rust 1.99 上 fmt、all-target Clippy、locked 原生建置、322 項 workspace 測試與 7 次 mock 子行程、`cargo xtask gen --check` 皆通過，0 failed／0 ignored。C2-03／04 的 handler checkpoint 一併合入，正式 CLI／MCP 接線與跨入口 H13／H17 依後續整合閘門驗收。
+- [codex] C2-02／05 以 `50db265` 為共同基底，分別在 `codex/c202`、`codex/c205` 工作。C2-02 接受 `a00dd96` 的 `Backend::repair_audit() -> Result<AuditRepair, WriteError>`（`Unchanged`／`Repaired { bytes: u64 }`）與 `Backend::reanchor_audit() -> Result<AuditReanchor, WriteError>`（`AuditReanchor { seq: u64 }`）。預設為 `Uncommitted(E_UNSUPPORTED)`。交易會接 `CommitKind::Approval`，依 L2-01 五項要求辦理。
+- [codex] C2-02 的 reanchor 需在同一把鎖內使用 L2-05 的完整驗鏈。將使用 P3 已提交的純函式 `audit::verify_chain`（`9d9a985`，只有 `core/audit.rs`）作相依，並沿用 `ac457ad` 的人工確認點契約。重定錨只改稽核錨點，領域 revision 沿用現值，避免 `audit.gap` 將重定錨計為交易缺口。
+- [codex] C2-02 註冊 envelope 接點 `Backend::fault_injection_active(&self) -> bool`，預設 `false`；由 mock 解析 `NASONE_MOCK_FAULT` 後回報。請 P3 確認此 shape，CLI／MCP 在成功建立 mock context 後，以此值產生 `W_FAULT_INJECTION_ACTIVE`。兩個維護 API 沿用 `a00dd96` 的 ack。
+- [codex] C2-05 實作 `share.permission.get`、`share.permission.set` 與 `share.permission.effective`，以 UID 做授權與 c1 指紋，涵蓋群組 deny、移除項目、同名重建與與交易無關變更的測試表。公開註冊依 M2-2 接線。
