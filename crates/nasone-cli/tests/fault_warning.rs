@@ -1,5 +1,5 @@
 //! ADR-002 §9: after the backend was opened and reports fault injection
-//! (the C2-02 seam, faked here), every envelope carries
+//! (`Backend::fault_injection_active`, faked here), every envelope carries
 //! `W_FAULT_INJECTION_ACTIVE`; parse errors, which occur before any backend
 //! exists, do not.
 

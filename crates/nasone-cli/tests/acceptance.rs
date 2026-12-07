@@ -758,7 +758,6 @@ fn has_warning(env: &Value, code: &str) -> bool {
 }
 
 #[test]
-#[ignore = "needs C2-02"]
 fn fault_audit_append_is_e_partial_via_cli() {
     let root = Root::with_shares("fpc", 1);
     let r = nas_env(
@@ -776,7 +775,6 @@ fn fault_audit_append_is_e_partial_via_cli() {
 }
 
 #[test]
-#[ignore = "needs C2-02"]
 fn fault_audit_append_is_e_partial_via_mcp() {
     let root = Root::with_shares("fpm", 1);
     let mut p = spawn_mcp_env(&root.state(), &[], &[(FAULT, "audit_append")]);
@@ -787,7 +785,6 @@ fn fault_audit_append_is_e_partial_via_mcp() {
 }
 
 #[test]
-#[ignore = "needs C2-02"]
 fn fault_once_fires_only_for_the_first_matching_point() {
     let root = Root::with_shares("fonce", 0);
     let mut p = spawn_mcp_env(&root.state(), &[], &[(FAULT, "audit_append:once")]);
@@ -798,7 +795,6 @@ fn fault_once_fires_only_for_the_first_matching_point() {
 }
 
 #[test]
-#[ignore = "needs C2-02"]
 fn fault_state_persist_leaves_state_bytes_unchanged() {
     let root = Root::with_shares("fsp", 1);
     let before = std::fs::read(root.state_json()).expect("state");
@@ -813,7 +809,6 @@ fn fault_state_persist_leaves_state_bytes_unchanged() {
 }
 
 #[test]
-#[ignore = "needs C2-02"]
 fn fault_lock_busy_reports_e_busy() {
     let root = Root::with_shares("flb", 1);
     let r = nas_env(
@@ -825,7 +820,6 @@ fn fault_lock_busy_reports_e_busy() {
 }
 
 #[test]
-#[ignore = "needs C2-02"]
 fn fault_unknown_point_is_e_validation() {
     let root = Root::with_shares("funk", 0);
     let r = nas_env(
@@ -846,7 +840,6 @@ fn create_args_ref(name: &str) -> Vec<&str> {
 }
 
 #[test]
-#[ignore = "needs C2-02"]
 fn fault_warning_is_on_every_envelope_via_both_entries() {
     let root = Root::with_shares("fwarn", 1);
     let env = [(FAULT, "state_persist")];

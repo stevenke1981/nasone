@@ -1,5 +1,5 @@
 //! In-memory backend implementing the v2 contract (ADR-002 §4.4, §6.2,
-//! §6.4) for invoker tests, until the real mock (C2-01/02) lands.
+//! §6.4) for invoker tests, with bytes and failures under test control.
 //!
 //! State and audit are held as bytes so tests can compare them byte for
 //! byte. Sealing, tail classification, refusal lines and repair use the core

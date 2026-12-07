@@ -419,12 +419,12 @@ pub struct Harness {
     /// v2 composition (MemV2 + fake maintenance) instead of the file backend.
     pub v2: Option<v2::V2Compose>,
     /// Pretend the backend reports `fault_injection_active` once it has been
-    /// opened (the C2-02 seam).
+    /// opened (`Backend::fault_injection_active`).
     pub fault_injection: bool,
 }
 
 /// Wraps a composition so that `fault_injection_active` turns true once
-/// `backend()` succeeded, like `Production` with the C2-02 mock.
+/// `backend()` succeeded, like `Production` with `NASONE_MOCK_FAULT` set.
 pub struct Faulty<'a> {
     pub inner: &'a dyn Compose,
     pub opened: std::sync::atomic::AtomicBool,

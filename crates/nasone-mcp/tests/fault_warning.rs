@@ -1,7 +1,7 @@
 //! ADR-002 §9: once the backend reports fault injection, every tool-call
 //! envelope carries `W_FAULT_INJECTION_ACTIVE` (exactly once). Uses a fake
 //! seam value; the real `NASONE_MOCK_FAULT` end to end is in the CLI
-//! acceptance tests (`needs C2-02`).
+//! acceptance tests (`fault_*`).
 
 mod common;
 mod support;

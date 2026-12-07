@@ -220,7 +220,6 @@ fn audit_verify_exits_7_on_a_broken_mock_chain() {
 }
 
 #[test]
-#[ignore = "needs C2-02: Backend::repair_audit on the mock"]
 fn audit_repair_on_the_mock() {
     let t = Tmp::new("repair");
     let s = t.state();
@@ -252,7 +251,6 @@ fn help_text_names_the_new_commands() {
 }
 
 #[test]
-#[ignore = "needs C2-02 write_v2 and C2-03 v2 share.create/share.delete wired on the mock"]
 fn share_delete_without_a_terminal_needs_token_and_approval() {
     let t = Tmp::new("delete");
     let s = t.state();

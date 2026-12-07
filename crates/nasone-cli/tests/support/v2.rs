@@ -1,8 +1,8 @@
 //! v2 test composition for L2-02: the in-memory v2 backend of the core tests
 //! (`MemV2`), a destructive `share.delete`, an admin capability with secret
 //! input, and a fake of the backend maintenance entry points (init_v2,
-//! migrate, rotate_key, repair_audit, reanchor_audit) until C2-01/C2-02
-//! deliver the real ones in the mock backend.
+//! migrate, rotate_key, repair_audit, reanchor_audit) whose failures tests
+//! can script; the real mock is covered by `l202_e2e`.
 
 #![allow(dead_code)]
 
