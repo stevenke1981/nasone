@@ -11,7 +11,8 @@ use nasone_core::domain::{Revision, Share, ShareName, SystemInfo};
 use nasone_core::envelope::{DataLoss, Envelope, Plan, PlanStep, ResourceRef};
 use nasone_core::error::{ErrorCode, NasError};
 use nasone_core::invoke::{
-    Actor, ActorKind, AuditSink, Ctx, FixedClock, InvokeRequest, Invoker, LocalInvoker, Via,
+    Actor, ActorKind, Approval, AuditSink, Ctx, FixedClock, InvokeRequest, Invoker, LocalInvoker,
+    Via,
 };
 use nasone_core::policy::{Profile, ResolvedProfile};
 use nasone_core::registry::{
@@ -468,12 +469,13 @@ fn dry_run_returns_plan_and_writes_nothing() {
             json!({"name": "media", "volume": "volume1"}),
             actor(),
         )
-        .with_dry_run(true),
+        .with_dry_run(Some(true)),
     );
     env.check_invariants().expect("invariants");
     assert!(env.ok && env.dry_run);
     assert!(env.data.is_none());
     let plan = env.plan.expect("plan");
+    assert_eq!(plan.confirmation, None, "write-level plans carry no token");
     assert_eq!(plan.affected, vec![ResourceRef::new("share", "media")]);
     assert_eq!(plan.data_loss, DataLoss::None);
     assert_eq!(env.meta.revision, Some(0));
@@ -515,10 +517,98 @@ fn dry_run_on_read_is_rejected() {
         assert_eq!(code(&env), Some(ErrorCode::Validation), "{v}");
         assert_eq!(reason(&env), json!("transport_field_not_supported"));
     }
+    // as a request field: Some(true) and Some(false) are both rejected,
+    // None is the only accepted value on read/probe (ADR-002 §9)
+    for id in ["system.info", "share.list"] {
+        for v in [Some(true), Some(false)] {
+            let env = h
+                .invoker
+                .invoke(InvokeRequest::new(id, json!({}), actor()).with_dry_run(v));
+            assert_eq!(code(&env), Some(ErrorCode::Validation), "{id} {v:?}");
+            assert_eq!(reason(&env), json!("transport_field_not_supported"));
+            assert_eq!(env.dry_run, v == Some(true));
+        }
+        let env = h
+            .invoker
+            .invoke(InvokeRequest::new(id, json!({}), actor()).with_dry_run(None));
+        assert!(env.ok, "{id}");
+        // MCP-style: explicit false survives from_raw_input and is rejected
+        let req = InvokeRequest::from_raw_input(id, json!({"dry_run": false}), actor())
+            .expect("well-typed");
+        assert_eq!(req.dry_run, Some(false));
+        let env = h.invoker.invoke(req);
+        assert_eq!(reason(&env), json!("transport_field_not_supported"), "{id}");
+    }
+    assert_nothing_written(&h);
+}
+
+#[test]
+fn dry_run_four_inputs_on_write() {
+    // unspecified, false, true and null, both in the raw input and as a
+    // request field (ADR-002 §9)
+    let h = harness();
+    let base = json!({"name": "media", "volume": "volume1"});
+    let with = |v: Value| {
+        let mut i = base.clone();
+        if let Value::Object(o) = &mut i {
+            o.insert("dry_run".into(), v);
+        }
+        i
+    };
+    let env = call(&h, "share.create", with(json!(true)));
+    assert!(env.ok && env.dry_run);
     let env = h
         .invoker
-        .invoke(InvokeRequest::new("system.info", json!({}), actor()).with_dry_run(true));
-    assert_eq!(reason(&env), json!("transport_field_not_supported"));
+        .invoke(InvokeRequest::new("share.create", base.clone(), actor()).with_dry_run(Some(true)));
+    assert!(env.ok && env.dry_run);
+    let env = call(&h, "share.create", with(Value::Null));
+    assert_eq!(reason(&env), json!("type_mismatch"));
+    assert_nothing_written(&h);
+    // a conflicting pair never executes
+    let env = h.invoker.invoke(
+        InvokeRequest::new("share.create", with(json!(false)), actor()).with_dry_run(Some(true)),
+    );
+    assert_eq!(reason(&env), json!("transport_field_conflict"));
+    assert!(env.dry_run);
+    assert_nothing_written(&h);
+    let env = call(&h, "share.create", with(json!(false)));
+    assert!(env.ok && !env.dry_run);
+    assert_eq!(audit_count(&h), 1);
+    let env = h.invoker.invoke(
+        InvokeRequest::new(
+            "share.create",
+            json!({"name": "other", "volume": "volume1"}),
+            actor(),
+        )
+        .with_dry_run(None),
+    );
+    assert!(env.ok && !env.dry_run);
+    assert_eq!(audit_count(&h), 2);
+}
+
+#[test]
+fn reserved_input_fields_are_rejected() {
+    let h = harness();
+    for (field, v) in [
+        ("approval", json!({"source": "terminal", "by": "me"})),
+        ("approval", json!(true)),
+        (
+            "actor",
+            json!({"kind": "human", "name": "me", "via": "cli"}),
+        ),
+        ("actor", Value::Null),
+    ] {
+        for id in ["share.create", "share.list", "share.wipe"] {
+            let mut input = json!({"name": "media", "volume": "volume1"});
+            if let Value::Object(o) = &mut input {
+                o.insert(field.into(), v.clone());
+            }
+            let env = call(&h, id, input);
+            assert_eq!(code(&env), Some(ErrorCode::Validation), "{id} {field}");
+            assert_eq!(reason(&env), json!("reserved_field"), "{id} {field}");
+        }
+    }
+    assert_nothing_written(&h);
 }
 
 #[test]
@@ -547,7 +637,7 @@ fn non_boolean_dry_run_never_executes() {
 }
 
 #[test]
-fn confirm_token_is_not_supported_in_first_batch() {
+fn confirm_token_is_only_for_high_risk() {
     let h = harness();
     // in the raw input
     let env = call(
@@ -713,25 +803,40 @@ fn unsupported_capability_on_backend() {
 }
 
 #[test]
-fn destructive_and_admin_are_always_refused() {
+fn destructive_and_admin_fail_closed_until_tokens_are_wired() {
     let admin = Profile {
         max_risk: Risk::Admin,
         ..Profile::builtin_default()
     };
     let h = harness_with(resolved(admin), Risk::Admin);
     for id in ["share.wipe", "system.reset"] {
-        for dry_run in [false, true] {
+        // no token: E_CONFIRMATION_REQUIRED / token_missing, plan stays null
+        for dry_run in [None, Some(false)] {
             let env = h
                 .invoker
                 .invoke(InvokeRequest::new(id, json!({}), actor()).with_dry_run(dry_run));
             env.check_invariants().expect("invariants");
-            assert_eq!(code(&env), Some(ErrorCode::PermissionDenied), "{id}");
-            assert_eq!(
-                env.error.as_ref().map(|e| e.details["rule"].clone()),
-                Some(json!("first_batch_cap"))
-            );
+            assert_eq!(code(&env), Some(ErrorCode::ConfirmationRequired), "{id}");
+            assert_eq!(reason(&env), json!("token_missing"));
+            assert!(env.plan.is_none());
+        }
+        // dry-run, or a token, or an approval: still refused
+        let reqs = [
+            InvokeRequest::new(id, json!({}), actor()).with_dry_run(Some(true)),
+            InvokeRequest::new(id, json!({}), actor()).with_confirm_token("nt1.x.y"),
+            InvokeRequest::new(id, json!({"confirm_token": "nt1.x.y"}), actor())
+                .with_approval(Approval::terminal("alice")),
+        ];
+        for req in reqs {
+            let env = h.invoker.invoke(req);
+            env.check_invariants().expect("invariants");
+            assert_eq!(code(&env), Some(ErrorCode::Unsupported), "{id}");
         }
     }
+    // the profile and process limits still apply first
+    let h = harness();
+    let env = call(&h, "share.wipe", json!({}));
+    assert_eq!(code(&env), Some(ErrorCode::PermissionDenied));
     assert_nothing_written(&h);
 }
 

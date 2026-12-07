@@ -83,7 +83,7 @@ fn front_end_flow() {
         actor.clone(),
     )
     .expect("request");
-    assert!(req.dry_run);
+    assert_eq!(req.dry_run, Some(true));
 
     let cap = reg.get(&req.capability).expect("cap");
     cap.validate_input(&req.input).expect("valid");
@@ -103,7 +103,7 @@ fn front_end_flow() {
         .expect_err("process max risk is read");
     assert_eq!(err.code, ErrorCode::PermissionDenied);
 
-    let env = Envelope::failure(cap.id(), "req-1", req.dry_run, err, meta());
+    let env = Envelope::failure(cap.id(), "req-1", req.dry_run == Some(true), err, meta());
     env.check_invariants().expect("invariants");
     assert_eq!(env.exit_code(), 5);
 
@@ -125,6 +125,6 @@ fn front_end_flow() {
     let out = cap.mcp_output_schema();
     assert_eq!(
         out["properties"]["api_version"]["const"],
-        json!("nasone/v1-draft")
+        json!("nasone/v2-draft")
     );
 }

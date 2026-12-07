@@ -2,15 +2,48 @@
 //! output and MCP `structuredContent`.
 //!
 //! `data`, `plan` and `error` are always serialized; absent values are `null`.
+//! `plan.confirmation` is always serialized too: `null` for write-level plans,
+//! `{ token, expires_at, approve_command }` for high-risk dry-runs (ADR-002
+//! K17, §4.1).
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::ops::Deref;
+
 use serde_json::{Value, json};
 
 use crate::error::{EXIT_OK, NasError};
 
 /// Current envelope API version.
-pub const API_VERSION: &str = "nasone/v1-draft";
+pub const API_VERSION: &str = "nasone/v2-draft";
+
+/// Stable warning codes (ADR-001 §3.2, ADR-002 §4.4, §6.4, §9).
+pub mod warning {
+    /// The backend is a simulation.
+    pub const W_SIMULATED: &str = "W_SIMULATED";
+    /// A refused high-risk request could not be recorded in the audit chain
+    /// (`details.reason` in the message: `audit_tail_pending`,
+    /// `audit_chain_broken`, or an I/O failure). The original refusal code is
+    /// kept.
+    pub const W_REFUSAL_NOT_RECORDED: &str = "W_REFUSAL_NOT_RECORDED";
+    /// The audit tail is `pending`: committed lines are not yet on disk; the
+    /// next committed write or `nas audit repair` completes it.
+    pub const W_AUDIT_TAIL_PENDING: &str = "W_AUDIT_TAIL_PENDING";
+    /// The audit chain is `broken`; writes are refused until
+    /// `nas audit reanchor`.
+    pub const W_AUDIT_CHAIN_BROKEN: &str = "W_AUDIT_CHAIN_BROKEN";
+    /// `NASONE_MOCK_FAULT` is set: the mock backend injects failures.
+    pub const W_FAULT_INJECTION_ACTIVE: &str = "W_FAULT_INJECTION_ACTIVE";
+
+    /// Every warning code defined by the contract.
+    pub const ALL: [&str; 5] = [
+        W_SIMULATED,
+        W_REFUSAL_NOT_RECORDED,
+        W_AUDIT_TAIL_PENDING,
+        W_AUDIT_CHAIN_BROKEN,
+        W_FAULT_INJECTION_ACTIVE,
+    ];
+}
 
 /// Reference to a resource affected by a plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -69,6 +102,66 @@ pub struct Plan {
     pub fingerprint: String,
 }
 
+/// How to redeem a high-risk plan: the signed plan token, its expiry and the
+/// command a human runs to approve it (ADR-002 §4.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Confirmation {
+    /// Plan token `nt1.<payload>.<mac>`.
+    pub token: String,
+    /// Expiry as RFC 3339 UTC.
+    pub expires_at: String,
+    /// Terminal command that approves the token, e.g. `nas approve nt1....`.
+    pub approve_command: String,
+}
+
+/// The plan as carried in the envelope: the capability's [`Plan`] plus the
+/// `confirmation` that only the invoker can add.
+///
+/// Serialized flat: `{ steps, affected, data_loss, reversible, fingerprint,
+/// confirmation }`; `confirmation` is always present and `null` for
+/// write-level plans. Capabilities produce a bare [`Plan`] and can therefore
+/// never mint a confirmation themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EnvelopePlan {
+    /// The capability's plan.
+    #[serde(flatten)]
+    pub plan: Plan,
+    /// Token and approval command for high-risk plans; `null` otherwise.
+    pub confirmation: Option<Confirmation>,
+}
+
+impl EnvelopePlan {
+    /// A plan without confirmation (write level).
+    pub fn new(plan: Plan) -> Self {
+        Self {
+            plan,
+            confirmation: None,
+        }
+    }
+
+    /// A plan with its confirmation (high-risk dry-run).
+    pub fn confirmed(plan: Plan, confirmation: Confirmation) -> Self {
+        Self {
+            plan,
+            confirmation: Some(confirmation),
+        }
+    }
+}
+
+impl Deref for EnvelopePlan {
+    type Target = Plan;
+
+    fn deref(&self) -> &Plan {
+        &self.plan
+    }
+}
+
+impl From<Plan> for EnvelopePlan {
+    fn from(plan: Plan) -> Self {
+        Self::new(plan)
+    }
+}
+
 /// Non-fatal warning attached to an envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Warning {
@@ -119,7 +212,7 @@ pub struct Envelope {
     /// Capability output on non-dry-run success; otherwise `null`.
     pub data: Option<Value>,
     /// Plan on dry-run success; otherwise `null`.
-    pub plan: Option<Plan>,
+    pub plan: Option<EnvelopePlan>,
     /// Error when `ok` is false; otherwise `null`.
     pub error: Option<NasError>,
     /// Warnings (may be empty).
@@ -150,11 +243,12 @@ impl Envelope {
         }
     }
 
-    /// Successful dry-run envelope carrying `plan`.
+    /// Successful dry-run envelope carrying `plan` (a bare [`Plan`] gets
+    /// `confirmation: null`).
     pub fn dry_run(
         capability: impl Into<String>,
         request_id: impl Into<String>,
-        plan: Plan,
+        plan: impl Into<EnvelopePlan>,
         meta: Meta,
     ) -> Self {
         Self {
@@ -164,7 +258,7 @@ impl Envelope {
             request_id: request_id.into(),
             dry_run: true,
             data: None,
-            plan: Some(plan),
+            plan: Some(plan.into()),
             error: None,
             warnings: Vec::new(),
             meta,
@@ -281,9 +375,21 @@ fn plan_schema() -> Value {
             "affected": { "type": "array", "items": resource_ref_schema() },
             "data_loss": { "type": "string", "enum": ["none", "possible", "certain"] },
             "reversible": { "type": "boolean" },
-            "fingerprint": { "type": "string" }
+            "fingerprint": { "type": "string" },
+            "confirmation": nullable(json!({
+                "type": "object",
+                "properties": {
+                    "token": { "type": "string" },
+                    "expires_at": { "type": "string" },
+                    "approve_command": { "type": "string" }
+                },
+                "required": ["token", "expires_at", "approve_command"],
+                "additionalProperties": false
+            }))
         },
-        "required": ["steps", "affected", "data_loss", "reversible", "fingerprint"],
+        "required": [
+            "steps", "affected", "data_loss", "reversible", "fingerprint", "confirmation"
+        ],
         "additionalProperties": false
     })
 }
@@ -433,7 +539,7 @@ mod tests {
         let v = serde_json::to_value(&e).unwrap_or_default();
         assert_eq!(keys(&v), ALL_KEYS);
         assert_eq!(v["ok"], json!(true));
-        assert_eq!(v["api_version"], json!("nasone/v1-draft"));
+        assert_eq!(v["api_version"], json!("nasone/v2-draft"));
         assert_eq!(v["plan"], Value::Null);
         assert_eq!(v["error"], Value::Null);
         assert_eq!(v["data"], json!({"shares": []}));
@@ -454,6 +560,63 @@ mod tests {
         assert_eq!(v["error"], Value::Null);
         assert_eq!(v["plan"]["data_loss"], json!("none"));
         assert_eq!(v["plan"]["steps"][0]["target"]["kind"], json!("share"));
+        assert_eq!(v["plan"]["confirmation"], Value::Null);
+        assert_eq!(
+            keys(&v["plan"]),
+            [
+                "affected",
+                "confirmation",
+                "data_loss",
+                "fingerprint",
+                "reversible",
+                "steps"
+            ]
+        );
+    }
+
+    #[test]
+    fn confirmed_plan_shape_and_roundtrip() {
+        let c = Confirmation {
+            token: "nt1.p.m".into(),
+            expires_at: "2026-12-07T00:10:00.000Z".into(),
+            approve_command: "nas approve nt1.p.m".into(),
+        };
+        let e = Envelope::dry_run(
+            "share.delete",
+            "r",
+            EnvelopePlan::confirmed(plan(), c.clone()),
+            meta(),
+        );
+        assert_eq!(e.check_invariants(), Ok(()));
+        let v = serde_json::to_value(&e).unwrap_or_default();
+        assert_eq!(
+            v["plan"]["confirmation"],
+            json!({
+                "token": "nt1.p.m",
+                "expires_at": "2026-12-07T00:10:00.000Z",
+                "approve_command": "nas approve nt1.p.m"
+            })
+        );
+        assert_eq!(v["plan"]["fingerprint"], json!("fp"));
+        let back: Envelope = serde_json::from_value(v).unwrap_or_else(|_| e.clone());
+        assert_eq!(back, e);
+        let p = back.plan.unwrap_or_else(|| EnvelopePlan::new(plan()));
+        assert_eq!(p.fingerprint, "fp", "deref to Plan");
+        assert_eq!(p.confirmation, Some(c));
+    }
+
+    #[test]
+    fn warning_codes_are_stable() {
+        assert_eq!(
+            warning::ALL,
+            [
+                "W_SIMULATED",
+                "W_REFUSAL_NOT_RECORDED",
+                "W_AUDIT_TAIL_PENDING",
+                "W_AUDIT_CHAIN_BROKEN",
+                "W_FAULT_INJECTION_ACTIVE"
+            ]
+        );
     }
 
     #[test]
@@ -479,7 +642,7 @@ mod tests {
         assert!(e.check_invariants().is_err(), "ok with error");
 
         let mut e = Envelope::success("a.b", "r", json!({}), meta());
-        e.plan = Some(plan());
+        e.plan = Some(plan().into());
         assert!(e.check_invariants().is_err(), "non-dry-run with plan");
 
         let mut e = Envelope::dry_run("a.b", "r", plan(), meta());
@@ -544,5 +707,11 @@ mod tests {
         let s = envelope_schema(json!({"type": "null"}));
         assert!(s.get("$defs").is_none());
         assert_eq!(s["properties"]["api_version"]["const"], json!(API_VERSION));
+        let plan = &s["properties"]["plan"]["anyOf"][0];
+        assert!(
+            plan["required"]
+                .as_array()
+                .is_some_and(|r| r.contains(&json!("confirmation")))
+        );
     }
 }

@@ -33,7 +33,6 @@ use std::sync::Arc;
 
 use nasone_core::envelope::Envelope;
 use nasone_core::invoke::{Actor, ActorKind, InvokeRequest, Invoker, Via};
-use nasone_core::policy::FIRST_BATCH_MAX_RISK;
 use nasone_core::registry::{CapabilityKind, RegisteredCapability, Registry, Risk};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, InitializeResult,
@@ -108,8 +107,8 @@ impl NasMcpServer {
         }
     }
 
-    /// Capabilities that are listed as tools: executable, and not above the
-    /// process `--max-risk` nor the first-batch cap.
+    /// Capabilities that are listed as tools: executable and not above the
+    /// process `--max-risk`.
     fn listed(&self) -> impl Iterator<Item = &RegisteredCapability> {
         self.registry
             .iter()
@@ -170,7 +169,7 @@ pub fn raw_request(capability: &str, input: Value, actor: Actor) -> InvokeReques
 
 fn is_listed(cap: &RegisteredCapability, max_risk: Risk) -> bool {
     let risk = cap.spec().risk;
-    risk <= max_risk && risk <= FIRST_BATCH_MAX_RISK
+    risk <= max_risk
 }
 
 /// Converts a JSON value into a JSON-Schema object for rmcp.
@@ -185,16 +184,17 @@ fn schema_object(schema: Value) -> Arc<JsonObject> {
     }
 }
 
-/// Annotations per ADR-001 §4.2: Read/Probe → `readOnlyHint`; Write →
-/// not read-only, not destructive, `idempotentHint = spec.idempotent`;
-/// `openWorldHint` is always false.
+/// Annotations per ADR-001 §4.2 and ADR-002 §3: Read/Probe →
+/// `readOnlyHint`; Write → not read-only, `idempotentHint =
+/// spec.idempotent`, `destructiveHint` true for both `destructive` and
+/// `admin` (false for `write`); `openWorldHint` is always false.
 pub fn annotations(cap: &RegisteredCapability) -> ToolAnnotations {
     let base = ToolAnnotations::new().open_world(false);
     match cap.kind() {
         CapabilityKind::Probe | CapabilityKind::Read => base.read_only(true),
         CapabilityKind::Write => base
             .read_only(false)
-            .destructive(cap.spec().risk > Risk::Write)
+            .destructive(cap.spec().risk.is_high())
             .idempotent(cap.spec().idempotent),
     }
 }

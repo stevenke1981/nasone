@@ -14,9 +14,6 @@ use crate::registry::Risk;
 pub const DEFAULT_PROFILE: &str = "default";
 /// Name of the built-in read-only profile.
 pub const READ_ONLY_PROFILE: &str = "readonly";
-/// First-batch hard cap: `Read` and `Write` are allowed, `Destructive` and
-/// `Admin` are always refused (ADR-001 K4, §5.1).
-pub const FIRST_BATCH_MAX_RISK: Risk = Risk::Write;
 /// Environment variable for `--state-dir`.
 pub const STATE_DIR_ENV: &str = "NASONE_STATE_DIR";
 /// Environment variable for `--profile`.
@@ -344,25 +341,17 @@ fn deny(req: &PolicyRequest<'_>, code: ErrorCode, rule: &str, message: String) -
 
 /// Evaluates the policy for one dispatch (ADR-001 §5.1). Checks, in order:
 ///
-/// 1. first-batch hard cap (`Destructive`/`Admin` refused) — `E_PERMISSION_DENIED`;
-/// 2. config fallback: non-read under a broken config — `E_CONFIG`;
-/// 3. profile `max_risk` — `E_PERMISSION_DENIED`;
-/// 4. profile `deny` (wins) and `allow` globs — `E_PERMISSION_DENIED`;
-/// 5. process `--max-risk` — `E_PERMISSION_DENIED`;
-/// 6. backend `supported` — `E_UNSUPPORTED`.
+/// 1. config fallback: non-read under a broken config — `E_CONFIG`;
+/// 2. profile `max_risk` — `E_PERMISSION_DENIED`;
+/// 3. profile `deny` (wins) and `allow` globs — `E_PERMISSION_DENIED`;
+/// 4. process `--max-risk` — `E_PERMISSION_DENIED`;
+/// 5. backend `supported` — `E_UNSUPPORTED`.
+///
+/// The first-batch hard cap on `destructive`/`admin` is gone (ADR-002 §9);
+/// those risks additionally need a plan token and human approval, which the
+/// invoker enforces (ADR-002 K7, §4.4).
 pub fn evaluate(req: &PolicyRequest<'_>) -> PolicyDecision {
     let id = req.capability;
-    if req.risk > FIRST_BATCH_MAX_RISK {
-        return deny(
-            req,
-            ErrorCode::PermissionDenied,
-            "first_batch_cap",
-            format!(
-                "`{id}` has risk {} which is not allowed in this release",
-                req.risk
-            ),
-        );
-    }
     if req.config_degraded && req.risk > Risk::Read {
         return deny(
             req,
@@ -631,7 +620,7 @@ mod tests {
         assert!(validate_glob("share/x").is_err());
     }
 
-    const SUPPORTED: &[&str] = &["share.list", "share.create"];
+    const SUPPORTED: &[&str] = &["share.list", "share.create", "share.delete"];
 
     fn decide(
         id: &str,
@@ -669,15 +658,27 @@ mod tests {
     }
 
     #[test]
-    fn policy_hard_cap_refuses_destructive_and_admin() {
-        let p = Profile {
+    fn policy_has_no_first_batch_cap() {
+        let admin = Profile {
             max_risk: Risk::Admin,
             ..Profile::builtin_default()
         };
         for risk in [Risk::Destructive, Risk::Admin] {
+            assert!(decide("share.delete", risk, &admin, false, Risk::Admin).is_ok());
+            // still bounded by the profile and the process limit
             assert_eq!(
-                rule(decide("share.create", risk, &p, false, Risk::Admin)),
-                (ErrorCode::PermissionDenied, "first_batch_cap".into())
+                rule(decide(
+                    "share.delete",
+                    risk,
+                    &Profile::builtin_default(),
+                    false,
+                    Risk::Admin
+                )),
+                (ErrorCode::PermissionDenied, "profile.max_risk".into())
+            );
+            assert_eq!(
+                rule(decide("share.delete", risk, &admin, false, Risk::Write)),
+                (ErrorCode::PermissionDenied, "process.max_risk".into())
             );
         }
     }
