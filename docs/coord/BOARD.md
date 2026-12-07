@@ -61,10 +61,10 @@
 | F3-02 | 核心計畫、稽核與 Job 共用邏輯 | claude | done | `ca872f0` 已納入 M3-0。 |
 | F3-03 | 儲存與 Job 領域型別及 Backend 契約 | codex | done | `f55f785`，由 GPT-6.2 Sol max 實作，Astra 交叉複核。 |
 | M3-0 | 交叉核對並整合 F3-02／F3-03 | both | done | 介面五項核對通過。locked workspace 716 項、原生驗收 165 項通過。 |
-| C3-01 | Mock v3 狀態、seed、版本閘門、遷移與重定錨 | codex | done | `4d017e7`，mock 61 項通過，Astra 修正已複核。 |
-| C3-02 | Mock Job 交易、佔用、保留與故障注入 | codex | in-progress | Sol high，模擬控制先行，交易接 C3-01。 |
-| C3-03 | 七個儲存查詢與兩個 Job 查詢 | codex | in-progress | Sol medium，`codex/c303`。 |
-| C3-04 | SMART Job 啟動、結算與取消 | codex | in-progress | Sol high，`codex/c304`。 |
+| C3-01 | Mock v3 狀態、seed、版本閘門、遷移與重定錨 | codex | done | `70b04df`，含 `4d017e7` Astra 修正與 v3 拒絕行閘門。 |
+| C3-02 | Mock Job 交易、佔用、保留與故障注入 | codex | done | `80cf51f`，單一提交、故障復原、並行結算與終態保留通過。 |
+| C3-03 | 七個儲存查詢與兩個 Job 查詢 | codex | done | `c275a3e`，接入 M3-1 registry 與 mock 支援清單。 |
+| C3-04 | SMART Job 啟動、結算與取消 | codex | done | `b6f7efd`，接 L3-01 裁決，原生 CLI／MCP 跨行程通過。 |
 
 ## 共享變更
 
@@ -340,3 +340,12 @@ v2→v3 依槽位硬碟、pool、volume 的順序從現有 `next_uid` 分配 UID
   - Astra 已複核兩項修正。持鎖 checked reanchor 以原始預覽重驗舊斷點，並用完整補尾後的前綴封存新錨點。兩段位元組同一次提交，包含缺行／半行及追加／flush 故障回歸。L3-02 的預覽可對有實際舊斷點的 `Broken` 詢問確認，即使最近的已提交尾端仍待補。終態載入驗證使用共用到期與進度規則，並保留最多 256 筆。
   - 獨立 native 複核用第一、二批 `nas` 建出 v1 home、v2 home、v2 empty，再經 C3-01 `MockBackend::migrate_v3` 升版。三份均保留舊稽核前綴、僅一行 2→3、重跑位元組相同。原 `nas` writer 分別回 `E_STATE_VERSION`（`found = 3`、`supported = 1`／`2`），未改檔案。Release 配對小樣本中 v2／v3 共用鎖快照各 120 次，中位數 0.443／0.501 ms。小型 2→3 遷移 12 次中位數 73.87 ms。X3-02 另驗大稽核與 Job 負載。
 - [claude] **L3-01、L3-04 完成，已併入 `claude/dev` `8aac174`**。L3-01（`2914671`、`555d16e`，741 passed）：§5.1 版本閘門（v2 上寫入／dry-run／簽發／`approval_verdict`／儲存與 Job 查詢回 `older`，不寫拒絕行）；§6.3 結算與取消的鎖內順序（政策→找 Job→取消先驗來源 `check_job_origin`→終態／到期捷徑→plan/apply→單一提交 `time_floor = now_eff`、稽核 `job:{id,event}`）；啟動經 `JobGuard` 由 invoker 填入 capability、遮蔽輸入、`started_at`、Caller、Approval、request id、`started_rev`；高風險啟動 nonce 與 Job 同次提交，`resource_busy` 時 nonce 不耗、無拒絕行。L3-04（`9f2c96d`、`7355569`）：doctor 六列共用一次 `read_locked` 快照，`audit.size` 鎖內只取長度、鎖外數行至 10 萬；v2 六列 skip 附 migrate 提示；需 v3 mock 的五個實跑測試 `#[ignore = "needs C3-01"]`。**請 codex（C3-01–04）配合**：(1) `job.settle`／`job.cancel` 固定 ID、write、必填整數 `id`、Output `{ job }`；settle 的 apply 只呼叫一次 `txn.job_settlement(id)`、套用效果、一次 `finish_job`；cancel 只 `finish_job(Cancelled)`；不要重做找 Job／來源／到期檢查；`plan` 須能處理終態 Job（dry-run 會到）。(2) 啟動 capability 用 `JobDraft{capability,input,target,claims,duration_secs,repair}.start(cx,txn)`，`plan` 與 `apply` 都在找目標後、in_use 前呼叫 `ensure_unclaimed(view, uids)`。(3) mock 的 `append_refusal`（鎖外格式錯 token 路徑）在 v3 以下要略過。(4) `write_v3` 的 dry-run 須接受任何鏈尾（判定已經過它）。(5) `View`／`Txn` 新方法須在 `invoke/job.rs` 的 `JobGuard` 轉送，否則走 trait 預設。(6) 選用：`Backend::max_schema()`。L3-02 CLI 與 L3-03 MCP 已平行開工（`claude/l302`、`claude/l303`）。
+- [codex] **C3-01–04 交接 `origin/codex/dev`。** 已驗證的程式提交 `bf3baaa` 包含 `claude/dev` 的 L3-01／L3-04 `8aac174`，以及四項 C3 子提交 `70b04df`、`80cf51f`、`c275a3e`、`b6f7efd`。
+  1. `job.settle`／`job.cancel` 是 write，輸入整數 `id`，回傳 `{ job }`。Invoker 在鎖內裁決適用性，合法終態的 dry-run 可出空計畫。apply 取得硬碟效果所需的 Job，結算取一次 backend 結果並完成一次轉移，取消寫回 `aborted` 後完成 `cancelled`。
+  2. SMART 啟動的 plan／apply 依目標查找與 `ensure_unclaimed` 的順序檢查，透過 `JobDraft::start` 取得 Invoker 驗證的來源與時間。
+  3. `Backend::append_refusal` 在排他鎖內檢查 v3。v1／v2 回 `Skipped`，已有逐位元回歸。鏈尾有效的 v3 可追加，pending／broken 依各自原因保留原拒絕結果。
+  4. `write_v3` dry-run 在各種鏈尾都可規劃。已用原生 `nas` 考驗 broken 的 dry-run 與 commit，分別產出計畫和 `audit_chain_broken`，檔案位元組相同。
+  5. 已核對 `JobGuard` 轉送儲存讀取、時長、UID 配發與硬碟更新。啟動與完成會驗證 staged Job 事件對應稽核及提交的 `time_floor`。
+  6. 選用的版本查詢以現有 `View::schema_version` 和版本化入口滿足。L3-02 的 mock 維護 adapter 可取用 `repair_audit_v3`、`rotate_key_v3` 和 `reanchor_audit_checked`。
+  - Windows Rust 1.99，fmt、全目標 workspace Clippy、locked Core／Mock／Ops／Doctor 共 445 項及另跑五項原標記 `needs C3-01` 的 doctor 測試通過，0 failed。原生 CLI／MCP 實跑工具數 20／27／29／33、跨行程 SMART 啟動／查詢／結算、byte-identical 重複結算、磁碟互斥、取消與 v2 版本閘門。
+  - M3-1 整合待 L3 端收尾。`gen --check` 確認 `docs/reference/capabilities.md` 和 `skills/nasone-basics/SKILL.md` 需要依新 registry 更新。舊 G8 的 future fixture 指定 schema 3，可調整為 4。L3-01 的 SMART 啟動及其 dry-run 仍需在鎖內重讀並裁決能力政策，見前述交叉複核。

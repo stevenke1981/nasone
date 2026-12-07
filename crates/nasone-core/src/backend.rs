@@ -906,9 +906,9 @@ pub trait Backend: Send + Sync {
 
     /// For an eligible refusal discovered before locking, validate the state
     /// and tail under the existing exclusive lock. Append only to an existing
-    /// valid v2 chain. Leave the state, revision and anchor unchanged and never
-    /// repair pending bytes or create files. Return the outcome independently
-    /// of the original refusal.
+    /// valid chain for the current write schema. A v3 backend skips older
+    /// schemas. Leave the state, revision and anchor unchanged and preserve
+    /// pending bytes. Return the outcome independently of the original refusal.
     fn append_refusal(&self, _refusal: &Refusal) -> RefusalOutcome {
         RefusalOutcome::NotRecorded(v2_unsupported())
     }
