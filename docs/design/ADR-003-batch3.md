@@ -126,7 +126,7 @@ v3 在 v2 之上：`schema_version = 3`；`volumes` 由字串清單改為 Volume
 | `nas audit reanchor` | 依 ADR-002 | **允許**：僅在鏈尾為 `broken` 時，以 v2 格式提交，`schema_version` 不變 | 照常 |
 | `nas migrate` | 5.2 | 5.2 | 5.3 |
 
-`older` 即 `E_STATE_VERSION`、`details.direction = "older"`，提示 `nas migrate`，不建立任何檔案，不回傳假的空資料。對 v2 唯一會寫入的入口是 `nas migrate` 與上表的 `nas audit reanchor`（後者是 `broken` 的 v2 鏈在遷移前的唯一復原途徑，不升版）。
+`older` 即 `E_STATE_VERSION`、`details.direction = "older"`，提示 `nas migrate`，不建立任何檔案，不回傳假的空資料。對 v2 唯一會寫入的入口是 `nas migrate` 與上表的 `nas audit reanchor`（後者是 `broken` 的 v2 鏈在遷移前的唯一復原途徑，不升版）。重定錨沿用 ADR-002 §6.2 的 CLI 控制終端確認。取得排他鎖後重讀版本並重驗整鏈及實際斷點，原斷點已處理或版本已變更時捨棄舊預覽。回覆依既有契約讀回實際落盤的斷點。
 
 **與第二批執行檔並行**：兩者由同一把鎖排序。第二批執行檔在遷移提交點之前完成的寫入，會被遷移在鎖內重讀並納入；在提交點之後取得鎖的第二批執行檔回既有的較新版本錯誤（`found = 3`、`supported = 2`），不寫入。
 
@@ -240,7 +240,7 @@ CLI 內建，MCP 不可達，不需終端。一次呼叫在同一把排他鎖內
 | `storage.volume.delete` | 該 volume、父 pool | — |
 | `share.*`、`user.*`、`group.*`、`job.*`、全部讀取 | 無 | — |
 
-- 結果：同一 pool 的兩顆成員可各自進行 SMART 檢測；任一成員或替換硬碟正在檢測時，該 pool 的 `repair`、`delete` 回 `resource_busy`；repair 期間對其成員、替換硬碟啟動檢測回 `resource_busy`；`unused` 硬碟正在檢測時不得成為 `pool.create` 的成員；repair 期間該 pool 的 `volume.create/delete` 回 `resource_busy`。成員正在檢測不阻擋 volume 操作。`degraded`／`repairing` 的 volume 上的 share 與權限操作照常。
+- 結果：同一 pool 的兩顆成員可各自進行 SMART 檢測；現有成員正在檢測時，該 pool 的 `repair`、`delete` 回 `resource_busy`。僅候選替換硬碟正在檢測時，指定該碟的 `repair` 回 `resource_busy`，`pool.delete` 仍依現有成員與引用條件裁決；repair 期間對其成員、替換硬碟啟動檢測回 `resource_busy`；`unused` 硬碟正在檢測時不得成為 `pool.create` 的成員；repair 期間該 pool 的 `volume.create/delete` 回 `resource_busy`。成員正在檢測不阻擋 volume 操作。`degraded`／`repairing` 的 volume 上的 share 與權限操作照常。
 - **`plan()` 內的判定順序**：目標存在（`E_NOT_FOUND`）→ 忙碌（`E_CONFLICT`／`resource_busy`，`details.job_id` 為佔用者中 ID 最小者）→ 被引用（`pool_in_use`、`volume_in_use`）→ 其他前置條件。只有不忙時才檢查引用。
 - **同一交易重驗**：`apply()` 在與 `plan()` 相同的鎖與重讀狀態上，對 `Txn` 重驗同一組檢查與前置條件，不符即回同一個領域錯誤，不提交。
 - 兩個行程同時啟動同一目標：鎖決定先後，恰一個成功。
@@ -458,7 +458,7 @@ X3-02：同一平台與建置設定下比較第二批與第三批的 `share.crea
 ## 簽署
 
 Agreed-by: claude (Fable 5.2 draft, Opus 5.5 reviewed) — 2026-12-07
-Agreed-by: codex — （待簽）
+Agreed-by: codex — 2026-12-07
 
 ## R3 條件對照
 

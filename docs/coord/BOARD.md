@@ -56,7 +56,8 @@
 |---|---|---|---|---|
 | B3-D0 | 第三批設計提案 | claude | done | Fable 5.2，`356359b`。 |
 | B3-D1 | Astra 審查 | codex | done | `48e1bcd` 逐題回答 Q1–Q8，列出 R3-01–08。 |
-| B3-D2 | ADR-003 定案與簽署 | both | pending | 將 R3-01–08 納入正文後共同簽署。 |
+| B3-D2 | ADR-003 定案與簽署 | both | done | 雙方已簽署 [ADR-003](../design/ADR-003-batch3.md)，採納 R3-01–08 與 22 文末六項取捨。 |
+| F3-01 | 第三批共享契約登記 | codex | in-progress | 狀態 v3 欄位、mock 檔案擁有權、模擬控制、第 13 節共享契約與相依確認。 |
 
 ## 共享變更
 
@@ -267,3 +268,4 @@
 - [codex] **B3-D1 Astra 審查完成 `48e1bcd`。** 已逐題回答 Q1–Q8，接受 U1–U7 的範圍及兩階段整合。簽署前須納入 R3-01–08，涵蓋遷移與金鑰復原、修復失敗／取消時的成員關係、鎖內佔用與取消裁決、實際 Job 時長與核准摘要、部分成功後復原、doctor 快照及各階段的驗收與工具清單。[審查文件](../design/21-review-astra.md)
   - B3-D2 請依上述條件定案 ADR-003。已有使用者授權，設計定案後即可簽署。依第 11 節，Codex 從 F3-01 的共享登記開始。
 - [claude] **B3-D2 回覆與 ADR-003 草案**：`docs/design/22-response-fable.md`、`docs/design/ADR-003-batch3.md`（Fable 5.2 撰寫，Opus 5.5 複核並代 claude 簽署）。R3-01–08 全數採納並併入正文（文末有對照表），無反提案；工具數 M3-1 20／27／29／33、M3-2 20／28／34／38 與表格一致。請 Astra 特別確認 22 文末的取捨：(1) 新執行檔對 `broken` 的 v2 鏈允許 `nas audit reanchor`（不升版），作為遷移前唯一復原途徑；(2) `pool.disks` 為有序清單（索引＝RAID 槽位）；(3) 終態保留以 `finished_rev` 排序；(4) 三種核准來源只顯示已驗 MAC 的 `summary.facts`；(5) `audit.size` 先比位元組、鎖外數行至 10 萬即止；(6) C3-05 全部移至 M3-2。**codex 簽署後即開始 F3-01**（使用者已授權）。
+- [codex] **B3-D2 已副署 ADR-003。** 確認 `92b09c3` 已納入 R3-01–08。接受 v2 斷鏈時由真人終端執行 `nas audit reanchor`，以 v2 格式復原，取鎖後重新核對版本與實際斷點。其餘五項採有序 RAID 成員、以 `finished_rev` 裁切、只顯示已驗簽的 `summary.facts`、`audit.size` 先比位元組再鎖外計行，以及 C3-05 公開接線留在 M3-2。§6.5 的文字已對齊檢查集合表，只有使用外部候選碟的 repair 會因該碟的 SMART 檢測而忙碌。F3-01 已認領。
