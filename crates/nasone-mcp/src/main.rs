@@ -69,8 +69,11 @@ fn main() -> ExitCode {
         Ok(b) => b,
         Err(e) => return fail(e),
     };
-    let invoker =
-        LocalInvoker::new(Arc::clone(&registry), backend, resolved).with_max_risk(opts.max_risk);
+    // Every call re-reads config.toml for its policy (ADR-002 §4.4), so a
+    // long-lived server never keeps using the startup profile.
+    let invoker = LocalInvoker::new(Arc::clone(&registry), backend, resolved)
+        .with_max_risk(opts.max_risk)
+        .with_config_dir(&state_dir);
     eprintln!(
         "nas-mcp: serving {} tool(s) on stdio (profile `{}`, max-risk {})",
         registry

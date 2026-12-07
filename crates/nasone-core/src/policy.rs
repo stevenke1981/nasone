@@ -43,9 +43,21 @@ pub struct Profile {
     pub allow: Vec<String>,
     /// Capability-id globs that are denied (deny wins over allow).
     pub deny: Vec<String>,
+    /// Plan-token lifetime in seconds (ADR-002 §4.2); `None` is
+    /// [`crate::token::DEFAULT_TTL_SECS`]. Not part of the policy hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_ttl_secs: Option<u64>,
 }
 
 impl Profile {
+    /// Plan-token lifetime in seconds: `token_ttl_secs` or the default,
+    /// clamped to 5–3600.
+    pub fn token_ttl(&self) -> u64 {
+        self.token_ttl_secs
+            .unwrap_or(crate::token::DEFAULT_TTL_SECS)
+            .clamp(crate::token::MIN_TTL_SECS, crate::token::MAX_TTL_SECS)
+    }
+
     /// Built-in `default`: `max_risk = write`, allow everything.
     pub fn builtin_default() -> Self {
         Self {
@@ -53,6 +65,7 @@ impl Profile {
             max_risk: Risk::Write,
             allow: vec!["*".to_owned()],
             deny: Vec::new(),
+            token_ttl_secs: None,
         }
     }
 
@@ -64,6 +77,7 @@ impl Profile {
             max_risk: Risk::Read,
             allow: vec!["*".to_owned()],
             deny: Vec::new(),
+            token_ttl_secs: None,
         }
     }
 
@@ -133,6 +147,9 @@ pub struct ProfileConfig {
     pub allow: Option<Vec<String>>,
     /// Denied globs (default empty).
     pub deny: Option<Vec<String>>,
+    /// Plan-token lifetime in seconds, 5–3600 (default 600; ADR-002 §4.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_ttl_secs: Option<u64>,
 }
 
 /// Parsed `<state_dir>/config.toml`.
@@ -152,6 +169,17 @@ impl ProfilesConfig {
                 NasError::config(format!("invalid profile name `{name}`: {}", e.message))
                     .with_detail("profile", name.as_str())
             })?;
+            if let Some(ttl) = p.token_ttl_secs
+                && !(crate::token::MIN_TTL_SECS..=crate::token::MAX_TTL_SECS).contains(&ttl)
+            {
+                return Err(NasError::config(format!(
+                    "profile `{name}`: token_ttl_secs must be between {} and {}",
+                    crate::token::MIN_TTL_SECS,
+                    crate::token::MAX_TTL_SECS
+                ))
+                .with_detail("profile", name.as_str())
+                .with_detail("field", "token_ttl_secs"));
+            }
             let globs = p.allow.iter().flatten().chain(p.deny.iter().flatten());
             for g in globs {
                 validate_glob(g).map_err(|reason| {
@@ -272,6 +300,7 @@ pub fn resolve_profile(
                 max_risk: p.max_risk.unwrap_or(Risk::Write),
                 allow: p.allow.clone().unwrap_or_else(|| vec!["*".to_owned()]),
                 deny: p.deny.clone().unwrap_or_default(),
+                token_ttl_secs: p.token_ttl_secs,
             },
             config_error: None,
         });
@@ -513,6 +542,7 @@ mod tests {
             max_risk: Risk::Write,
             allow: vec!["share.*".into(), "system.info".into()],
             deny: vec!["share.create".into()],
+            token_ttl_secs: None,
         };
         assert!(p.permits("share.list"));
         assert!(p.permits("system.info"));
@@ -676,6 +706,7 @@ mod tests {
                 max_risk: Some(Risk::Read),
                 allow: None,
                 deny: Some(vec!["share.*".into()]),
+                token_ttl_secs: Some(30),
             },
         );
         let r = resolve_profile("ops", Ok(Some(cfg.clone()))).expect("ops");
@@ -683,6 +714,8 @@ mod tests {
         assert_eq!(r.profile.max_risk, Risk::Read);
         assert_eq!(r.profile.allow, vec!["*".to_owned()]);
         assert_eq!(r.profile.deny, vec!["share.*".to_owned()]);
+        assert_eq!(r.profile.token_ttl(), 30);
+        assert_eq!(Profile::builtin_default().token_ttl(), 600);
         let r = resolve_profile("default", Ok(Some(cfg.clone()))).expect("default");
         assert_eq!(r.profile, Profile::builtin_default());
 
@@ -743,6 +776,8 @@ mod tests {
             ("[other]\nx = 1\n", "unknown table"),
             ("[profiles.CON]\n", "device name"),
             ("[profiles.ops]\nallow = [\"Share/*\"]\n", "bad glob"),
+            ("[profiles.ops]\ntoken_ttl_secs = 4\n", "ttl too short"),
+            ("[profiles.ops]\ntoken_ttl_secs = 3601\n", "ttl too long"),
         ] {
             let e = parse_profiles_toml(bad).expect_err(why);
             assert_eq!(e.code, ErrorCode::Config, "{why}");
