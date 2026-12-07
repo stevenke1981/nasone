@@ -80,6 +80,18 @@ impl MockBackend {
             "group.member.remove",
             "doctor.run",
             "audit.verify",
+            "job.cancel",
+            "job.get",
+            "job.list",
+            "job.settle",
+            "storage.disk.get",
+            "storage.disk.list",
+            "storage.pool.get",
+            "storage.pool.list",
+            "storage.smart.get",
+            "storage.smart.test",
+            "storage.volume.get",
+            "storage.volume.list",
         ],
     };
 
