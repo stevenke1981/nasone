@@ -2,17 +2,24 @@
 
 mod files;
 mod state;
+mod view;
 
 use std::path::{Path, PathBuf};
 
 use nasone_core::backend::{
     Backend, BackendInfo, StateProbe, View, WriteAttempt, WriteError, WriteOutcome,
+    v1_migration_required,
 };
 use nasone_core::domain::{Revision, name_key};
 use nasone_core::error::NasError;
+use nasone_core::invoke::{Actor, ActorKind, AuditEntry, Clock, SystemClock, Via};
+use nasone_core::registry::Risk;
+use nasone_core::token;
+use serde_json::{Map, Value, json};
 
 use self::files::{FileKind, open_lock, path_metadata, wait_for_lock};
-use self::state::{LoadError, State};
+use self::state::{LoadError, ProfileState, State};
+use self::view::V2View;
 
 /// A mock backend using an explicit state root and one case-insensitive profile.
 ///
@@ -22,6 +29,14 @@ use self::state::{LoadError, State};
 #[derive(Debug)]
 pub struct MockBackend {
     profile_dir: PathBuf,
+    profile: String,
+    maintenance_request: Option<MaintenanceRequest>,
+}
+
+#[derive(Debug)]
+struct MaintenanceRequest {
+    request_id: String,
+    actor: Actor,
 }
 
 impl MockBackend {
@@ -32,15 +47,57 @@ impl MockBackend {
             .map_err(|error| NasError::validation(format!("Invalid profile name: {error}")))?;
         let root = files::resolve_root(state_dir.as_ref())?;
         Ok(Self {
-            profile_dir: root.join("profiles").join(profile),
+            profile_dir: root.join("profiles").join(&profile),
+            profile,
+            maintenance_request: None,
         })
     }
 
-    fn load_state(&self) -> Result<State, LoadError> {
+    /// Attaches the CLI request identity before running one maintenance command.
+    /// The audit row then uses the same request ID and actor as the response.
+    pub fn with_maintenance_request(mut self, request_id: impl Into<String>, actor: Actor) -> Self {
+        self.maintenance_request = Some(MaintenanceRequest {
+            request_id: request_id.into(),
+            actor,
+        });
+        self
+    }
+
+    fn maintenance_record(
+        &self,
+        capability: &str,
+        risk: Risk,
+        input: Value,
+    ) -> Result<Map<String, Value>, WriteError> {
+        let fallback;
+        let request = if let Some(request) = &self.maintenance_request {
+            request
+        } else {
+            fallback = MaintenanceRequest {
+                request_id: token::new_nonce().map_err(WriteError::Uncommitted)?,
+                actor: Actor::new(ActorKind::Agent, "mock-backend", Via::Cli),
+            };
+            &fallback
+        };
+        Ok(AuditEntry {
+            unix_ms: SystemClock.now_unix_ms(),
+            request_id: &request.request_id,
+            actor: &request.actor,
+            profile: &self.profile,
+            capability,
+            risk,
+            input: &input,
+            dry_run: false,
+            revision: 0,
+        }
+        .to_record())
+    }
+
+    fn load_state(&self) -> Result<ProfileState, LoadError> {
         if !files::ensure_directory(&self.profile_dir, false).map_err(LoadError::Backend)? {
             return Err(LoadError::Missing);
         }
-        State::load(&self.profile_dir.join("state.json"))
+        ProfileState::load(&self.profile_dir.join("state.json"))
     }
 }
 
@@ -108,7 +165,13 @@ impl Backend for MockBackend {
         BackendInfo {
             kind: "mock",
             simulated: true,
-            supported: &["system.info", "share.list", "share.create", "doctor.run"],
+            supported: &[
+                "system.info",
+                "share.list",
+                "share.create",
+                "doctor.run",
+                "audit.verify",
+            ],
         }
     }
 
@@ -125,9 +188,48 @@ impl Backend for MockBackend {
         self.init_with_state_write(seed, files::persist_state)
     }
 
+    fn init_v2(&self, seed: &str) -> Result<Revision, WriteError> {
+        let record = self.maintenance_record("cli.init", Risk::Write, json!({"seed": seed}))?;
+        files::init_v2(&self.profile_dir, seed, record)
+    }
+
+    fn migrate(&self) -> Result<Revision, WriteError> {
+        let record = self.maintenance_record("cli.migrate", Risk::Write, json!({}))?;
+        files::migrate_v2(&self.profile_dir, record)
+    }
+
+    fn rotate_key(&self) -> Result<Revision, WriteError> {
+        let record = self.maintenance_record("cli.key.rotate", Risk::Admin, json!({}))?;
+        files::rotate_key(&self.profile_dir, record)
+    }
+
     fn read(&self, f: &mut dyn FnMut(&dyn View) -> Result<(), NasError>) -> Result<(), NasError> {
-        let state = self.load_state().map_err(LoadError::into_error)?;
-        f(&state)
+        match self.load_state().map_err(LoadError::into_error)? {
+            ProfileState::V1(state) => f(&state),
+            ProfileState::V2(state) => f(&V2View::new(&state, None)),
+        }
+    }
+
+    fn read_locked(
+        &self,
+        f: &mut dyn FnMut(&dyn View) -> Result<(), NasError>,
+    ) -> Result<(), NasError> {
+        if !files::ensure_directory(&self.profile_dir, false)? {
+            return Err(LoadError::Missing.into_error());
+        }
+        let lock_path = self.profile_dir.join("state.lock");
+        let mut lock = open_lock(&lock_path, false)?;
+        if lock.is_none() {
+            self.load_state().map_err(LoadError::into_error)?;
+            lock = open_lock(&lock_path, false)?;
+        }
+        let lock = lock.ok_or_else(|| NasError::backend("The profile state lock is missing."))?;
+        files::wait_for_shared_lock(&lock, &lock_path)?;
+
+        match self.load_state().map_err(LoadError::into_error)? {
+            ProfileState::V1(_) => Err(v1_migration_required()),
+            ProfileState::V2(state) => f(&V2View::new(&state, Some(&self.profile_dir))),
+        }
     }
 }
 
