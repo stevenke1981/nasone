@@ -3,6 +3,7 @@
 mod accounts;
 mod permissions;
 mod shares;
+mod storage_queries;
 
 use nasone_core::domain::SystemInfo;
 use nasone_core::error::NasError;
@@ -20,6 +21,7 @@ pub fn register_all(registry: &mut Registry) -> Result<(), RegistryError> {
     shares::register(&mut candidate)?;
     accounts::register(&mut candidate)?;
     permissions::register(&mut candidate)?;
+    storage_queries::register(&mut candidate)?;
     *registry = candidate;
     Ok(())
 }
