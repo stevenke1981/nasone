@@ -47,6 +47,19 @@ pub enum AuditTailStatus {
     Broken,
 }
 
+/// Result of replaying bytes that already belong to a committed audit anchor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditRepair {
+    Unchanged,
+    Repaired { bytes: u64 },
+}
+
+/// Sequence of the new audited anchor after an operator acknowledges a break.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuditReanchor {
+    pub seq: u64,
+}
+
 /// A used nonce and the time at which its token expires.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -559,6 +572,20 @@ pub trait Backend: Send + Sync {
     /// of the original refusal.
     fn append_refusal(&self, _refusal: &Refusal) -> RefusalOutcome {
         RefusalOutcome::NotRecorded(v2_unsupported())
+    }
+
+    /// Under the existing exclusive lock, append only the missing suffix of
+    /// already committed audit bytes. A valid tail needs no write, and a
+    /// broken chain must be acknowledged before it can be reanchored.
+    fn repair_audit(&self) -> Result<AuditRepair, WriteError> {
+        Err(WriteError::Uncommitted(v2_unsupported()))
+    }
+
+    /// Recheck a broken chain under the existing exclusive lock and record
+    /// its acknowledgment as a new anchor. The CLI obtains human
+    /// confirmation before calling this maintenance entry point.
+    fn reanchor_audit(&self) -> Result<AuditReanchor, WriteError> {
+        Err(WriteError::Uncommitted(v2_unsupported()))
     }
 
     /// Rotates a v2 profile key under the existing exclusive state lock after
