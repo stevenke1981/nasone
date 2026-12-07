@@ -24,7 +24,16 @@
 //! of the block, or the last refusal after the block is torn) or `broken`.
 //! It never changes anything. [`commit_append`], [`refusal_append`] and
 //! [`repair_bytes`] compute the exact bytes a writer appends.
+//!
+//! **Reanchor.** A `reanchor` line (`nas audit reanchor`) need not continue
+//! `seq`/`prev` of the chain. Its `prev` is the hash of the previous
+//! physical line (of empty bytes for an empty history), `history_bytes` and
+//! `history_hash` bind every byte before it, and `break` records the break
+//! (`reason`, and `seq` as a number, a decimal string or null). The next
+//! line chains to it. [`verify_chain`] lets it acknowledge earlier breaks
+//! only when the anchor confirms it.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use schemars::JsonSchema;
@@ -255,6 +264,53 @@ impl Tail {
     }
 }
 
+/// Largest `seq` a canonical line can hold (`c1`: 2^53 − 1).
+const MAX_SEQ: u64 = canon::MAX_SAFE_INTEGER.unsigned_abs();
+
+/// `prev` of a line written right after `history`: the hash of the previous
+/// physical line without its LF (an unterminated last line counts as it
+/// is), and of empty bytes when `history` is empty (ADR-002 §6.1).
+fn prev_after(history: &[u8]) -> String {
+    let body = history.strip_suffix(b"\n").unwrap_or(history);
+    let start = body.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    line_hash(&body[start..])
+}
+
+/// What a `reanchor` line records besides `seq`/`kind`/`prev`:
+/// `history_bytes` and `history_hash` bind every byte of the file before it
+/// (the bytes that existed when `nas audit reanchor` ran, without the
+/// separating LF it may have added), and `break` is an object with the
+/// break's `reason` (string) and `seq` (number, decimal string or null).
+struct ReanchorFields {
+    history_bytes: u64,
+    history_hash: String,
+}
+
+fn reanchor_fields(line: &[u8]) -> Option<ReanchorFields> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let obj = v.as_object()?;
+    let brk = obj.get("break")?.as_object()?;
+    brk.get("reason")?.as_str()?;
+    // `break.seq`: a number within c1, a decimal string when the damaged
+    // value exceeds c1, or null when the break cannot be located. It is
+    // recorded for people and never used in arithmetic.
+    if let Some(s) = brk.get("seq") {
+        let ok = match s {
+            Value::Null => true,
+            Value::Number(n) => n.as_u64().is_some_and(|n| n <= MAX_SEQ),
+            Value::String(d) => !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()),
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+    }
+    Some(ReanchorFields {
+        history_bytes: obj.get("history_bytes")?.as_u64()?,
+        history_hash: obj.get("history_hash")?.as_str()?.to_owned(),
+    })
+}
+
 struct LineInfo {
     kind: String,
     seq: u64,
@@ -326,6 +382,17 @@ fn check_anchor(file: &[u8], head: &Anchor, u: &Block, off: usize) -> Result<(),
     let pred_ok = if first.kind == LineKind::ChainStart.as_str() {
         let legacy = first.legacy_bytes.unwrap_or(0);
         legacy == off as u64 && canon::sha256_hex(&file[..off]) == first.prev
+    } else if first.kind == LineKind::Reanchor.as_str() {
+        // A reanchor binds every byte before it, whatever they are; its
+        // `prev` is the previous physical line (empty bytes when there is
+        // none), and the separating LF is there exactly when needed.
+        let history = &file[..off];
+        reanchor_fields(u.lines[0].as_bytes()).is_some_and(|r| {
+            r.history_bytes == off as u64
+                && u.lead_lf == history.last().is_some_and(|b| *b != b'\n')
+                && r.history_hash == canon::sha256_hex(history)
+                && first.prev == prev_after(history)
+        })
     } else if u.lead_lf {
         let region = &file[..off];
         let start = region
@@ -352,6 +419,11 @@ pub fn classify_tail(file: &[u8], head: &Anchor) -> Tail {
     };
     if file.len() < off {
         return Tail::broken(BreakReason::Truncated, file.len(), None);
+    }
+    // A corrupted state: no canonical line can hold this seq, and the
+    // arithmetic below must not overflow.
+    if head.seq > MAX_SEQ {
+        return Tail::broken(BreakReason::BadAnchor, off, None);
     }
     let Some(parsed) = Block::parse(&head.unconfirmed) else {
         return Tail::broken(BreakReason::BadAnchor, off, None);
@@ -687,6 +759,13 @@ pub enum FindingCode {
     TornUnanchoredLine,
     /// A `reanchor` line: breaks before it were acknowledged by a person.
     Reanchor,
+    /// A `reanchor` line whose `history_bytes`, `history_hash`, `prev` or
+    /// `break` do not match the bytes before it.
+    ReanchorInvalid,
+    /// A `reanchor` line not confirmed by the anchor: it is not the anchored
+    /// line and the chain after it does not reach the anchored line intact.
+    /// It acknowledges nothing.
+    ReanchorUnconfirmed,
     /// [`classify_tail`] reports the tail as broken.
     TailBroken,
     /// Committed bytes are missing at the end (`pending_tail`).
@@ -708,6 +787,8 @@ impl FindingCode {
             FindingCode::UnanchoredLine => "unanchored_line",
             FindingCode::TornUnanchoredLine => "torn_unanchored_line",
             FindingCode::Reanchor => "reanchor",
+            FindingCode::ReanchorInvalid => "reanchor_invalid",
+            FindingCode::ReanchorUnconfirmed => "reanchor_unconfirmed",
             FindingCode::TailBroken => "tail_broken",
             FindingCode::PendingTail => "pending_tail",
         }
@@ -860,6 +941,33 @@ fn line_of(file: &[u8], offset: u64) -> u64 {
     file[..end].iter().filter(|b| **b == b'\n').count() as u64 + 1
 }
 
+/// A well-formed `reanchor` line waiting for the anchor to confirm it.
+struct Candidate {
+    no: u64,
+    off: usize,
+    seq: u64,
+    /// Number of findings before it: the ones a confirmation acknowledges.
+    before: usize,
+}
+
+/// Whether a `reanchor` line at `off` binds exactly the bytes before it:
+/// `history_bytes` ends there (or one byte earlier, where the reanchor added
+/// the LF that terminates an unterminated last line), `history_hash` is the
+/// hash of those bytes and `prev` the hash of their last physical line.
+fn reanchor_binds(file: &[u8], off: usize, prev: &str, r: &ReanchorFields) -> bool {
+    let Ok(at) = usize::try_from(r.history_bytes) else {
+        return false;
+    };
+    let placed = at == off
+        || (at.checked_add(1) == Some(off)
+            && file.get(at) == Some(&b'\n')
+            && at
+                .checked_sub(1)
+                .and_then(|p| file.get(p))
+                .is_some_and(|b| *b != b'\n'));
+    placed && canon::sha256_hex(&file[..at]) == r.history_hash && prev_after(&file[..at]) == prev
+}
+
 struct Walk<'a> {
     file: &'a [u8],
     head: &'a Anchor,
@@ -872,6 +980,8 @@ struct Walk<'a> {
     legacy: Option<LegacyInfo>,
     legacy_lines: u64,
     chained: u64,
+    /// The latest well-formed `reanchor` line not yet confirmed.
+    candidate: Option<Candidate>,
 }
 
 impl Walk<'_> {
@@ -917,7 +1027,19 @@ impl Walk<'_> {
                 "not a canonical audit line",
             );
         }
-        if i.kind != LineKind::ChainStart.as_str() {
+        if i.kind == LineKind::Reanchor.as_str() {
+            // The chain start is damaged beyond parsing (or gone): the bytes
+            // before are not a legacy segment. Only the reanchor's history
+            // hash binds them; once confirmed, it acknowledges this break.
+            self.error(
+                FindingCode::MissingChainStart,
+                no,
+                Some(i.seq),
+                off,
+                "no `chain_start` before this `reanchor` line; the bytes before it are bound only by its history hash",
+            );
+            self.reanchor(no, off, line, i);
+        } else if i.kind != LineKind::ChainStart.as_str() {
             self.error(
                 FindingCode::MissingChainStart,
                 no,
@@ -957,7 +1079,7 @@ impl Walk<'_> {
         };
         let at = usize::try_from(l).unwrap_or(usize::MAX);
         let placed = at == off
-            || (at + 1 == off
+            || (at.checked_add(1) == Some(off)
                 && at > 0
                 && file.get(at) == Some(&b'\n')
                 && file.get(at - 1) != Some(&b'\n'));
@@ -989,13 +1111,83 @@ impl Walk<'_> {
         });
     }
 
+    /// A `reanchor` line: it need not continue `seq`/`prev` of the line
+    /// before it, but must bind the bytes before it. A well-formed one becomes
+    /// the candidate; it acknowledges the breaks before it only once the
+    /// anchor confirms it ([`Walk::confirm`]).
+    fn reanchor(&mut self, no: u64, off: usize, line: &[u8], i: &Loose) {
+        let binds =
+            reanchor_fields(line).is_some_and(|r| reanchor_binds(self.file, off, &i.prev, &r));
+        if !binds {
+            self.error(
+                FindingCode::ReanchorInvalid,
+                no,
+                Some(i.seq),
+                off,
+                "the reanchor's history_bytes, history_hash, prev or break do not match the bytes before it",
+            );
+        }
+        if !binds || !is_canonical_line(line) {
+            return;
+        }
+        if let Some(old) = self.candidate.take() {
+            self.unconfirmed(&old);
+        }
+        self.candidate = Some(Candidate {
+            no,
+            off,
+            seq: i.seq,
+            before: self.findings.len(),
+        });
+    }
+
+    /// The anchored line was reached. The candidate reanchor is confirmed
+    /// when it is that line or the chain from it to that line is intact (no
+    /// error since it): then the errors before it are acknowledged.
+    fn confirm(&mut self) {
+        let Some(c) = self.candidate.take() else {
+            return;
+        };
+        if self.findings[c.before..]
+            .iter()
+            .any(|f| f.severity == Severity::Error)
+        {
+            self.candidate = Some(c); // reported as unconfirmed at the end
+            return;
+        }
+        for f in &mut self.findings[..c.before] {
+            if f.severity == Severity::Error {
+                f.acknowledged = true;
+            }
+        }
+        self.push(
+            Severity::Warn,
+            FindingCode::Reanchor,
+            Some(c.no),
+            Some(c.seq),
+            c.off,
+            "chain re-anchored; breaks before this line were acknowledged",
+        );
+    }
+
+    fn unconfirmed(&mut self, c: &Candidate) {
+        self.error(
+            FindingCode::ReanchorUnconfirmed,
+            c.no,
+            Some(c.seq),
+            c.off,
+            "a reanchor line the anchor does not confirm; it acknowledges nothing",
+        );
+    }
+
     /// Bookkeeping for every line that joins the chain.
     fn accept(&mut self, no: u64, off: usize, line: &[u8], i: &Loose) {
         self.chained += 1;
         let hash = line_hash(line);
+        let is_anchor = i.seq == self.head.seq && hash == self.head.hash;
         if i.seq == self.head.seq && !self.anchor_matched {
             self.anchor_matched = true;
-            if hash != self.head.hash {
+            if !is_anchor {
                 self.error(
                     FindingCode::AnchorMismatch,
                     no,
@@ -1015,6 +1207,9 @@ impl Walk<'_> {
                     i.kind
                 ),
             );
+        }
+        if is_anchor {
+            self.confirm();
         }
         self.last = Some((i.seq, hash));
     }
@@ -1042,15 +1237,17 @@ impl Walk<'_> {
                 "not a canonical audit line",
             );
         }
+        // `seq` comes from the file and may be anything up to u64::MAX: all
+        // arithmetic on it is checked.
         let (last_seq, last_hash) = self.last.clone().unwrap_or_default();
         let mut explained = false;
         if let Some((tno, toff, thash)) = self.torn.take() {
-            if i.prev == thash && i.seq == last_seq + 2 {
+            if i.prev == thash && last_seq.checked_add(2) == Some(i.seq) {
                 self.push(
                     Severity::Warn,
                     FindingCode::TornUnanchoredLine,
                     Some(tno),
-                    Some(last_seq + 1),
+                    last_seq.checked_add(1),
                     toff,
                     "a cut-off refusal line was terminated by the next commit; its bytes are chained",
                 );
@@ -1075,23 +1272,9 @@ impl Walk<'_> {
             );
         }
         if i.kind == LineKind::Reanchor.as_str() {
-            // A person re-anchored here: earlier breaks are acknowledged and
-            // the chain continues from this line.
-            for f in &mut self.findings {
-                if f.severity == Severity::Error {
-                    f.acknowledged = true;
-                }
-            }
-            self.push(
-                Severity::Warn,
-                FindingCode::Reanchor,
-                Some(no),
-                Some(i.seq),
-                off,
-                "chain re-anchored; breaks before this line were acknowledged",
-            );
+            self.reanchor(no, off, line, &i);
         } else if !explained {
-            if i.seq != last_seq + 1 {
+            if last_seq.checked_add(1) != Some(i.seq) {
                 self.error(
                     FindingCode::SeqDiscontinuity,
                     no,
@@ -1133,14 +1316,31 @@ impl Walk<'_> {
 /// hashed; then `seq` must increase by one and `prev` must equal the hash of
 /// the previous line, except that a cut-off refusal terminated by a later
 /// commit (one `seq`, its bytes chained) is a `torn_unanchored_line`
-/// warning. Lines after the anchor must be refusals. A `reanchor` line
-/// acknowledges the breaks before it. The result also folds in
+/// warning. Lines after the anchor must be refusals.
+///
+/// A `reanchor` line must bind every byte before it (`history_bytes`,
+/// `history_hash`, `prev` of the previous physical line, a `break` record)
+/// and need not continue `seq`/`prev`; the next line chains to it. It
+/// acknowledges the breaks before it only when the anchor confirms it: it is
+/// the anchored line, or the chain from it reaches the anchored line without
+/// an error. Any other reanchor acknowledges nothing.
+///
+/// A pending tail is walked as it will read once completed (the missing
+/// bytes are committed and kept in the state), so a committed reanchor not
+/// yet on disk already acknowledges. The result also folds in
 /// [`classify_tail`] and never says `complete` when committed bytes are
 /// missing (`pending_tail`) or the tail is broken.
 pub fn verify_chain(file: &[u8], head: &Anchor) -> VerifyReport {
     let tail = classify_tail(file, head);
+    let completed: Cow<'_, [u8]> = if tail.status == TailStatus::Pending && !tail.missing.is_empty()
+    {
+        Cow::Owned([file, tail.missing.as_slice()].concat())
+    } else {
+        Cow::Borrowed(file)
+    };
+    let walked: &[u8] = &completed;
     let mut w = Walk {
-        file,
+        file: walked,
         head,
         findings: Vec::new(),
         started: false,
@@ -1150,20 +1350,29 @@ pub fn verify_chain(file: &[u8], head: &Anchor) -> VerifyReport {
         legacy: None,
         legacy_lines: 0,
         chained: 0,
+        candidate: None,
     };
     let (mut pos, mut no) = (0usize, 0u64);
-    let mut physical = 0u64;
-    while pos < file.len() {
-        let Some(nl) = file[pos..].iter().position(|b| *b == b'\n') else {
-            physical += 1; // unterminated last line: the tail's business
-            break;
+    // `chained_lines` and `last_seq` count what is on disk.
+    let mut on_disk: Option<(u64, Option<u64>)> = None;
+    while pos < walked.len() {
+        let Some(nl) = walked[pos..].iter().position(|b| *b == b'\n') else {
+            break; // unterminated last line: the tail's business
         };
+        if on_disk.is_none() && pos + nl >= file.len() {
+            on_disk = Some((w.chained, w.last.as_ref().map(|(s, _)| *s)));
+        }
         no += 1;
-        physical += 1;
-        w.line(no, pos, &file[pos..pos + nl]);
+        w.line(no, pos, &walked[pos..pos + nl]);
         pos += nl + 1;
     }
+    let physical = file.iter().filter(|b| **b == b'\n').count() as u64
+        + u64::from(file.last().is_some_and(|b| *b != b'\n'));
+    let (chained, last_seq) = on_disk.unwrap_or((w.chained, w.last.as_ref().map(|(s, _)| *s)));
     w.flush_torn_as_invalid();
+    if let Some(c) = w.candidate.take() {
+        w.unconfirmed(&c);
+    }
     if !w.started && tail.status != TailStatus::Pending {
         w.push(
             Severity::Error,
@@ -1246,8 +1455,8 @@ pub fn verify_chain(file: &[u8], head: &Anchor) -> VerifyReport {
         complete: status == VerifyStatus::Complete,
         tail: tail.status,
         physical_lines: physical,
-        chained_lines: w.chained,
-        last_seq: w.last.as_ref().map(|(s, _)| *s),
+        chained_lines: chained,
+        last_seq,
         anchor_seq: head.seq,
         legacy: w.legacy,
         first_break,
@@ -1905,17 +2114,8 @@ mod verify_tests {
             .flat_map(|l| l.iter().copied())
             .collect::<Vec<u8>>();
         assert_eq!(verify_chain(&g, &h).status, VerifyStatus::Broken);
-        // `nas audit reanchor`: one more line chained to the last line.
-        let prev = line_hash(last_line(&g).expect("last"));
-        let line = seal_line(LineKind::Reanchor, h.seq + 1, &prev, refusal()).expect("seal");
-        g.extend_from_slice(line.as_bytes());
-        g.push(b'\n');
-        let h2 = Anchor {
-            seq: h.seq + 1,
-            hash: line_hash(line.as_bytes()),
-            offset: (g.len() - line.len() - 1) as u64,
-            unconfirmed: [line.as_bytes(), b"\n"].concat(),
-        };
+        // `nas audit reanchor`: one more line binding all bytes before it.
+        let h2 = reanchor(&mut g, h.seq + 1);
         let r = verify_chain(&g, &h2);
         assert_eq!(r.status, VerifyStatus::Complete, "{:?}", r.findings);
         assert!(r.first_break.is_none());
@@ -1937,7 +2137,20 @@ mod verify_tests {
             .into_bytes();
         let r = verify_chain(&ls2.concat(), &h3);
         assert_eq!(r.status, VerifyStatus::Broken);
-        assert_eq!(r.first_break.expect("break").line, Some(7));
+        // The chain from the reanchor no longer reaches the anchor intact, so
+        // the reanchor is unconfirmed and the old break stands again.
+        assert!(r.findings.iter().all(|x| !x.acknowledged));
+        assert!(
+            r.findings
+                .iter()
+                .any(|x| x.code == FindingCode::PrevMismatch && x.line == Some(7))
+        );
+        assert!(
+            r.findings
+                .iter()
+                .any(|x| x.code == FindingCode::ReanchorUnconfirmed && x.line == Some(5))
+        );
+        assert_eq!(r.first_break.expect("break").line, Some(3));
     }
 
     #[test]
@@ -2023,5 +2236,489 @@ mod verify_tests {
         assert_eq!(r.status, VerifyStatus::Broken);
         assert_eq!(r.findings.len(), MAX_FINDINGS);
         assert!(r.findings_total > MAX_FINDINGS as u64);
+    }
+
+    // -- reanchor lines (ADR-002 §6.1–6.2, C2-02) ----------------------------
+
+    /// `prev` of a line written after `history`: the SHA-256 of the previous
+    /// physical line without LF (of empty bytes for an empty history).
+    fn prev_after(history: &[u8]) -> String {
+        let body = history.strip_suffix(b"\n").unwrap_or(history);
+        let start = body.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        line_hash(&body[start..])
+    }
+
+    /// The record of `nas audit reanchor` over `history`, whose hash is taken
+    /// over `hashed` (normally the same bytes).
+    fn reanchor_rec(history: &[u8], hashed: &[u8]) -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("history_bytes".into(), json!(history.len()));
+        m.insert("history_hash".into(), json!(canon::sha256_hex(hashed)));
+        m.insert(
+            "break".into(),
+            json!({"seq": 3, "reason": "seq_discontinuity"}),
+        );
+        m
+    }
+
+    /// The anchor a committed `reanchor` line leaves in the state: the line
+    /// (after a separating LF when `history` lacks a final one) belongs at
+    /// `history.len()`.
+    fn reanchor_head(history: &[u8], seq: u64, rec: Map<String, Value>) -> Anchor {
+        let line = seal_line(LineKind::Reanchor, seq, &prev_after(history), rec).expect("seal");
+        let mut unconfirmed = Vec::new();
+        if history.last().is_some_and(|b| *b != b'\n') {
+            unconfirmed.push(b'\n');
+        }
+        unconfirmed.extend_from_slice(line.as_bytes());
+        unconfirmed.push(b'\n');
+        Anchor {
+            seq,
+            hash: line_hash(line.as_bytes()),
+            offset: history.len() as u64,
+            unconfirmed,
+        }
+    }
+
+    /// Commits a reanchor over the whole of `file` and appends it.
+    fn reanchor(file: &mut Vec<u8>, seq: u64) -> Anchor {
+        let h = reanchor_head(file, seq, reanchor_rec(file, file));
+        file.extend_from_slice(&h.unconfirmed);
+        h
+    }
+
+    fn acknowledged(r: &VerifyReport, code: FindingCode) -> bool {
+        r.findings
+            .iter()
+            .any(|f| f.code == code && f.severity == Severity::Error && f.acknowledged)
+    }
+
+    /// chain() with line 3 (seq 3) deleted.
+    fn broken_chain() -> (Vec<u8>, Anchor) {
+        let (f, h) = chain();
+        let ls = lines_of(&f);
+        (
+            [&ls[0], &ls[1], &ls[3], &ls[4]]
+                .map(|l| l.as_slice())
+                .concat(),
+            h,
+        )
+    }
+
+    #[test]
+    fn corrupted_chain_start_with_a_legit_reanchor_is_acknowledged() {
+        // Codex finding 1: the only chain_start is unparseable and the first
+        // parseable line is the reanchor.
+        let (mut f, _) = init();
+        f[0] = b'X';
+        let h = reanchor(&mut f, 2);
+        assert_eq!(status_of(&f, &h), TailStatus::Valid);
+        let r = verify_chain(&f, &h);
+        assert_eq!(r.status, VerifyStatus::Complete, "{:?}", r.findings);
+        assert!(r.first_break.is_none());
+        assert!(acknowledged(&r, FindingCode::MissingChainStart));
+        assert!(r.findings.iter().any(|x| x.code == FindingCode::Reanchor));
+        assert!(
+            r.legacy.is_none(),
+            "a damaged chain is not a legacy segment"
+        );
+
+        // Same with commits after the damaged chain_start, and commits after
+        // the reanchor.
+        let (mut f, _) = chain();
+        f[0] = b'X';
+        let mut h = reanchor(&mut f, 6);
+        commit(&mut f, &mut h, 5);
+        let r = verify_chain(&f, &h);
+        assert_eq!(r.status, VerifyStatus::Complete, "{:?}", r.findings);
+        assert!(acknowledged(&r, FindingCode::MissingChainStart));
+    }
+
+    #[test]
+    fn empty_history_reanchor_and_repair() {
+        // Codex finding 2: `audit.jsonl` is empty when the reanchor commits.
+        let h = reanchor_head(b"", 1, reanchor_rec(b"", b""));
+        // Committed, nothing on disk yet: pending, repair writes the line.
+        let t = classify_tail(b"", &h);
+        assert_eq!(t.status, TailStatus::Pending, "{:?}", t.broken);
+        assert_eq!(repair_bytes(b"", &h).ok(), Some(h.unconfirmed.clone()));
+        assert_eq!(verify_chain(b"", &h).status, VerifyStatus::PendingTail);
+        // Half of it on disk: still pending.
+        let half = &h.unconfirmed[..h.unconfirmed.len() / 2];
+        assert_eq!(status_of(half, &h), TailStatus::Pending);
+        assert_eq!(verify_chain(half, &h).status, VerifyStatus::PendingTail);
+        // Appended: valid and complete; commits chain after it.
+        let mut f = h.unconfirmed.clone();
+        assert_eq!(status_of(&f, &h), TailStatus::Valid);
+        assert_eq!(repair_bytes(&f, &h).ok(), Some(Vec::new()));
+        let r = verify_chain(&f, &h);
+        assert_eq!(r.status, VerifyStatus::Complete, "{:?}", r.findings);
+        let mut h = h;
+        commit(&mut f, &mut h, 1);
+        assert_eq!(verify_chain(&f, &h).status, VerifyStatus::Complete);
+        // A commit planned over the pending reanchor completes it first.
+        let h0 = reanchor_head(b"", 1, reanchor_rec(b"", b""));
+        let c = commit_append(b"", &h0, LineKind::Commit, rec(1)).expect("commit");
+        assert_eq!(c.append, f);
+        assert_eq!((c.head.seq, &c.head.hash), (h.seq, &h.hash));
+        assert_eq!(status_of(&f, &c.head), TailStatus::Valid);
+    }
+
+    #[test]
+    fn reanchor_after_a_torn_last_line_keeps_the_separating_lf() {
+        let (mut f, _) = broken_chain();
+        f.extend_from_slice(b"{\"kind\":\"refu"); // cut off, no LF
+        let h = reanchor_head(&f, 6, reanchor_rec(&f, &f));
+        assert_eq!(h.unconfirmed[0], b'\n');
+        assert_eq!(status_of(&f, &h), TailStatus::Pending);
+        let pending = verify_chain(&f, &h);
+        assert_eq!(pending.status, VerifyStatus::PendingTail, "{pending:?}");
+        f.extend_from_slice(&h.unconfirmed);
+        assert_eq!(status_of(&f, &h), TailStatus::Valid);
+        let r = verify_chain(&f, &h);
+        assert_eq!(r.status, VerifyStatus::Complete, "{:?}", r.findings);
+    }
+
+    #[test]
+    fn a_committed_reanchor_not_yet_on_disk_already_acknowledges() {
+        // The state holds the reanchor; the append failed (E_PARTIAL). The
+        // verdict is pending (repair), not broken (reanchor again).
+        let (f, _) = broken_chain();
+        let h = reanchor_head(&f, 6, reanchor_rec(&f, &f));
+        let r = verify_chain(&f, &h);
+        assert_eq!(r.status, VerifyStatus::PendingTail, "{:?}", r.findings);
+        assert!(acknowledged(&r, FindingCode::SeqDiscontinuity));
+        assert_eq!(r.hint.as_deref(), Some("run `nas audit repair`"));
+    }
+
+    #[test]
+    fn a_forged_unanchored_reanchor_does_not_whitewash_a_break() {
+        // Codex finding 4: someone appends a well-formed reanchor line but
+        // cannot update the anchor in the state.
+        let (mut f, h) = broken_chain();
+        let _forged = reanchor(&mut f, 6);
+        let r = verify_chain(&f, &h);
+        assert_eq!(r.status, VerifyStatus::Broken);
+        assert!(
+            r.findings.iter().all(|x| !x.acknowledged),
+            "{:?}",
+            r.findings
+        );
+        let b = r.first_break.expect("break");
+        assert_eq!(
+            (b.code, b.line, b.seq),
+            (FindingCode::SeqDiscontinuity, Some(3), Some(4))
+        );
+
+        // Also when it is inserted before the anchored line.
+        let (f, h) = broken_chain();
+        let ls = lines_of(&f);
+        let mut g = ls[..3].concat();
+        let _ = reanchor(&mut g, 5);
+        g.extend_from_slice(&ls[3]);
+        let r = verify_chain(&g, &h);
+        assert_eq!(r.status, VerifyStatus::Broken);
+        assert!(r.findings.iter().all(|x| !x.acknowledged));
+    }
+
+    #[test]
+    fn reanchor_history_hash_and_length_are_checked() {
+        // Codex finding 3.
+        let (f, _) = broken_chain();
+        let mut other = f.clone();
+        other[10] ^= 1;
+        // Wrong hash, and wrong length, while the reanchor is the anchor.
+        let mut short = reanchor_rec(&f, &f);
+        short.insert("history_bytes".into(), json!(f.len() - 1));
+        for rec in [reanchor_rec(&f, &other), short] {
+            let h = reanchor_head(&f, 6, rec);
+            let mut g = f.clone();
+            g.extend_from_slice(&h.unconfirmed);
+            assert_eq!(status_of(&g, &h), TailStatus::Broken);
+            let r = verify_chain(&g, &h);
+            assert_eq!(r.status, VerifyStatus::Broken);
+            assert!(r.findings.iter().all(|x| !x.acknowledged));
+        }
+        // History edited after a reanchor that later commits moved past.
+        let mut g = f.clone();
+        let mut h = reanchor(&mut g, 6);
+        commit(&mut g, &mut h, 5);
+        assert_eq!(verify_chain(&g, &h).status, VerifyStatus::Complete);
+        g[10] ^= 1;
+        assert_eq!(status_of(&g, &h), TailStatus::Valid, "outside the tail");
+        let r = verify_chain(&g, &h);
+        assert_eq!(r.status, VerifyStatus::Broken);
+        assert!(r.findings.iter().all(|x| !x.acknowledged));
+        // A reanchor without the break record is not a reanchor.
+        let mut rec = reanchor_rec(&f, &f);
+        rec.remove("break");
+        let h = reanchor_head(&f, 6, rec);
+        let g = [f.clone(), h.unconfirmed.clone()].concat();
+        assert_eq!(verify_chain(&g, &h).status, VerifyStatus::Broken);
+    }
+
+    #[test]
+    fn out_of_range_seq_values_do_not_panic() {
+        // Codex finding 5: seq outside ±(2^53 − 1), up to u64::MAX, and
+        // negative, in the file and in a corrupted anchor.
+        let max = u64::MAX;
+        let (f, h) = chain();
+        for bad in [
+            format!(
+                "{{\"kind\":\"commit\",\"prev\":\"x\",\"seq\":{max}}}\n{{\"kind\":\"commit\",\"prev\":\"x\",\"seq\":1}}\n"
+            ),
+            format!(
+                "{{\"kind\":\"refusal\",\"prev\":\"x\",\"seq\":{max}}}\ntorn\n{{\"kind\":\"commit\",\"prev\":\"x\",\"seq\":1}}\n"
+            ),
+            "{\"kind\":\"commit\",\"prev\":\"x\",\"seq\":9007199254740992}\n".to_owned(),
+            "{\"kind\":\"commit\",\"prev\":\"x\",\"seq\":-1}\n".to_owned(),
+            "{\"kind\":\"commit\",\"prev\":\"x\",\"seq\":1e300}\n".to_owned(),
+        ] {
+            let g = [f.as_slice(), bad.as_bytes()].concat();
+            assert_eq!(verify_chain(&g, &h).status, VerifyStatus::Broken, "{bad}");
+            assert_eq!(status_of(&g, &h), TailStatus::Broken, "{bad}");
+        }
+        // chain_start with an absurd legacy_bytes.
+        let cs = format!(
+            "{{\"kind\":\"chain_start\",\"legacy_bytes\":{max},\"prev\":\"x\",\"seq\":1}}\n"
+        );
+        assert_eq!(verify_chain(cs.as_bytes(), &h).status, VerifyStatus::Broken);
+        // An anchor whose seq is out of range, with and without a block.
+        for seq in [max, max - 1, 1 << 53] {
+            let mut a = h.clone();
+            a.seq = seq;
+            a.offset = f.len() as u64;
+            a.unconfirmed = Vec::new();
+            assert_eq!(status_of(&f, &a), TailStatus::Broken, "{seq}");
+            assert_eq!(verify_chain(&f, &a).status, VerifyStatus::Broken);
+            let mut with_refusal = f.clone();
+            let line = seal_line(LineKind::Refusal, 6, &h.hash, refusal()).expect("seal");
+            with_refusal.extend_from_slice(line.as_bytes());
+            assert_eq!(status_of(&with_refusal, &a), TailStatus::Broken);
+            assert!(commit_append(&f, &a, LineKind::Commit, rec(1)).is_err());
+            a.unconfirmed.clone_from(&h.unconfirmed);
+            a.offset = h.offset;
+            assert_eq!(status_of(&f, &a), TailStatus::Broken);
+        }
+        // A reanchor naming any seq, even out of range for the next line.
+        let (mut g, _) = broken_chain();
+        let big = reanchor_head(&g, (1 << 53) - 1, reanchor_rec(&g, &g));
+        g.extend_from_slice(&big.unconfirmed);
+        assert_eq!(verify_chain(&g, &big).status, VerifyStatus::Complete);
+        assert!(commit_append(&g, &big, LineKind::Commit, rec(1)).is_err());
+    }
+
+    #[test]
+    fn pre_chain_and_post_chain_damage_stay_distinct() {
+        // Codex finding 6, on a migrated log.
+        let legacy = "{\"revision\":1}\n{\"revision\":2}\n".as_bytes();
+        let g = genesis(legacy, rec(2)).expect("genesis");
+        let mut base = legacy.to_vec();
+        base.extend_from_slice(&g.append);
+        let mut h = g.head;
+        commit(&mut base, &mut h, 3);
+        commit(&mut base, &mut h, 4);
+        let cs_at = legacy.len();
+
+        // Damage before the chain start: a legacy hash mismatch only.
+        let mut pre = base.clone();
+        pre[3] = b'X';
+        let r = verify_chain(&pre, &h);
+        let b = r.first_break.clone().expect("break");
+        assert_eq!(b.code, FindingCode::LegacyHashMismatch);
+        let l = r.legacy.clone().expect("legacy");
+        assert!(!l.hash_ok);
+        assert_eq!(l.lines, 2);
+        // A reanchor acknowledges it; the legacy segment is still reported.
+        let ra = reanchor(&mut pre, 4);
+        let r = verify_chain(&pre, &ra);
+        assert_eq!(r.status, VerifyStatus::Complete, "{:?}", r.findings);
+        assert!(acknowledged(&r, FindingCode::LegacyHashMismatch));
+        assert!(!r.legacy.expect("legacy").hash_ok);
+
+        // Damage after the chain start: a chain break, the legacy part ok.
+        let mut post = base.clone();
+        let at = cs_at + g.line.len() + 5;
+        post[at] ^= 1;
+        let r = verify_chain(&post, &h);
+        assert_ne!(
+            r.first_break.clone().expect("break").code,
+            FindingCode::LegacyHashMismatch
+        );
+        assert!(r.legacy.expect("legacy").hash_ok);
+
+        // The chain start itself unparseable: a missing chain start, not
+        // more legacy lines; acknowledged once reanchored.
+        let mut cs = base.clone();
+        cs[cs_at] = b'X';
+        let r = verify_chain(&cs, &h);
+        assert_eq!(r.status, VerifyStatus::Broken);
+        assert!(r.legacy.is_none());
+        assert!(
+            r.findings
+                .iter()
+                .any(|x| x.code == FindingCode::MissingChainStart)
+        );
+        let mut only_cs = base[..cs_at + g.line.len() + 1].to_vec();
+        only_cs[cs_at] = b'X';
+        let ra = reanchor(&mut only_cs, 2);
+        let r = verify_chain(&only_cs, &ra);
+        assert_eq!(r.status, VerifyStatus::Complete, "{:?}", r.findings);
+        assert!(acknowledged(&r, FindingCode::MissingChainStart));
+        assert!(r.legacy.is_none());
+    }
+
+    #[test]
+    fn every_single_byte_change_of_a_reanchored_log_is_detected() {
+        // verify_chain is never more lenient than classify_tail, and no
+        // single-byte change of a reanchored log is `complete`.
+        let mut cases = Vec::new();
+        // Reanchor as the anchor; reanchor followed by commits and a refusal;
+        // reanchor over a damaged chain_start; over an empty history.
+        let (mut f, _) = broken_chain();
+        let h = reanchor(&mut f, 6);
+        cases.push((f.clone(), h.clone()));
+        let mut h2 = h;
+        commit(&mut f, &mut h2, 5);
+        refuse(&mut f, &h2); // chained by the next commit (a trailing one is a documented limit)
+        commit(&mut f, &mut h2, 6);
+        cases.push((f, h2));
+        let (mut f, _) = init();
+        f[0] = b'X';
+        let h = reanchor(&mut f, 2);
+        cases.push((f, h));
+        let mut f = Vec::new();
+        let mut h = reanchor(&mut f, 1);
+        commit(&mut f, &mut h, 1);
+        cases.push((f, h));
+        for (f, h) in cases {
+            assert_eq!(verify_chain(&f, &h).status, VerifyStatus::Complete);
+            for i in 0..f.len() {
+                for delta in [1u8, 0x20] {
+                    let mut g = f.clone();
+                    g[i] ^= delta;
+                    let r = verify_chain(&g, &h);
+                    assert_ne!(
+                        r.status,
+                        VerifyStatus::Complete,
+                        "byte {i} ^ {delta}
+{}
+{:?}",
+                        String::from_utf8_lossy(&g),
+                        r.findings
+                    );
+                    let t = classify_tail(&g, &h);
+                    if t.status == TailStatus::Broken {
+                        assert_eq!(r.status, VerifyStatus::Broken, "byte {i}");
+                    }
+                    if r.status == VerifyStatus::PendingTail {
+                        assert_eq!(t.status, TailStatus::Pending, "byte {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn break_seq_may_be_a_number_a_decimal_string_or_null() {
+        let (f, _) = broken_chain();
+        for (seq, ok) in [
+            (json!(3), true),
+            (json!("18446744073709551616"), true),
+            (json!(null), true),
+            (json!("-1"), false),
+            (json!(""), false),
+            (json!("3x"), false),
+            (json!(-1), false),
+            (json!(true), false),
+        ] {
+            let mut rec = reanchor_rec(&f, &f);
+            rec.insert("break".into(), json!({"seq": seq, "reason": "x"}));
+            let h = reanchor_head(&f, 6, rec);
+            let g = [f.clone(), h.unconfirmed.clone()].concat();
+            let want = if ok {
+                VerifyStatus::Complete
+            } else {
+                VerifyStatus::Broken
+            };
+            assert_eq!(verify_chain(&g, &h).status, want, "{seq}");
+            let t = if ok {
+                TailStatus::Valid
+            } else {
+                TailStatus::Broken
+            };
+            assert_eq!(status_of(&g, &h), t, "{seq}");
+        }
+        // A break record without seq is accepted; one without reason is not.
+        let mut rec = reanchor_rec(&f, &f);
+        rec.insert("break".into(), json!({"reason": "truncated"}));
+        let h = reanchor_head(&f, 6, rec);
+        let g = [f.clone(), h.unconfirmed.clone()].concat();
+        assert_eq!(verify_chain(&g, &h).status, VerifyStatus::Complete);
+        let mut rec = reanchor_rec(&f, &f);
+        rec.insert("break".into(), json!({"seq": 3}));
+        let h = reanchor_head(&f, 6, rec);
+        let g = [f.clone(), h.unconfirmed.clone()].concat();
+        assert_eq!(verify_chain(&g, &h).status, VerifyStatus::Broken);
+    }
+
+    #[test]
+    fn reanchor_over_a_broken_history_ending_in_a_torn_refusal() {
+        // Codex: the history is broken and the file ends with a cut-off
+        // refusal; the reanchor keeps every byte and adds the separating LF.
+        let (mut f, h0) = broken_chain();
+        let line = seal_line(LineKind::Refusal, 6, &h0.hash, refusal()).expect("seal");
+        f.extend_from_slice(&line.as_bytes()[..line.len() / 2]);
+        let h = reanchor_head(&f, 7, reanchor_rec(&f, &f));
+        assert_eq!(h.unconfirmed[0], b'\n');
+        // Committed, nothing appended yet: pending.
+        assert_eq!(status_of(&f, &h), TailStatus::Pending);
+        assert_eq!(verify_chain(&f, &h).status, VerifyStatus::PendingTail);
+        // Only the separating LF on disk: still pending.
+        let lf = [f.clone(), b"\n".to_vec()].concat();
+        assert_eq!(status_of(&lf, &h), TailStatus::Pending);
+        assert_eq!(verify_chain(&lf, &h).status, VerifyStatus::PendingTail);
+        let mut g = f.clone();
+        g.extend_from_slice(&h.unconfirmed);
+        assert_eq!(status_of(&g, &h), TailStatus::Valid);
+        let r = verify_chain(&g, &h);
+        assert_eq!(r.status, VerifyStatus::Complete, "{:?}", r.findings);
+        assert!(acknowledged(&r, FindingCode::SeqDiscontinuity));
+        // Commits chain after it.
+        let mut h = h;
+        commit(&mut g, &mut h, 5);
+        assert_eq!(verify_chain(&g, &h).status, VerifyStatus::Complete);
+        // Editing the torn fragment afterwards breaks the reanchor's history.
+        let mut t = g.clone();
+        let torn_at = f.len() - 3;
+        t[torn_at] ^= 1;
+        assert_eq!(verify_chain(&t, &h).status, VerifyStatus::Broken);
+    }
+
+    #[test]
+    fn reanchor_after_the_whole_log_was_lost() {
+        // Codex: audit.jsonl missing, anchor not replayable; after a broken
+        // verdict and human confirmation the reanchor covers empty history.
+        let (_, h0) = chain();
+        let r = verify_chain(b"", &h0);
+        assert_eq!(r.status, VerifyStatus::Broken);
+        let mut rec = reanchor_rec(b"", b"");
+        rec.insert("break".into(), json!({"seq": null, "reason": "truncated"}));
+        assert_eq!(rec.get("history_bytes"), Some(&json!(0)));
+        assert_eq!(
+            rec.get("history_hash"),
+            Some(&json!(canon::sha256_hex(b"")))
+        );
+        let h = reanchor_head(b"", h0.seq + 1, rec);
+        assert_eq!(status_of(b"", &h), TailStatus::Pending);
+        let f = h.unconfirmed.clone();
+        assert_eq!(status_of(&f, &h), TailStatus::Valid);
+        let r = verify_chain(&f, &h);
+        assert_eq!(r.status, VerifyStatus::Complete, "{:?}", r.findings);
+        assert!(acknowledged(&r, FindingCode::MissingChainStart));
+    }
+
+    fn status_of(file: &[u8], head: &Anchor) -> TailStatus {
+        classify_tail(file, head).status
     }
 }
