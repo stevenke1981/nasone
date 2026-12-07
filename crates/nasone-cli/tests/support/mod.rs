@@ -16,12 +16,15 @@ use nasone_core::domain::{Revision, Share, ShareName, SystemInfo};
 use nasone_core::envelope::{DataLoss, Plan, PlanStep, ResourceRef};
 use nasone_core::error::NasError;
 use nasone_core::invoke::Ctx;
+use schemars::JsonSchema;
+use serde::Deserialize;
+
 use nasone_core::registry::{
     CapabilitySpec, Example, NoInput, ProbeCapability, ReadCapability, Registry, Risk, Stability,
     WriteCapability,
 };
 
-pub const SUPPORTED: &[&str] = &["system.info", "share.list", "share.create"];
+pub const SUPPORTED: &[&str] = &["system.info", "share.list", "share.create", "secret.set"];
 
 // ---------------------------------------------------------------------------
 // File-backed test backend: <state_dir>/profiles/<profile>/state.txt
@@ -262,15 +265,72 @@ impl WriteCapability for ShareCreate {
     }
 }
 
+/// Marker that tests plant as a secret and then look for everywhere.
+pub const MARKER: &str = "s3cr3t-marker-7f3a";
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretInput {
+    /// Account name.
+    pub name: String,
+    /// The secret.
+    #[schemars(extend("x-nasone-secret" = true))]
+    pub password: String,
+    /// A second secret, to test two secrets competing for stdin.
+    #[schemars(extend("x-nasone-secret" = true))]
+    pub token: Option<String>,
+}
+
+const SECRET_ARGS: &[Example] = &[Example {
+    title: "set",
+    args: r#"{"name":"admin"}"#,
+    note: "",
+}];
+
+/// Test-only capability with secret input (the real one is `user.password.set`).
+pub struct SecretSet;
+impl WriteCapability for SecretSet {
+    type Input = SecretInput;
+    type Output = NoInput;
+    const SPEC: CapabilitySpec = spec("secret.set", Risk::Write, SECRET_ARGS, &["name"]);
+    fn plan(&self, _: &Ctx<'_>, view: &dyn View, input: &SecretInput) -> Result<Plan, NasError> {
+        let target = ResourceRef::new("account", input.name.as_str());
+        Ok(Plan {
+            steps: vec![PlanStep {
+                action: "set_secret".into(),
+                target: target.clone(),
+                description: format!("set the secret of {}", input.name),
+            }],
+            affected: vec![target],
+            data_loss: DataLoss::None,
+            reversible: true,
+            fingerprint: format!("rev{}:{}", view.revision(), input.name),
+        })
+    }
+    fn apply(&self, _: &Ctx<'_>, _: &mut dyn Txn, input: SecretInput) -> Result<NoInput, NasError> {
+        // Like the real capability: the secret is checked, never stored.
+        assert!(!input.password.is_empty());
+        Ok(NoInput {})
+    }
+}
+
 pub fn test_registry() -> Registry {
+    secret_registry(false)
+}
+
+pub fn secret_registry(secret: bool) -> Registry {
     let mut r = Registry::new();
     r.register_probe(SystemInfoCap).expect("system.info");
     r.register_read(ShareList).expect("share.list");
     r.register_write(ShareCreate).expect("share.create");
+    if secret {
+        r.register_write(SecretSet).expect("secret.set");
+    }
     r
 }
 
 pub struct TestCompose {
+    pub secret: bool,
     pub registry_error: Option<NasError>,
 }
 
@@ -288,7 +348,7 @@ impl Compose for TestCompose {
     ) -> Result<Registry, NasError> {
         match &self.registry_error {
             Some(e) => Err(e.clone()),
-            None => Ok(test_registry()),
+            None => Ok(secret_registry(self.secret)),
         }
     }
     fn backend(&self, state_dir: &Path, profile: &str) -> Result<Arc<dyn Backend>, NasError> {
@@ -336,6 +396,8 @@ pub struct Harness {
     pub tty: bool,
     pub stdin: Vec<u8>,
     pub registry_error: Option<NasError>,
+    /// Also register the test-only secret capability `secret.set`.
+    pub secret: bool,
 }
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -367,7 +429,15 @@ impl Harness {
             tty: false,
             stdin: Vec::new(),
             registry_error: None,
+            secret: false,
         }
+    }
+
+    /// Harness with the secret capability registered.
+    pub fn with_secret(tag: &str) -> Self {
+        let mut h = Self::new(tag);
+        h.secret = true;
+        h
     }
 
     pub fn root(&self) -> PathBuf {
@@ -382,6 +452,7 @@ impl Harness {
                 .map(|(_, v)| OsString::from(v))
         };
         let compose = TestCompose {
+            secret: self.secret,
             registry_error: self.registry_error.clone(),
         };
         let mut stdin: &[u8] = &self.stdin;
