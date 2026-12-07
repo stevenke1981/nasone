@@ -5,7 +5,8 @@ use std::path::Path;
 
 use nasone_core::audit::{self, Anchor, Tail, TailStatus};
 use nasone_core::backend::{
-    ApprovalRecord, AuditHead, AuditTailStatus, ConsumedNonce, LegacyAuditRecord, View, require_v3,
+    ApprovalRecord, AuditHead, AuditTailStatus, ConsumedNonce, JobKind, LegacyAuditRecord, View,
+    require_v3,
 };
 use nasone_core::domain::{
     AclEntry, Disk, Group, Job, Pool, Principal, Revision, Share, ShareV2, Uid, User, Volume,
@@ -18,6 +19,7 @@ use nasone_core::token::TokenKey;
 use crate::{
     fault::Faults,
     files,
+    job_txn::StagedJobEvent,
     state::{ChainedState, LegacyStorage, StorageV3},
 };
 
@@ -25,6 +27,8 @@ use crate::{
 /// audit and key reads.
 pub(crate) struct ChainedView<'a, S> {
     pub(crate) state: S,
+    pub(crate) allocated_uids: Vec<Uid>,
+    pub(crate) job_event: Option<StagedJobEvent>,
     locked: Option<LockedProfile<'a>>,
     legacy_shares: OnceCell<Vec<Share>>,
     acl_by_share: OnceCell<HashMap<Uid, Option<usize>>>,
@@ -57,13 +61,15 @@ impl<'a, S> ChainedView<'a, S> {
     pub(crate) fn new(state: S, locked: Option<LockedProfile<'a>>) -> Self {
         Self {
             state,
+            allocated_uids: Vec::new(),
+            job_event: None,
             locked,
             legacy_shares: OnceCell::new(),
             acl_by_share: OnceCell::new(),
         }
     }
 
-    fn locked_profile(&self) -> Result<&LockedProfile<'_>, NasError> {
+    pub(crate) fn locked_profile(&self) -> Result<&LockedProfile<'_>, NasError> {
         self.locked
             .as_ref()
             .ok_or_else(|| NasError::precondition("A locked state snapshot is required."))
@@ -82,6 +88,10 @@ pub(crate) trait StorageLayout: 'static {
     fn volume_name(&self, name: &str) -> Option<&str>;
 
     fn v3(&self) -> Option<&StorageV3> {
+        None
+    }
+
+    fn v3_mut(&mut self) -> Option<&mut StorageV3> {
         None
     }
 }
@@ -104,6 +114,10 @@ impl StorageLayout for StorageV3 {
     }
 
     fn v3(&self) -> Option<&StorageV3> {
+        Some(self)
+    }
+
+    fn v3_mut(&mut self) -> Option<&mut StorageV3> {
         Some(self)
     }
 }
@@ -271,5 +285,10 @@ where
 
     fn jobs(&self) -> Result<&[Job], NasError> {
         Ok(&self.storage_v3()?.jobs)
+    }
+
+    fn job_duration_secs(&self, kind: JobKind) -> Result<u64, NasError> {
+        require_v3(self.schema_version())?;
+        self.locked_profile()?.faults.job_duration_secs(kind)
     }
 }

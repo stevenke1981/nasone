@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use crate::MockBackend;
 use crate::fault::Point;
 use crate::files::{self, LockMode, STATE_FILE};
+use crate::job_txn::verify_job_commit;
 use crate::state::{
     ChainedProfile, ChainedSchema, ChainedState, LoadError, v2::MAX_CANONICAL_COUNTER,
 };
@@ -70,7 +71,7 @@ impl MockBackend {
             audit: Some(&snapshot),
         });
         let revision = staged.revision;
-        let decision = match attempt {
+        let (decision, job_event) = match attempt {
             V2WriteAttempt::DryRun(plan) => {
                 plan(&ChainedView::new(&*staged, locked)).map_err(before)?;
                 return Ok(V2WriteOutcome::Planned(revision));
@@ -79,7 +80,9 @@ impl MockBackend {
                 if let Some(broken) = snapshot.tail.broken.as_ref() {
                     return Err(before(broken.to_error()));
                 }
-                decide(&mut ChainedView::new(&mut *staged, locked)).map_err(before)?
+                let mut txn = ChainedView::new(&mut *staged, locked);
+                let decision = decide(&mut txn).map_err(before)?;
+                (decision, txn.job_event)
             }
         };
         let (kind, mut record) = match decision {
@@ -96,6 +99,7 @@ impl MockBackend {
             }
             V2WriteDecision::Commit { kind, audit } => (kind, audit),
         };
+        verify_job_commit(job_event, kind, &record, staged.time_floor).map_err(before)?;
         let kind = kind.line_kind();
         if kind == LineKind::Migrate {
             return Err(before(NasError::precondition(
