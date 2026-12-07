@@ -39,12 +39,49 @@ pub struct AuditHead {
     pub unconfirmed: String,
 }
 
+/// Audit history recorded when a profile was migrated from v1.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyAuditRecord {
+    /// Length of the original v1 prefix in bytes, before any separator LF.
+    pub bytes: u64,
+    /// Lowercase hex SHA-256 of the original v1 prefix.
+    pub hash: String,
+    /// Number of legacy lines, including an unterminated final line.
+    pub lines: u64,
+    /// Whether the nonempty v1 prefix lacked a terminating LF.
+    pub missing_lf: bool,
+    /// Inclusive ranges of revisions absent at migration time.
+    pub missing_revisions: Vec<RevisionRange>,
+}
+
+/// An inclusive range of state revisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevisionRange {
+    pub from: Revision,
+    pub to: Revision,
+}
+
 /// Read-only classification of the audit tail in the selected snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuditTailStatus {
     Valid,
     Pending,
     Broken,
+}
+
+/// Result of replaying bytes that already belong to a committed audit anchor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditRepair {
+    Unchanged,
+    Repaired { bytes: u64 },
+}
+
+/// Sequence of the new audited anchor after an operator acknowledges a break.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuditReanchor {
+    pub seq: u64,
 }
 
 /// A used nonce and the time at which its token expires.
@@ -151,6 +188,13 @@ pub trait View {
     /// The exact audit bytes from the locked snapshot used for verification.
     /// Missing or unreadable history is an error.
     fn audit_bytes(&self) -> Result<Vec<u8>, NasError> {
+        Err(v2_unavailable(self.schema_version()))
+    }
+
+    /// Returns the migration record from this snapshot. A profile initialized
+    /// directly as v2 has no migration record. Current audit bytes are checked
+    /// separately.
+    fn legacy_audit(&self) -> Result<Option<LegacyAuditRecord>, NasError> {
         Err(v2_unavailable(self.schema_version()))
     }
 
@@ -488,6 +532,11 @@ pub enum V2WriteOutcome {
 pub trait Backend: Send + Sync {
     fn info(&self) -> BackendInfo;
 
+    /// Reports whether the backend has enabled test fault injection.
+    fn fault_injection_active(&self) -> bool {
+        false
+    }
+
     /// Probes state without creating or modifying any files.
     fn probe(&self) -> StateProbe;
 
@@ -559,6 +608,20 @@ pub trait Backend: Send + Sync {
     /// of the original refusal.
     fn append_refusal(&self, _refusal: &Refusal) -> RefusalOutcome {
         RefusalOutcome::NotRecorded(v2_unsupported())
+    }
+
+    /// Under the existing exclusive lock, append only the missing suffix of
+    /// already committed audit bytes. A valid tail needs no write, and a
+    /// broken chain must be acknowledged before it can be reanchored.
+    fn repair_audit(&self) -> Result<AuditRepair, WriteError> {
+        Err(WriteError::Uncommitted(v2_unsupported()))
+    }
+
+    /// Recheck a broken chain under the existing exclusive lock and record
+    /// its acknowledgment as a new anchor. The CLI obtains human
+    /// confirmation before calling this maintenance entry point.
+    fn reanchor_audit(&self) -> Result<AuditReanchor, WriteError> {
+        Err(WriteError::Uncommitted(v2_unsupported()))
     }
 
     /// Rotates a v2 profile key under the existing exclusive state lock after

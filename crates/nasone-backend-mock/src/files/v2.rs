@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::path::Path;
 
 use nasone_core::audit::{self, LineKind, TailStatus};
@@ -8,15 +7,13 @@ use nasone_core::error::{NasError, reason};
 use nasone_core::invoke::AUDIT_FILE;
 use serde_json::{Map, Value};
 
-use crate::state::{LoadError, ProfileState, StateV2, v2::MAX_CANONICAL_COUNTER};
+use crate::fault::{Faults, Point};
+use crate::state::{ProfileState, StateV2, v2::MAX_CANONICAL_COUNTER};
 
 use super::{
-    FileKind, append_audit_bytes, ensure_directory, key, open_lock, path_metadata, persist_state,
-    read_audit_bytes, wait_for_lock,
+    FileKind, LOCK_FILE, LockMode, STATE_FILE, acquire_lock, append_audit_bytes, ensure_directory,
+    key, lock_existing, open_lock, path_metadata, persist_state, read_audit_bytes, read_token_key,
 };
-
-const STATE_FILE: &str = "state.json";
-const LOCK_FILE: &str = "state.lock";
 
 #[cfg(all(test, windows))]
 #[path = "v2_tests.rs"]
@@ -26,6 +23,7 @@ pub(crate) fn init_v2(
     profile_dir: &Path,
     seed: &str,
     record: Map<String, Value>,
+    faults: Faults,
 ) -> Result<Revision, WriteError> {
     let before = WriteError::Uncommitted;
     if ensure_directory(profile_dir, false).map_err(before)? {
@@ -37,9 +35,9 @@ pub(crate) fn init_v2(
     let lock = open_lock(&lock_path, true)
         .map_err(before)?
         .ok_or_else(|| before(NasError::backend("Failed to create the state lock.")))?;
-    wait_for_lock(&lock, &lock_path).map_err(before)?;
+    acquire_lock(&lock, &lock_path, LockMode::Exclusive, faults).map_err(before)?;
     check_uninitialized(profile_dir).map_err(before)?;
-    publish_genesis(profile_dir, &state)
+    publish_genesis(profile_dir, &state, faults)
 }
 
 fn check_uninitialized(profile_dir: &Path) -> Result<(), NasError> {
@@ -74,9 +72,10 @@ fn check_no_existing_keys(profile_dir: &Path) -> Result<(), NasError> {
 pub(crate) fn migrate_v2(
     profile_dir: &Path,
     record: Map<String, Value>,
+    faults: Faults,
 ) -> Result<Revision, WriteError> {
     let before = WriteError::Uncommitted;
-    let _lock = lock_existing(profile_dir).map_err(before)?;
+    let _lock = lock_existing(profile_dir, LockMode::Exclusive, faults).map_err(before)?;
     let state = ProfileState::load(&profile_dir.join(STATE_FILE))
         .map_err(|error| before(error.into_error()))?;
     let audit_path = profile_dir.join(AUDIT_FILE);
@@ -87,51 +86,46 @@ pub(crate) fn migrate_v2(
         ProfileState::V1(legacy) => {
             check_no_existing_keys(profile_dir).map_err(before)?;
             let next = StateV2::from_v1(legacy, &bytes, record).map_err(before)?;
-            publish_genesis(profile_dir, &next)
+            publish_genesis(profile_dir, &next, faults)
         }
         ProfileState::V2(state) => {
-            finish_migration_audit(&audit_path, &state, &bytes).map_err(before)?;
-            key::read_token_key(profile_dir, state.key_generation).map_err(before)?;
+            finish_migration_audit(&audit_path, &state, &bytes, faults).map_err(before)?;
+            read_token_key(profile_dir, state.key_generation, faults).map_err(before)?;
             Ok(state.revision)
         }
     }
 }
 
-fn lock_existing(profile_dir: &Path) -> Result<File, NasError> {
-    if !ensure_directory(profile_dir, false)? {
-        return Err(LoadError::Missing.into_error());
-    }
-    let lock_path = profile_dir.join(LOCK_FILE);
-    let mut lock = open_lock(&lock_path, false)?;
-    if lock.is_none() {
-        // Distinguish an uninitialized or corrupt profile from a missing lock.
-        // A concurrent initializer can create the lock between these reads.
-        ProfileState::load(&profile_dir.join(STATE_FILE)).map_err(LoadError::into_error)?;
-        lock = open_lock(&lock_path, false)?;
-    }
-    let lock = lock.ok_or_else(|| NasError::backend("The profile state lock is missing."))?;
-    wait_for_lock(&lock, &lock_path)?;
-    Ok(lock)
-}
-
-fn publish_genesis(profile_dir: &Path, state: &StateV2) -> Result<Revision, WriteError> {
-    persist_state(&profile_dir.join(STATE_FILE), state).map_err(WriteError::Uncommitted)?;
+fn publish_genesis(
+    profile_dir: &Path,
+    state: &StateV2,
+    faults: Faults,
+) -> Result<Revision, WriteError> {
+    persist_state(&profile_dir.join(STATE_FILE), state, faults).map_err(WriteError::Uncommitted)?;
     let audit = append_audit_bytes(
         &profile_dir.join(AUDIT_FILE),
         state.audit_head.unconfirmed.as_bytes(),
         true,
+        faults,
     );
     // After replacement both follow-up steps are owed. Attempt initial key
     // creation even if the audit append failed, as a rerun can only repair
     // audit bytes and must never create a key.
-    let key = key::create_initial_key(profile_dir, state.key_generation);
+    let key = faults
+        .check(Point::KeyCreate)
+        .and_then(|()| key::create_initial_key(profile_dir, state.key_generation));
     audit
         .and(key)
         .map_err(|source| committed(state.revision, source))?;
     Ok(state.revision)
 }
 
-fn finish_migration_audit(path: &Path, state: &StateV2, bytes: &[u8]) -> Result<(), NasError> {
+fn finish_migration_audit(
+    path: &Path,
+    state: &StateV2,
+    bytes: &[u8],
+    faults: Faults,
+) -> Result<(), NasError> {
     let tail = audit::classify_tail(bytes, &state.audit_anchor());
     if let Some(broken) = tail.broken {
         return Err(broken.to_error());
@@ -140,7 +134,7 @@ fn finish_migration_audit(path: &Path, state: &StateV2, bytes: &[u8]) -> Result<
         return Ok(());
     }
     if state.legacy_audit.is_some() && state.audit_head.seq == 1 && !tail.missing.is_empty() {
-        return append_audit_bytes(path, &tail.missing, true);
+        return append_audit_bytes(path, &tail.missing, true, faults);
     }
     // Other pending tails belong to the ordinary audit repair flow.
     Err(NasError::precondition("The audit tail is pending.")
@@ -151,9 +145,10 @@ fn finish_migration_audit(path: &Path, state: &StateV2, bytes: &[u8]) -> Result<
 pub(crate) fn rotate_key(
     profile_dir: &Path,
     mut record: Map<String, Value>,
+    faults: Faults,
 ) -> Result<Revision, WriteError> {
     let before = WriteError::Uncommitted;
-    let _lock = lock_existing(profile_dir).map_err(before)?;
+    let _lock = lock_existing(profile_dir, LockMode::Exclusive, faults).map_err(before)?;
     let state_path = profile_dir.join(STATE_FILE);
     let ProfileState::V2(mut state) =
         ProfileState::load(&state_path).map_err(|error| before(error.into_error()))?
@@ -197,8 +192,9 @@ pub(crate) fn rotate_key(
     let audit = audit::commit_append(&audit_bytes, &state.audit_anchor(), LineKind::Rekey, record)
         .map_err(|error| before(error.to_error()))?;
     state.set_audit_anchor(audit.head).map_err(before)?;
+    faults.check(Point::KeyCreate).map_err(before)?;
     let staged = key::stage_key(profile_dir, state.key_generation).map_err(before)?;
-    if let Err(source) = persist_state(&state_path, &state) {
+    if let Err(source) = persist_state(&state_path, &state, faults) {
         let source = match staged.discard() {
             Ok(()) => source,
             Err(cleanup) => source.with_detail("staged_key_cleanup", cleanup.message),
@@ -206,7 +202,7 @@ pub(crate) fn rotate_key(
         return Err(before(source));
     }
 
-    let audit = append_audit_bytes(&audit_path, &audit.append, true);
+    let audit = append_audit_bytes(&audit_path, &audit.append, true, faults);
     let activate = staged.activate();
     audit
         .and(activate)
@@ -214,14 +210,14 @@ pub(crate) fn rotate_key(
     Ok(state.revision)
 }
 
-fn next_counter(value: u64, label: &str) -> Result<u64, NasError> {
+pub(crate) fn next_counter(value: u64, label: &str) -> Result<u64, NasError> {
     if value >= MAX_CANONICAL_COUNTER {
         return Err(NasError::precondition(format!("{label} is exhausted.")));
     }
     Ok(value + 1)
 }
 
-fn committed(revision: Revision, source: NasError) -> WriteError {
+pub(crate) fn committed(revision: Revision, source: NasError) -> WriteError {
     WriteError::Committed {
         revision,
         source: source.with_retryable(false),
