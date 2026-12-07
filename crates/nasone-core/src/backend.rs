@@ -501,6 +501,11 @@ pub enum V2WriteOutcome {
 pub trait Backend: Send + Sync {
     fn info(&self) -> BackendInfo;
 
+    /// Reports whether the backend has enabled test fault injection.
+    fn fault_injection_active(&self) -> bool {
+        false
+    }
+
     /// Probes state without creating or modifying any files.
     fn probe(&self) -> StateProbe;
 
