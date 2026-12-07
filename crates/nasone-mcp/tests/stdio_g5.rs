@@ -308,8 +308,20 @@ fn bad_startup_flags_exit_2_without_stdout() {
     let state = TempState::new("bad");
     let dir = state.path().to_str().expect("utf-8");
     for args in [
-        vec!["--max-risk", "destructive", "--state-dir", dir],
-        vec!["--max-risk", "admin", "--state-dir", dir],
+        vec!["--max-risk", "all", "--state-dir", dir],
+        vec!["--max-risk", "Admin", "--state-dir", dir],
+        vec!["--approval", "terminal", "--state-dir", dir],
+        vec!["--approval", "--state-dir", dir],
+        // Elicitation approves high-risk tokens only (ADR-002 §4.5).
+        vec!["--approval", "elicitation", "--state-dir", dir],
+        vec![
+            "--approval",
+            "elicitation",
+            "--max-risk",
+            "write",
+            "--state-dir",
+            dir,
+        ],
         vec!["--bogus", "--state-dir", dir],
         vec!["--profile", "nosuchprofile", "--state-dir", dir],
         vec!["--profile", "../x", "--state-dir", dir],
@@ -320,4 +332,98 @@ fn bad_startup_flags_exit_2_without_stdout() {
         assert!(!out.stderr.is_empty(), "{args:?}");
     }
     assert!(!state.path().exists());
+}
+
+// ---------------------------------------------------------------------------
+// L2-04: --max-risk levels, --approval, secret exclusion on the real binary
+// ---------------------------------------------------------------------------
+
+#[test]
+fn help_documents_max_risk_levels_and_approval_modes() {
+    let out = Command::new(EXE).arg("--help").output().expect("run");
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty(), "help goes to stderr");
+    let help = String::from_utf8(out.stderr).expect("utf-8");
+    for needle in [
+        "--max-risk <level>",
+        "read | write | destructive | admin",
+        "--approval <mode>",
+        "ledger",
+        "elicitation",
+        "nas approve <token>",
+        "approval_pending",
+    ] {
+        assert!(
+            help.contains(needle),
+            "help lacks {needle:?}:
+{help}"
+        );
+    }
+}
+
+#[test]
+fn elicitation_error_message_names_the_fix() {
+    let out = Command::new(EXE)
+        .args(["--approval", "elicitation"])
+        .output()
+        .expect("run");
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--max-risk destructive"), "{err}");
+}
+
+/// Every flag combination starts; the projection of the real registry
+/// carries no secret field, write tools take `dry_run`, only high-risk tools
+/// take `confirm_token` and carry `destructiveHint`.
+#[test]
+fn high_risk_and_approval_startup_and_projection() {
+    let state = TempState::initialised("l204");
+    for (extra, elicitation) in [
+        (&["--max-risk", "destructive"][..], false),
+        (&["--max-risk", "admin", "--approval", "ledger"][..], false),
+        (
+            &["--max-risk", "admin", "--approval", "elicitation"][..],
+            true,
+        ),
+        (
+            &["--approval=elicitation", "--max-risk=destructive"][..],
+            true,
+        ),
+    ] {
+        let mut p = spawn(&state, extra);
+        let init = p.initialize();
+        let instructions = init["result"]["instructions"].as_str().unwrap_or("");
+        assert!(instructions.contains("confirm_token"), "{init}");
+        assert_eq!(
+            instructions.contains("elicitation"),
+            elicitation,
+            "{extra:?}: {instructions}"
+        );
+        assert!(
+            init["result"]["capabilities"].get("resources").is_none(),
+            "{init}"
+        );
+        let list = p.request("tools/list", json!({}));
+        let text = list.to_string();
+        assert!(!text.contains("x-nasone-secret"), "{text}");
+        assert!(!text.contains("password"), "{text}");
+        for t in list["result"]["tools"].as_array().expect("tools") {
+            let props = &t["inputSchema"]["properties"];
+            let read_only = t["annotations"]["readOnlyHint"] == json!(true);
+            let destructive = t["annotations"]["destructiveHint"] == json!(true);
+            assert_eq!(props.get("dry_run").is_some(), !read_only, "{t}");
+            assert_eq!(props.get("confirm_token").is_some(), destructive, "{t}");
+        }
+        finish(p);
+    }
+    let mut p = spawn(
+        &state,
+        &["--max-risk", "admin", "--approval", "elicitation"],
+    );
+    p.initialize();
+    let status = p.close_and_wait_exit();
+    assert!(status.success());
+    let err = p.stderr_text();
+    assert!(err.contains("approval elicitation"), "{err}");
+    assert!(err.contains("max-risk admin"), "{err}");
 }
