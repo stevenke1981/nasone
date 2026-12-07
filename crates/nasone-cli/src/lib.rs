@@ -508,7 +508,8 @@ impl<'r, 'a> Session<'r, 'a> {
         // so read capabilities accept the call (ADR-002 §9).
         let dry_run = self.globals.dry_run.then_some(true);
         let req = InvokeRequest::new(id, raw, self.actor()).with_dry_run(dry_run);
-        let invoker = LocalInvoker::new(registry, backend, resolved);
+        // Every call re-reads config.toml for its policy (ADR-002 §4.4).
+        let invoker = LocalInvoker::new(registry, backend, resolved).with_config_dir(state_dir);
         let envelope = invoker.invoke(req);
         // A successful doctor report exits 0/20/21 (ADR-001 §3.3); a failed
         // envelope keeps its normal exit code.

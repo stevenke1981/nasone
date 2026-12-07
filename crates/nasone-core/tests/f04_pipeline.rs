@@ -802,35 +802,34 @@ fn unsupported_capability_on_backend() {
     assert_eq!(code(&env), Some(ErrorCode::Unsupported));
 }
 
+/// A first-batch backend (no `write_v2`) cannot run the ADR-002 §4.4
+/// verdict: high-risk capabilities fail closed with `E_UNSUPPORTED` after
+/// the policy, whatever token or approval the request carries. The full
+/// verdict is tested against a v2 backend in `l201_verdict.rs`.
 #[test]
-fn destructive_and_admin_fail_closed_until_tokens_are_wired() {
+fn high_risk_fails_closed_on_a_first_batch_backend() {
     let admin = Profile {
         max_risk: Risk::Admin,
         ..Profile::builtin_default()
     };
     let h = harness_with(resolved(admin), Risk::Admin);
+    // syntactically valid (a 32-byte MAC), so it reaches the backend
+    let tok = format!("nt1.eA.{}", nasone_core::token::b64url_encode(&[0; 32]));
     for id in ["share.wipe", "system.reset"] {
-        // no token: E_CONFIRMATION_REQUIRED / token_missing, plan stays null
-        for dry_run in [None, Some(false)] {
-            let env = h
-                .invoker
-                .invoke(InvokeRequest::new(id, json!({}), actor()).with_dry_run(dry_run));
-            env.check_invariants().expect("invariants");
-            assert_eq!(code(&env), Some(ErrorCode::ConfirmationRequired), "{id}");
-            assert_eq!(reason(&env), json!("token_missing"));
-            assert!(env.plan.is_none());
-        }
-        // dry-run, or a token, or an approval: still refused
         let reqs = [
+            InvokeRequest::new(id, json!({}), actor()),
+            InvokeRequest::new(id, json!({}), actor()).with_dry_run(Some(false)),
             InvokeRequest::new(id, json!({}), actor()).with_dry_run(Some(true)),
-            InvokeRequest::new(id, json!({}), actor()).with_confirm_token("nt1.x.y"),
-            InvokeRequest::new(id, json!({"confirm_token": "nt1.x.y"}), actor())
+            InvokeRequest::new(id, json!({}), actor()).with_confirm_token(&tok),
+            InvokeRequest::new(id, json!({}), actor())
+                .with_confirm_token(&tok)
                 .with_approval(Approval::terminal("alice")),
         ];
         for req in reqs {
             let env = h.invoker.invoke(req);
             env.check_invariants().expect("invariants");
-            assert_eq!(code(&env), Some(ErrorCode::Unsupported), "{id}");
+            assert!(env.plan.is_none());
+            assert_eq!(code(&env), Some(ErrorCode::Unsupported), "{id}: {env:?}");
         }
     }
     // the profile and process limits still apply first
