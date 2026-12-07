@@ -108,12 +108,26 @@ fn registers_exact_capabilities_with_strict_inputs_and_cli_projection() {
     assert_eq!(
         ids,
         [
+            "group.create",
+            "group.delete",
+            "group.get",
+            "group.list",
+            "group.member.add",
+            "group.member.remove",
             "share.create",
             "share.delete",
             "share.get",
             "share.list",
+            "share.permission.effective",
+            "share.permission.get",
+            "share.permission.set",
             "share.update",
-            "system.info"
+            "system.info",
+            "user.create",
+            "user.delete",
+            "user.get",
+            "user.list",
+            "user.password.set",
         ]
     );
     let create = registry.get("share.create").unwrap();
@@ -129,6 +143,18 @@ fn registers_exact_capabilities_with_strict_inputs_and_cli_projection() {
             .any(|field| field.flags() == ["--volume"])
     );
     assert!(matches!(create.handler(), Some(Handler::Write(_))));
+
+    let password = registry.get("user.password.set").unwrap();
+    assert_eq!(password.spec().risk, Risk::Admin);
+    assert_eq!(password.cli_path(), ["user", "password", "set"]);
+    assert!(password.has_secret_input());
+    assert!(
+        password
+            .fields()
+            .iter()
+            .any(|field| field.name == "password" && field.secret)
+    );
+    assert!(!registry.get("user.create").unwrap().has_secret_input());
 
     for (id, input) in [
         ("system.info", json!({"extra": true})),
