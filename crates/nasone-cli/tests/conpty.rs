@@ -445,3 +445,143 @@ fn detached_process_has_no_controlled_terminal() {
     );
     assert_eq!(report["approvals"], 0);
 }
+
+// ---------------------------------------------------------------------------
+// The real `nas` binary on the real mock (Astra D)
+// ---------------------------------------------------------------------------
+
+/// Console text without VT escape sequences.
+fn strip_vt(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('[') => {
+                for c in it.by_ref() {
+                    if c.is_ascii_alphabetic() || c == '@' || c == '~' {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                while let Some(c) = it.next() {
+                    if c == '\u{7}' || (c == '\u{1b}' && it.next_if_eq(&'\\').is_some()) {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn nas_piped(state: &Path, args: &[&str]) -> Value {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nas"))
+        .args(args)
+        .arg("--json")
+        .env("NASONE_STATE_DIR", state)
+        .env_remove("NASONE_PROFILE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn nas");
+    serde_json::from_slice(&out.stdout).expect("envelope")
+}
+
+#[test]
+fn conpty_reanchor_on_the_real_mock_reports_the_written_break() {
+    let state = support::temp_root("conpty-real-reanchor");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    for args in [
+        &["init", "--seed", "home-4bay"][..],
+        &["share", "create", "a", "--volume", "volume1"],
+        &["share", "create", "b", "--volume", "volume1"],
+    ] {
+        let env = nas_piped(&state, args);
+        assert_eq!(env["ok"], true, "{env}");
+    }
+    // Alter the middle commit: the chain breaks at its successor.
+    let audit = state.join("profiles").join("default").join("audit.jsonl");
+    let mut bytes = std::fs::read(&audit).expect("audit");
+    let second = bytes.iter().position(|b| *b == b'\n').expect("line") + 1;
+    let pos = second
+        + bytes[second..]
+            .iter()
+            .position(|b| *b == b'"')
+            .expect("quote");
+    bytes[pos + 1] ^= 1;
+    std::fs::write(&audit, &bytes).expect("write");
+    let v = nas_piped(&state, &["audit", "verify"]);
+    assert_eq!(v["error"]["details"]["reason"], "audit_chain_broken", "{v}");
+
+    let mut env: Vec<String> = std::env::vars()
+        .filter(|(k, _)| !k.starts_with("NAS"))
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    env.push(format!("NASONE_STATE_DIR={}", state.display()));
+    let cmdline = format!("\"{}\" audit reanchor", env!("CARGO_BIN_EXE_nas"));
+    let mut pty = Pty::spawn(&cmdline, &env, STDIN_ONLY);
+    let screen_rx = collect(pty.screen.take());
+    let _stdout_rx = collect(pty.stdout.take());
+    let _stderr_rx = collect(pty.stderr.take());
+    drop(pty.stdin.take());
+    let mut screen = String::new();
+    let end = Instant::now() + Duration::from_secs(30);
+    while !screen.contains("to reanchor") && Instant::now() < end {
+        if let Ok(b) = screen_rx.recv_timeout(Duration::from_millis(100)) {
+            screen.push_str(&String::from_utf8_lossy(&b));
+        }
+    }
+    assert!(screen.contains("to reanchor"), "{screen:?}");
+    let keys = pty.keys.as_mut().expect("keys");
+    keys.write_all(b"default\r").expect("type");
+    keys.flush().expect("flush");
+    let code = pty.wait(60_000);
+    std::thread::sleep(Duration::from_millis(300));
+    while let Ok(b) = screen_rx.try_recv() {
+        screen.push_str(&String::from_utf8_lossy(&b));
+    }
+    drop(pty);
+    assert_eq!(code, Some(0), "{screen:?}");
+
+    // The `break` recorded in the written `reanchor` line.
+    let text = std::fs::read_to_string(&audit).expect("audit");
+    let line: Value = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .rfind(|l| l["kind"] == "reanchor")
+        .expect("reanchor line");
+    let written = &line["break"];
+    assert!(written.is_object(), "{line}");
+    // The reply's `break` block (before `preview_break`), whitespace-free
+    // because the console may lay the columns out with cursor moves.
+    let shown: String = strip_vt(&screen)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let brk = shown
+        .rsplit_once("preview_break:")
+        .map(|(before, _)| before)
+        .and_then(|before| before.rsplit_once("break:").map(|(_, b)| b))
+        .expect("break block in the reply");
+    let obj = written.as_object().expect("object");
+    assert_eq!(
+        obj.keys().collect::<Vec<_>>(),
+        ["offset", "reason", "seq"],
+        "{written}"
+    );
+    let expected: String = obj
+        .iter()
+        .map(|(k, v)| match v {
+            Value::Null => format!("{k}-"),
+            Value::String(s) => format!("{k}{s}"),
+            other => format!("{k}{other}"),
+        })
+        .collect();
+    assert_eq!(brk, expected, "reply break vs written {written}");
+    let _ = std::fs::remove_dir_all(&state);
+}
