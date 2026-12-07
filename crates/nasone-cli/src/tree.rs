@@ -63,6 +63,16 @@ pub fn negated_arg_id(field: &str) -> String {
     format!("no-field:{field}")
 }
 
+/// Arg id of a secret field's `--x-stdin` switch (ADR-002 §8).
+pub fn secret_stdin_arg_id(field: &str) -> String {
+    format!("secret-stdin:{field}")
+}
+
+/// Arg id of a secret field's `--x-file <PATH>` option (ADR-002 §8).
+pub fn secret_file_arg_id(field: &str) -> String {
+    format!("secret-file:{field}")
+}
+
 /// Arg id of a positional field.
 pub fn positional_arg_id(field: &str) -> String {
     format!("pos:{field}")
@@ -185,7 +195,7 @@ pub fn capability_command(name: &str, cap: &RegisteredCapability) -> Command {
         .about(spec.summary)
         .long_about(spec.description);
     for (index, pos) in spec.positional.iter().enumerate() {
-        let Some(field) = cap.fields().iter().find(|f| f.name == *pos) else {
+        let Some(field) = cap.fields().iter().find(|f| f.name == *pos && !f.secret) else {
             continue;
         };
         let mut arg = with_values(
@@ -202,6 +212,31 @@ pub fn capability_command(name: &str, cap: &RegisteredCapability) -> Command {
     }
     for field in cap.fields() {
         let long = kebab(&field.name);
+        if field.secret {
+            // No valued flag: the secret never travels on argv (ADR-002 §8).
+            cmd = cmd
+                .arg(
+                    Arg::new(secret_stdin_arg_id(&field.name))
+                        .long(format!("{long}-stdin"))
+                        .action(ArgAction::Count)
+                        .help(format!(
+                            "Read `{}` from stdin: one value, one trailing LF or CRLF removed",
+                            field.name
+                        )),
+                )
+                .arg(
+                    Arg::new(secret_file_arg_id(&field.name))
+                        .long(format!("{long}-file"))
+                        .value_name("PATH")
+                        .num_args(1)
+                        .action(ArgAction::Append)
+                        .help(format!(
+                            "Read `{}` from a file (same rules as stdin)",
+                            field.name
+                        )),
+                );
+            continue;
+        }
         if field.kind == FieldKind::Boolean && !field.array {
             cmd = cmd
                 .arg(

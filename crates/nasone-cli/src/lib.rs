@@ -344,7 +344,45 @@ impl<'r, 'a> Session<'r, 'a> {
         if let (Some(re), ErrorKind::InvalidSubcommand) = (registry_error, e.kind()) {
             return self.failure("cli.usage", re);
         }
-        let rendered = e.render().to_string();
+        let secret_cap = registry
+            .by_cli_path(&command_path(cmd, args))
+            .filter(|c| c.has_secret_input());
+        // clap quotes the offending argument; for a capability with secret
+        // input that could be the secret itself (`--password=x`, an extra
+        // positional), so its text is replaced by a fixed one (ADR-002 §8).
+        let rendered = match (secret_cap, e.get(ContextKind::InvalidArg)) {
+            (Some(_), Some(clap::error::ContextValue::String(flag))) if flag.starts_with('-') => {
+                format!(
+                    "error: unknown flag `{}`
+",
+                    flag.split('=').next().unwrap_or_default()
+                )
+            }
+            (Some(cap), _) => format!(
+                "error: invalid command line for `{}`; details are withheld because it takes secret input
+",
+                cap.id()
+            ),
+            (None, _) => e.render().to_string(),
+        };
+        if let Some(cap) = secret_cap
+            && !(e.kind() == ErrorKind::UnknownArgument
+                && matches!(e.get(ContextKind::InvalidArg),
+                    Some(clap::error::ContextValue::String(f)) if f.starts_with('-')))
+        {
+            let nas = NasError::usage(first_line(&rendered))
+                .with_detail("capability", cap.id())
+                .with_detail("reason", "usage")
+                .with_hint(format!("see `nas help {}`", cap.cli_path().join(" ")));
+            return if self.json_mode {
+                self.failure(cap.id(), nas)
+            } else {
+                Output::Stderr {
+                    text: rendered,
+                    code: nas.exit_code(),
+                }
+            };
+        }
         // An unknown flag on a known capability is an unknown input field
         // (ADR-001 G7), like an unknown key in MCP input.
         if e.kind() == ErrorKind::UnknownArgument
@@ -414,9 +452,21 @@ impl<'r, 'a> Session<'r, 'a> {
         let id = cap.id();
         let used = input::used_field_args(cap, leaf);
         let raw = match &self.globals.input {
+            // stdin cannot carry both the whole input and a secret.
+            Some(spec)
+                if spec == "-"
+                    && cap.has_secret_input()
+                    && used.iter().any(|u| u.ends_with("-stdin")) =>
+            {
+                Err(
+                    NasError::usage("stdin cannot supply both --input and a secret")
+                        .with_detail("capability", id)
+                        .with_detail("reason", "stdin_used_twice"),
+                )
+            }
             Some(_) if !used.is_empty() => Err(input::input_with_flags(cap, &used)),
-            Some(spec) => input::read_input(spec, self.rt.stdin),
-            None => input::from_args(cap, leaf),
+            Some(spec) => input::read_input_for(cap, spec, self.rt.stdin),
+            None => input::from_args_with(cap, leaf, self.rt.stdin),
         };
         let raw = match raw {
             Ok(v) => v,
