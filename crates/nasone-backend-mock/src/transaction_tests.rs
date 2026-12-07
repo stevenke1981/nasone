@@ -73,15 +73,12 @@ impl Case {
     }
 
     fn check_chain(&self, status: VerifyStatus) {
-        let ProfileState::V2(state) = self
-            .backend
-            .load_state()
-            .unwrap_or_else(|_| panic!("v2 state"))
-        else {
-            panic!("v2 state");
+        let anchor = match self.backend.load_state() {
+            Ok(ProfileState::V2(state)) => state.audit_anchor(),
+            Ok(ProfileState::V3(state)) => state.audit_anchor(),
+            _ => panic!("expected a chained fixture"),
         };
-        let report =
-            audit::verify_chain(&fs::read(self.audit_path()).unwrap(), &state.audit_anchor());
+        let report = audit::verify_chain(&fs::read(self.audit_path()).unwrap(), &anchor);
         assert_eq!(report.status, status, "{report:#?}");
     }
 }
@@ -296,11 +293,6 @@ fn pending_tail_only_changes_on_commit_or_explicit_repair() {
     ));
     assert_eq!(case.bytes(), pending);
 
-    let refusal = make_refusal();
-    assert!(
-        matches!(case.backend.append_refusal(&refusal), RefusalOutcome::NotRecorded(error)
-        if error.reason() == Some(reason::AUDIT_TAIL_PENDING))
-    );
     let refused = case
         .backend
         .write_v2(V2WriteAttempt::Commit(&mut |txn| {
@@ -392,8 +384,9 @@ fn make_refusal() -> Refusal {
 }
 
 #[test]
-fn refusal_appends_to_a_valid_existing_tail_and_preserves_the_state() {
-    let case = Case::new();
+fn v3_refusal_appends_to_a_valid_existing_tail_and_preserves_the_state() {
+    let case = Case::uninitialized();
+    case.backend.init_v3("home-4bay").unwrap();
     let original = case.bytes();
     let refusal = make_refusal();
     assert!(
@@ -418,6 +411,73 @@ fn refusal_appends_to_a_valid_existing_tail_and_preserves_the_state() {
     );
     assert!(!case.audit_path().exists());
     assert_eq!(fs::read(case.state_path()).unwrap(), original.0);
+}
+
+#[test]
+fn v3_refusal_skips_a_pending_or_broken_tail_without_appending() {
+    let case = Case::uninitialized();
+    case.backend.init_v3("home-4bay").unwrap();
+    case.backend
+        .write_v3(V3WriteAttempt::Commit(&mut |txn| {
+            add_share(txn, "First")?;
+            Ok(commit(CommitKind::Change))
+        }))
+        .unwrap();
+    let (_, complete) = case.bytes();
+    let mut broken = complete.clone();
+    *broken.last_mut().unwrap() = b'x';
+    for (history, expected_reason) in [
+        (&complete[..complete.len() - 1], reason::AUDIT_TAIL_PENDING),
+        (broken.as_slice(), reason::AUDIT_CHAIN_BROKEN),
+    ] {
+        fs::write(case.audit_path(), history).unwrap();
+        let before = case.bytes();
+        assert!(
+            matches!(case.backend.append_refusal(&make_refusal()), RefusalOutcome::NotRecorded(error)
+                if error.reason() == Some(expected_reason)),
+        );
+        assert_eq!(case.bytes(), before);
+    }
+}
+
+#[test]
+fn direct_refusal_skips_v2_byte_for_byte_while_the_legacy_transaction_can_record() {
+    let case = Case::new();
+    let snapshot = || {
+        let mut files: Vec<_> = fs::read_dir(&case.backend.profile_dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect();
+        files.sort_unstable();
+        files
+    };
+    let before = snapshot();
+    let backend: &dyn Backend = &case.backend;
+    assert!(matches!(
+        backend.append_refusal(&make_refusal()),
+        RefusalOutcome::Skipped
+    ));
+    assert_eq!(snapshot(), before);
+    let original = case.bytes();
+
+    let outcome = backend
+        .write_v2(V2WriteAttempt::Commit(&mut |_| {
+            Ok(V2WriteDecision::Refuse(make_refusal()))
+        }))
+        .unwrap();
+    assert!(
+        matches!(outcome, V2WriteOutcome::Refused { error, audit: RefusalOutcome::Recorded }
+            if error.reason() == Some(reason::APPROVAL_PENDING)),
+    );
+    let (state, audit) = case.bytes();
+    assert_eq!(state, original.0);
+    assert!(audit.starts_with(&original.1));
+    assert_eq!(last_entry(&audit)["kind"], "refusal");
+    assert_eq!(last_entry(&audit)["revision"], 0);
+    case.check_chain(VerifyStatus::Complete);
 }
 
 #[test]
@@ -552,10 +612,6 @@ fn broken_tail_blocks_commit_and_repair_but_allows_read_and_reanchor() {
             Ok(())
         }))
         .unwrap();
-    assert!(
-        matches!(case.backend.append_refusal(&make_refusal()), RefusalOutcome::NotRecorded(error)
-        if error.reason() == Some(reason::AUDIT_CHAIN_BROKEN))
-    );
     assert_eq!(case.bytes(), before);
     let repaired = case.backend.reanchor_audit().unwrap();
     assert_eq!(repaired.seq, 3);

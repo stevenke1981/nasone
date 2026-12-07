@@ -22,8 +22,12 @@ mod key;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod v2;
+mod v3;
 
-pub(crate) use v2::{committed, init_v2, migrate_v2, next_counter, rotate_key};
+pub(crate) use v2::{
+    committed, init_v2, migrate_v2, next_counter, rotate_key, rotate_key_for_schema,
+};
+pub(crate) use v3::{init_v3, migrate_v3};
 
 pub(crate) const STATE_FILE: &str = "state.json";
 const LOCK_FILE: &str = "state.lock";

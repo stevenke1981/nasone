@@ -1,14 +1,18 @@
 use std::path::Path;
 
 use nasone_core::audit::{self, LineKind, TailStatus};
-use nasone_core::backend::{WriteError, v1_migration_required};
+use nasone_core::backend::WriteError;
 use nasone_core::domain::Revision;
 use nasone_core::error::{NasError, reason};
 use nasone_core::invoke::AUDIT_FILE;
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::fault::{Faults, Point};
-use crate::state::{ProfileState, StateV2, v2::MAX_CANONICAL_COUNTER};
+use crate::state::{
+    ChainedProfile, ChainedSchema, ChainedState, LoadError, ProfileState, State, StateV2,
+    V2_SCHEMA_VERSION, v2::MAX_CANONICAL_COUNTER,
+};
 
 use super::{
     FileKind, LOCK_FILE, LockMode, STATE_FILE, acquire_lock, append_audit_bytes, ensure_directory,
@@ -25,11 +29,19 @@ pub(crate) fn init_v2(
     record: Map<String, Value>,
     faults: Faults,
 ) -> Result<Revision, WriteError> {
+    init_chained(profile_dir, || StateV2::seed(seed, record), faults)
+}
+
+pub(super) fn init_chained<S: Serialize>(
+    profile_dir: &Path,
+    seed: impl FnOnce() -> Result<ChainedState<S>, NasError>,
+    faults: Faults,
+) -> Result<Revision, WriteError> {
     let before = WriteError::Uncommitted;
     if ensure_directory(profile_dir, false).map_err(before)? {
         check_uninitialized(profile_dir).map_err(before)?;
     }
-    let state = StateV2::seed(seed, record).map_err(before)?;
+    let state = seed().map_err(before)?;
     ensure_directory(profile_dir, true).map_err(before)?;
     let lock_path = profile_dir.join(LOCK_FILE);
     let lock = open_lock(&lock_path, true)
@@ -76,29 +88,50 @@ pub(crate) fn migrate_v2(
 ) -> Result<Revision, WriteError> {
     let before = WriteError::Uncommitted;
     let _lock = lock_existing(profile_dir, LockMode::Exclusive, faults).map_err(before)?;
-    let state = ProfileState::load(&profile_dir.join(STATE_FILE))
+    let state = ProfileState::load_supported(&profile_dir.join(STATE_FILE), V2_SCHEMA_VERSION)
         .map_err(|error| before(error.into_error()))?;
-    let audit_path = profile_dir.join(AUDIT_FILE);
-    let bytes = read_audit_bytes(&audit_path)
-        .map_err(before)?
-        .unwrap_or_default();
     match state {
         ProfileState::V1(legacy) => {
-            check_no_existing_keys(profile_dir).map_err(before)?;
-            let next = StateV2::from_v1(legacy, &bytes, record).map_err(before)?;
-            publish_genesis(profile_dir, &next, faults)
+            Ok(migrate_v1_locked(profile_dir, legacy, record, faults)?.revision)
         }
         ProfileState::V2(state) => {
+            let audit_path = profile_dir.join(AUDIT_FILE);
+            let bytes = read_audit_bytes(&audit_path)
+                .map_err(before)?
+                .unwrap_or_default();
             finish_migration_audit(&audit_path, &state, &bytes, faults).map_err(before)?;
             read_token_key(profile_dir, state.key_generation, faults).map_err(before)?;
             Ok(state.revision)
         }
+        ProfileState::V3(_) => Err(before(
+            LoadError::NewerVersion {
+                found: 3,
+                supported: V2_SCHEMA_VERSION,
+            }
+            .into_error(),
+        )),
     }
 }
 
-fn publish_genesis(
+pub(super) fn migrate_v1_locked(
     profile_dir: &Path,
-    state: &StateV2,
+    legacy: State,
+    record: Map<String, Value>,
+    faults: Faults,
+) -> Result<StateV2, WriteError> {
+    let before = WriteError::Uncommitted;
+    let bytes = read_audit_bytes(&profile_dir.join(AUDIT_FILE))
+        .map_err(before)?
+        .unwrap_or_default();
+    check_no_existing_keys(profile_dir).map_err(before)?;
+    let next = StateV2::from_v1(legacy, &bytes, record).map_err(before)?;
+    publish_genesis(profile_dir, &next, faults)?;
+    Ok(next)
+}
+
+fn publish_genesis<S: Serialize>(
+    profile_dir: &Path,
+    state: &ChainedState<S>,
     faults: Faults,
 ) -> Result<Revision, WriteError> {
     persist_state(&profile_dir.join(STATE_FILE), state, faults).map_err(WriteError::Uncommitted)?;
@@ -144,17 +177,37 @@ fn finish_migration_audit(
 
 pub(crate) fn rotate_key(
     profile_dir: &Path,
+    record: Map<String, Value>,
+    faults: Faults,
+) -> Result<Revision, WriteError> {
+    rotate_key_for_schema(profile_dir, ChainedSchema::V2, record, faults)
+}
+
+pub(crate) fn rotate_key_for_schema(
+    profile_dir: &Path,
+    schema: ChainedSchema,
+    record: Map<String, Value>,
+    faults: Faults,
+) -> Result<Revision, WriteError> {
+    let _lock =
+        lock_existing(profile_dir, LockMode::Exclusive, faults).map_err(WriteError::Uncommitted)?;
+    match schema
+        .load(&profile_dir.join(STATE_FILE))
+        .map_err(WriteError::Uncommitted)?
+    {
+        ChainedProfile::V2(state) => rotate_key_locked(profile_dir, *state, record, faults),
+        ChainedProfile::V3(state) => rotate_key_locked(profile_dir, *state, record, faults),
+    }
+}
+
+fn rotate_key_locked<S: Serialize>(
+    profile_dir: &Path,
+    mut state: ChainedState<S>,
     mut record: Map<String, Value>,
     faults: Faults,
 ) -> Result<Revision, WriteError> {
     let before = WriteError::Uncommitted;
-    let _lock = lock_existing(profile_dir, LockMode::Exclusive, faults).map_err(before)?;
     let state_path = profile_dir.join(STATE_FILE);
-    let ProfileState::V2(mut state) =
-        ProfileState::load(&state_path).map_err(|error| before(error.into_error()))?
-    else {
-        return Err(before(v1_migration_required()));
-    };
     let audit_path = profile_dir.join(AUDIT_FILE);
     if let Some(staged) =
         key::resume_staged_key(profile_dir, state.key_generation).map_err(before)?

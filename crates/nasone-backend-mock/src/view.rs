@@ -5,19 +5,30 @@ use std::path::Path;
 
 use nasone_core::audit::{self, Anchor, Tail, TailStatus};
 use nasone_core::backend::{
-    ApprovalRecord, AuditHead, AuditTailStatus, ConsumedNonce, LegacyAuditRecord, View,
+    ApprovalRecord, AuditHead, AuditTailStatus, ConsumedNonce, JobKind, LegacyAuditRecord, View,
+    require_v3,
 };
-use nasone_core::domain::{AclEntry, Group, Principal, Revision, Share, ShareV2, Uid, User};
+use nasone_core::domain::{
+    AclEntry, Disk, Group, Job, Pool, Principal, Revision, Share, ShareV2, Uid, User, Volume,
+    names_equal,
+};
 use nasone_core::error::NasError;
 use nasone_core::invoke::AUDIT_FILE;
 use nasone_core::token::TokenKey;
 
-use crate::{fault::Faults, files, state::StateV2};
+use crate::{
+    fault::Faults,
+    files,
+    job_txn::StagedJobEvent,
+    state::{ChainedState, LegacyStorage, StorageV3},
+};
 
-/// A v2 snapshot. Only a caller holding the profile lock supplies a path for
+/// A chained-state snapshot. Only a caller holding the profile lock supplies a path for
 /// audit and key reads.
-pub(crate) struct V2View<'a, S> {
+pub(crate) struct ChainedView<'a, S> {
     pub(crate) state: S,
+    pub(crate) allocated_uids: Vec<Uid>,
+    pub(crate) job_event: Option<StagedJobEvent>,
     locked: Option<LockedProfile<'a>>,
     legacy_shares: OnceCell<Vec<Share>>,
     acl_by_share: OnceCell<HashMap<Uid, Option<usize>>>,
@@ -46,20 +57,22 @@ impl AuditSnapshot {
     }
 }
 
-impl<'a, S> V2View<'a, S> {
+impl<'a, S> ChainedView<'a, S> {
     pub(crate) fn new(state: S, locked: Option<LockedProfile<'a>>) -> Self {
         Self {
             state,
+            allocated_uids: Vec::new(),
+            job_event: None,
             locked,
             legacy_shares: OnceCell::new(),
             acl_by_share: OnceCell::new(),
         }
     }
 
-    fn locked_profile(&self) -> Result<&LockedProfile<'_>, NasError> {
+    pub(crate) fn locked_profile(&self) -> Result<&LockedProfile<'_>, NasError> {
         self.locked
             .as_ref()
-            .ok_or_else(|| NasError::precondition("A locked v2 snapshot is required."))
+            .ok_or_else(|| NasError::precondition("A locked state snapshot is required."))
     }
 
     pub(crate) fn invalidate_share_projection(&mut self) {
@@ -71,7 +84,63 @@ impl<'a, S> V2View<'a, S> {
     }
 }
 
-impl<S: Deref<Target = StateV2>> View for V2View<'_, S> {
+pub(crate) trait StorageLayout: 'static {
+    fn volume_name(&self, name: &str) -> Option<&str>;
+
+    fn v3(&self) -> Option<&StorageV3> {
+        None
+    }
+
+    fn v3_mut(&mut self) -> Option<&mut StorageV3> {
+        None
+    }
+}
+
+impl StorageLayout for LegacyStorage {
+    fn volume_name(&self, name: &str) -> Option<&str> {
+        self.volumes
+            .iter()
+            .find(|volume| *volume == name)
+            .map(String::as_str)
+    }
+}
+
+impl StorageLayout for StorageV3 {
+    fn volume_name(&self, name: &str) -> Option<&str> {
+        self.volumes
+            .iter()
+            .find(|volume| names_equal(volume.name.as_str(), name))
+            .map(|volume| volume.name.as_str())
+    }
+
+    fn v3(&self) -> Option<&StorageV3> {
+        Some(self)
+    }
+
+    fn v3_mut(&mut self) -> Option<&mut StorageV3> {
+        Some(self)
+    }
+}
+
+impl<S, L> ChainedView<'_, S>
+where
+    S: Deref<Target = ChainedState<L>>,
+    L: StorageLayout,
+{
+    pub(crate) fn storage_v3(&self) -> Result<&StorageV3, NasError> {
+        require_v3(self.state.schema_version())?;
+        self.state
+            .storage
+            .v3()
+            .ok_or_else(|| NasError::internal("A v3 state snapshot has no storage layout."))
+    }
+}
+
+impl<S, L> View for ChainedView<'_, S>
+where
+    S: Deref<Target = ChainedState<L>>,
+    L: StorageLayout,
+{
     fn revision(&self) -> Revision {
         self.state.revision
     }
@@ -91,11 +160,11 @@ impl<S: Deref<Target = StateV2>> View for V2View<'_, S> {
     }
 
     fn volume_exists(&self, name: &str) -> bool {
-        self.state.volumes.iter().any(|volume| volume == name)
+        self.state.storage.volume_name(name).is_some()
     }
 
     fn schema_version(&self) -> u32 {
-        2
+        self.state.schema_version()
     }
 
     fn shares_v2(&self) -> Result<&[ShareV2], NasError> {
@@ -200,5 +269,26 @@ impl<S: Deref<Target = StateV2>> View for V2View<'_, S> {
             .approvals
             .iter()
             .find(|entry| entry.nonce == nonce))
+    }
+
+    fn disks(&self) -> Result<&[Disk], NasError> {
+        Ok(&self.storage_v3()?.disks)
+    }
+
+    fn pools(&self) -> Result<&[Pool], NasError> {
+        Ok(&self.storage_v3()?.pools)
+    }
+
+    fn volumes(&self) -> Result<&[Volume], NasError> {
+        Ok(&self.storage_v3()?.volumes)
+    }
+
+    fn jobs(&self) -> Result<&[Job], NasError> {
+        Ok(&self.storage_v3()?.jobs)
+    }
+
+    fn job_duration_secs(&self, kind: JobKind) -> Result<u64, NasError> {
+        require_v3(self.schema_version())?;
+        self.locked_profile()?.faults.job_duration_secs(kind)
     }
 }

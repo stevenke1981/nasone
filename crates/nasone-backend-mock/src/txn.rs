@@ -1,13 +1,18 @@
-use nasone_core::backend::{ApprovalRecord, ConsumedNonce, Txn, View};
+use nasone_core::audit::{AuditJob, JobEvent};
+use nasone_core::backend::{ApprovalRecord, ConsumedNonce, JobSettlement, Txn, View, require_v3};
 use nasone_core::domain::{
-    AclAccess, AclEntry, Group, Name, Principal, Share, ShareInput, ShareV2, Uid, User, names_equal,
+    AclAccess, AclEntry, Disk, Group, Job, JobPhase, Name, Principal, Share, ShareInput, ShareV2,
+    Uid, User, names_equal,
 };
 use nasone_core::error::{ErrorCode, NasError, reason};
 
-use crate::state::{StateV2, v2::MAX_CANONICAL_COUNTER};
-use crate::view::V2View;
+use crate::fault::Point;
+use crate::files::next_counter;
+use crate::job_txn::{StagedJobEvent, terminal_event, trim_terminal_jobs};
+use crate::state::{ChainedState, StorageV3, v2::MAX_CANONICAL_COUNTER};
+use crate::view::{ChainedView, StorageLayout};
 
-impl Txn for V2View<'_, &mut StateV2> {
+impl<L: StorageLayout> Txn for ChainedView<'_, &mut ChainedState<L>> {
     fn create_share(&mut self, share: Share) -> Result<(), NasError> {
         self.create_share_v2(share).map(|_| ())
     }
@@ -21,16 +26,18 @@ impl Txn for V2View<'_, &mut StateV2> {
         {
             return Err(already_exists("Share", &input.name));
         }
-        if !self.volume_exists(&input.volume) {
-            return Err(NasError::not_found(format!(
-                "Volume `{}` does not exist.",
-                input.volume
-            )));
-        }
+        let volume = self
+            .state
+            .storage
+            .volume_name(&input.volume)
+            .ok_or_else(|| {
+                NasError::not_found(format!("Volume `{}` does not exist.", input.volume))
+            })?
+            .to_owned();
         let share = ShareV2 {
             uid: self.state.allocate_uid()?,
             name: input.name,
-            volume: input.volume,
+            volume,
             description: input.description,
         };
         self.state.shares.push(share.clone());
@@ -263,9 +270,125 @@ impl Txn for V2View<'_, &mut StateV2> {
         self.state.approvals.retain(|entry| entry.exp > effective);
         Ok(())
     }
+
+    fn allocate_uid(&mut self) -> Result<Uid, NasError> {
+        require_v3(self.schema_version())?;
+        let uid = self.state.allocate_uid()?;
+        self.allocated_uids.push(uid);
+        Ok(uid)
+    }
+
+    fn update_disk(&mut self, disk: Disk) -> Result<(), NasError> {
+        let current = self
+            .storage_v3_mut()?
+            .disks
+            .iter_mut()
+            .find(|current| current.uid == disk.uid)
+            .ok_or_else(|| missing("Disk", disk.uid))?;
+        if current.id != disk.id || current.slot != disk.slot {
+            return Err(NasError::precondition(
+                "The disk ID and physical bay are fixed.",
+            ));
+        }
+        *current = disk;
+        Ok(())
+    }
+
+    fn start_job(&mut self, job: Job) -> Result<(), NasError> {
+        self.require_available_job_event()?;
+        if let Some(holder) = self.claiming_job(&job.claims)? {
+            return Err(NasError::conflict(format!(
+                "The resource is claimed by running Job {}.",
+                holder.id
+            ))
+            .with_reason(reason::RESOURCE_BUSY)
+            .with_detail("job_id", holder.id));
+        }
+        let revision = next_counter(self.state.revision, "State revision")?;
+        if !self.allocated_uids.contains(&job.id)
+            || job.phase != JobPhase::Running
+            || job.started_rev != revision
+            || job.error.is_some()
+        {
+            return Err(NasError::precondition("Invalid staged Job start."));
+        }
+        let staged_event = StagedJobEvent {
+            audit: AuditJob {
+                id: job.id,
+                event: JobEvent::Started,
+            },
+            time: job.started_at,
+        };
+        self.storage_v3_mut()?.jobs.push(job);
+        self.job_event = Some(staged_event);
+        Ok(())
+    }
+
+    fn job_settlement(&mut self, id: Uid) -> Result<JobSettlement, NasError> {
+        self.require_available_job_event()?;
+        let job = self.job(id)?.ok_or_else(|| missing("Job", id))?;
+        if job.phase.is_terminal() {
+            return Err(NasError::precondition("The Job is already terminal.")
+                .with_reason(reason::JOB_FINISHED)
+                .with_detail("id", id));
+        }
+        // The invoker checks the deadline with its one locked clock sample
+        // before requesting a settlement result.
+        Ok(match self.locked_profile()?.faults.check(Point::JobFail) {
+            Ok(()) => JobSettlement::Succeeded,
+            Err(error) => JobSettlement::Failed(error),
+        })
+    }
+
+    fn finish_job(
+        &mut self,
+        id: Uid,
+        phase: JobPhase,
+        finished_at: u64,
+        error: Option<NasError>,
+    ) -> Result<Job, NasError> {
+        self.require_available_job_event()?;
+        let revision = next_counter(self.state.revision, "State revision")?;
+        let jobs = &mut self.storage_v3_mut()?.jobs;
+        let job = jobs
+            .iter_mut()
+            .find(|job| job.id == id)
+            .ok_or_else(|| missing("Job", id))?;
+        let event = terminal_event(job, phase, finished_at)?;
+        let progress = job.terminal_progress(phase, finished_at)?;
+        job.phase = phase;
+        job.finished_at = Some(finished_at);
+        job.finished_rev = Some(revision);
+        job.progress_pct = Some(progress);
+        job.error = error;
+        let finished = job.clone();
+        trim_terminal_jobs(jobs);
+        self.job_event = Some(StagedJobEvent {
+            audit: AuditJob { id, event },
+            time: finished_at,
+        });
+        Ok(finished)
+    }
 }
 
-impl V2View<'_, &mut StateV2> {
+impl<L: StorageLayout> ChainedView<'_, &mut ChainedState<L>> {
+    fn storage_v3_mut(&mut self) -> Result<&mut StorageV3, NasError> {
+        require_v3(self.schema_version())?;
+        self.state
+            .storage
+            .v3_mut()
+            .ok_or_else(|| NasError::internal("A v3 state snapshot has no storage layout."))
+    }
+
+    fn require_available_job_event(&self) -> Result<(), NasError> {
+        if self.job_event.is_some() {
+            return Err(NasError::precondition(
+                "Only one Job transition can be staged per commit.",
+            ));
+        }
+        Ok(())
+    }
+
     fn check_new_nonce(&self, nonce: &str, exp: u64) -> Result<(), NasError> {
         if self.consumed_nonce(nonce)?.is_some() {
             return Err(NasError::new(
@@ -308,7 +431,7 @@ fn missing(kind: &str, uid: Uid) -> NasError {
 fn check_time(value: u64) -> Result<(), NasError> {
     if value > MAX_CANONICAL_COUNTER {
         return Err(NasError::precondition(
-            "The timestamp exceeds the v2 state range.",
+            "The timestamp exceeds the canonical state range.",
         ));
     }
     Ok(())

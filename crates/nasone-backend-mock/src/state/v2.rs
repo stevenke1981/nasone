@@ -18,7 +18,7 @@ const ADMINISTRATORS_UID: Uid = 2;
 const USERS_UID: Uid = 3;
 // Reserve the three seed identities in all profiles. An ordinary resource
 // with the same spelling as a seed identity still gets an ordinary UID.
-const FIRST_ORDINARY_UID: Uid = 4;
+pub(super) const FIRST_ORDINARY_UID: Uid = 4;
 pub(crate) const MAX_CANONICAL_COUNTER: u64 = MAX_SAFE_INTEGER as u64;
 
 #[cfg(test)]
@@ -27,11 +27,12 @@ mod tests;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct StateV2 {
-    schema_version: u32,
+pub(crate) struct ChainedState<S> {
+    pub(super) schema_version: u32,
     pub(crate) revision: Revision,
     pub(crate) next_uid: Uid,
-    pub(crate) volumes: Vec<String>,
+    #[serde(flatten)]
+    pub(crate) storage: S,
     pub(crate) shares: Vec<ShareV2>,
     pub(crate) users: Vec<User>,
     pub(crate) groups: Vec<Group>,
@@ -51,9 +52,19 @@ pub(crate) struct ShareAcl {
     pub(crate) entries: Vec<AclEntry>,
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LegacyStorage {
+    pub(crate) volumes: Vec<String>,
+}
+
+pub(crate) type StateV2 = ChainedState<LegacyStorage>;
+
 impl StateV2 {
     pub(crate) fn seed(seed: &str, record: Map<String, Value>) -> Result<Self, NasError> {
-        let mut state = Self::with_genesis(0, seed_volumes(seed)?, &[], record)?;
+        let storage = LegacyStorage {
+            volumes: seed_volumes(seed)?,
+        };
+        let mut state = Self::with_genesis(0, storage, &[], record)?;
         if seed == "home-4bay" {
             state.users.push(User {
                 uid: ADMIN_UID,
@@ -85,7 +96,8 @@ impl StateV2 {
             shares,
             ..
         } = legacy;
-        let mut state = Self::with_genesis(revision, volumes, legacy_bytes, record)?;
+        let mut state =
+            Self::with_genesis(revision, LegacyStorage { volumes }, legacy_bytes, record)?;
         state.shares.reserve(shares.len());
         for Share {
             name,
@@ -105,9 +117,21 @@ impl StateV2 {
         Ok(state)
     }
 
+    pub(super) fn validate(&self, path: &Path) -> Result<(), LoadError> {
+        let volumes = validated_volumes(path, &self.storage.volumes)?;
+        self.validate_common(path, |volume| volumes.contains(volume), false)?;
+        Ok(())
+    }
+}
+
+impl<S> ChainedState<S> {
+    pub(crate) fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+
     fn with_genesis(
         revision: Revision,
-        volumes: Vec<String>,
+        storage: S,
         legacy_bytes: &[u8],
         mut record: Map<String, Value>,
     ) -> Result<Self, NasError> {
@@ -119,7 +143,7 @@ impl StateV2 {
             schema_version: V2_SCHEMA_VERSION,
             revision,
             next_uid: FIRST_ORDINARY_UID,
-            volumes,
+            storage,
             shares: Vec::new(),
             users: Vec::new(),
             groups: Vec::new(),
@@ -175,17 +199,21 @@ impl StateV2 {
         Ok(())
     }
 
-    pub(super) fn validate(&self, path: &Path) -> Result<(), LoadError> {
+    pub(super) fn validate_common(
+        &self,
+        path: &Path,
+        volume_exists: impl Fn(&str) -> bool,
+        preserve_expired_tokens: bool,
+    ) -> Result<HashSet<Uid>, LoadError> {
         let corrupt = |reason| LoadError::Corrupt(format!("State at {} {reason}.", path.display()));
         if self.revision > MAX_CANONICAL_COUNTER
             || !(FIRST_ORDINARY_UID..=MAX_CANONICAL_COUNTER + 1).contains(&self.next_uid)
             || !(1..=MAX_CANONICAL_COUNTER).contains(&self.key_generation)
             || self.time_floor > MAX_CANONICAL_COUNTER
         {
-            return Err(corrupt("has counters outside the v2 domain"));
+            return Err(corrupt("has counters outside the canonical range"));
         }
 
-        let volumes = validated_volumes(path, &self.volumes)?;
         let mut share_names = HashSet::new();
         let mut user_names = HashSet::new();
         let mut group_names = HashSet::new();
@@ -194,7 +222,7 @@ impl StateV2 {
             share.uid < FIRST_ORDINARY_UID
                 || share.uid >= self.next_uid
                 || !share_uids.insert(share.uid)
-                || !volumes.contains(share.volume.as_str())
+                || !volume_exists(&share.volume)
                 || !share_names.insert(share.name.comparison_key())
         }) {
             return Err(corrupt(
@@ -261,13 +289,15 @@ impl StateV2 {
             }
         }
 
-        if !self.valid_token_records() {
+        if !self.valid_token_records(preserve_expired_tokens) {
             return Err(corrupt("has duplicate, expired or invalid token records"));
         }
         if !self.valid_audit_metadata() {
             return Err(corrupt("has invalid audit metadata"));
         }
-        Ok(())
+        share_uids.extend(users);
+        share_uids.extend(groups);
+        Ok(share_uids)
     }
 
     fn valid_seed_identities(&self) -> bool {
@@ -288,18 +318,24 @@ impl StateV2 {
         }
     }
 
-    pub(crate) fn valid_token_records(&self) -> bool {
+    pub(crate) fn valid_token_records(&self, preserve_expired: bool) -> bool {
         let mut nonces = HashSet::new();
-        let unexpired = |exp| (self.time_floor < exp) && (exp <= MAX_CANONICAL_COUNTER);
+        let valid_expiry = |exp| {
+            (1..=MAX_CANONICAL_COUNTER).contains(&exp)
+                && (preserve_expired || self.time_floor < exp)
+        };
         self.consumed_nonces.iter().all(|entry| {
-            lowercase_hex(&entry.nonce, 32) && unexpired(entry.exp) && nonces.insert(&entry.nonce)
+            lowercase_hex(&entry.nonce, 32)
+                && valid_expiry(entry.exp)
+                && nonces.insert(&entry.nonce)
         }) && self.approvals.iter().all(|entry| {
             lowercase_hex(&entry.nonce, 32)
                 && lowercase_hex(&entry.token_digest, 64)
                 && !entry.approved_by.is_empty()
                 && entry.kg == self.key_generation
                 && entry.approved_at <= self.time_floor
-                && unexpired(entry.exp)
+                && entry.approved_at < entry.exp
+                && valid_expiry(entry.exp)
                 && nonces.insert(&entry.nonce)
         })
     }
@@ -318,7 +354,7 @@ impl StateV2 {
     }
 }
 
-fn seed_name(name: &str) -> Result<Name, NasError> {
+pub(super) fn seed_name(name: &str) -> Result<Name, NasError> {
     Name::new(name).map_err(|error| NasError::internal(format!("Invalid built-in name: {error}")))
 }
 
