@@ -1,5 +1,6 @@
-//! Invocation contract shared by front ends (ADR-001 §3.1): [`Actor`],
-//! [`InvokeRequest`], the [`Invoker`] trait and the [`Clock`] abstraction.
+//! Invocation contract shared by front ends (ADR-001 §3.1, ADR-002 §9):
+//! [`Actor`], [`Approval`], [`InvokeRequest`], the [`Invoker`] trait and the
+//! [`Clock`] abstraction.
 //!
 //! [`Ctx`] is what capabilities receive. [`LocalInvoker`] is the in-process
 //! pipeline and the only permission boundary (ADR-001 §5.1–5.3).
@@ -64,42 +65,127 @@ impl Actor {
     }
 }
 
+/// Where a human approval came from (ADR-002 K8, §4.5); recorded in the
+/// `commit` audit line as `approval.source`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalSource {
+    /// Interactive confirmation on the CLI's controlling terminal.
+    Terminal,
+    /// A record written by `nas approve <token>` (found in state, never
+    /// carried by a request).
+    Ledger,
+    /// MCP elicitation accepted by the client (`--approval elicitation`).
+    Elicitation,
+}
+
+impl ApprovalSource {
+    /// Lowercase name (`"terminal"`, `"ledger"`, `"elicitation"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ApprovalSource::Terminal => "terminal",
+            ApprovalSource::Ledger => "ledger",
+            ApprovalSource::Elicitation => "elicitation",
+        }
+    }
+}
+
+/// A human approval attached to a request by trusted front-end code
+/// (ADR-002 K8).
+///
+/// It is deliberately **not** `Deserialize` and has private fields: no
+/// external input (JSON, MCP arguments, flags) can produce one. Front ends
+/// construct it only after their own approval step succeeded:
+/// [`Approval::terminal`] after the controlling-terminal prompt,
+/// [`Approval::elicitation`] after an accepted MCP elicitation. Ledger
+/// approvals are looked up in state by the invoker and never travel in a
+/// request. An approval never replaces the plan token: the invoker still
+/// verifies the token and binds the approval to it (ADR-002 §4.4 step 7).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct Approval {
+    source: ApprovalSource,
+    by: String,
+}
+
+impl Approval {
+    /// Approval typed by `by` at the CLI's controlling terminal.
+    pub fn terminal(by: impl Into<String>) -> Self {
+        Self {
+            source: ApprovalSource::Terminal,
+            by: by.into(),
+        }
+    }
+
+    /// Approval accepted through MCP elicitation by client `by`.
+    pub fn elicitation(by: impl Into<String>) -> Self {
+        Self {
+            source: ApprovalSource::Elicitation,
+            by: by.into(),
+        }
+    }
+
+    /// Approval found in the ledger (invoker only).
+    #[allow(dead_code)] // used by the L2-01 verdict pipeline
+    pub(crate) fn ledger(by: impl Into<String>) -> Self {
+        Self {
+            source: ApprovalSource::Ledger,
+            by: by.into(),
+        }
+    }
+
+    /// Source of the approval.
+    pub fn source(&self) -> ApprovalSource {
+        self.source
+    }
+
+    /// Who approved (OS user or client name; for audit only, not
+    /// authentication).
+    pub fn by(&self) -> &str {
+        &self.by
+    }
+}
+
 /// A request to run one capability.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Not `Deserialize` (ADR-002 §9): requests are built by front-end code,
+/// never parsed from external input, so [`Approval`] cannot be smuggled in.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct InvokeRequest {
     /// Capability id.
     pub capability: String,
-    /// Input with transport fields already removed.
+    /// Raw input. Transport fields may still be inside; the invoker strips
+    /// and checks them.
     pub input: Value,
-    /// Plan only.
-    pub dry_run: bool,
-    /// Plan token (second batch).
+    /// Dry-run flag given outside `input` (e.g. CLI `--dry-run`): `None` when
+    /// not given. `Some(_)` on a read/probe capability is `E_VALIDATION`.
+    pub dry_run: Option<bool>,
+    /// Plan token given outside `input` (e.g. CLI `--confirm-token`).
     pub confirm_token: Option<String>,
+    /// Human approval obtained by the front end, if any.
+    pub approval: Option<Approval>,
     /// Caller.
     pub actor: Actor,
 }
 
 impl InvokeRequest {
-    /// Request with no transport fields set.
+    /// Request with no transport fields and no approval.
     pub fn new(capability: impl Into<String>, input: Value, actor: Actor) -> Self {
         Self {
             capability: capability.into(),
             input,
-            dry_run: false,
+            dry_run: None,
             confirm_token: None,
+            approval: None,
             actor,
         }
     }
 
     /// Builds a request from raw front-end input, moving `dry_run` and
     /// `confirm_token` out of `input` (ADR-001 §4.1). Fails with
-    /// `E_VALIDATION` if they have the wrong type, including an explicit
-    /// `null`. Whether the capability accepts them is checked by the invoker.
-    ///
-    /// An explicit `"dry_run": false` becomes `dry_run = false` here and is
-    /// indistinguishable from absence afterwards; pass the raw input to
-    /// [`InvokeRequest::new`] instead when the invoker should also reject a
-    /// `dry_run` key on read/probe capabilities.
+    /// `E_VALIDATION` if they have the wrong type (including an explicit
+    /// `null`) or if `input` names a reserved field (`approval`, `actor`).
+    /// An explicit `"dry_run": false` is kept as `Some(false)`. Whether the
+    /// capability accepts the fields is checked by the invoker.
     pub fn from_raw_input(
         capability: impl Into<String>,
         mut input: Value,
@@ -109,17 +195,50 @@ impl InvokeRequest {
         Ok(Self {
             capability: capability.into(),
             input,
-            dry_run: transport.is_dry_run(),
+            dry_run: transport.dry_run,
             confirm_token: transport.confirm_token,
+            approval: None,
             actor,
         })
     }
 
-    /// Sets `dry_run`.
+    /// Sets `dry_run` (`None` = not given).
     #[must_use]
-    pub fn with_dry_run(mut self, dry_run: bool) -> Self {
+    pub fn with_dry_run(mut self, dry_run: Option<bool>) -> Self {
         self.dry_run = dry_run;
         self
+    }
+
+    /// Sets `confirm_token`.
+    #[must_use]
+    pub fn with_confirm_token(mut self, token: impl Into<String>) -> Self {
+        self.confirm_token = Some(token.into());
+        self
+    }
+
+    /// Attaches a human approval obtained by the front end.
+    #[must_use]
+    pub fn with_approval(mut self, approval: Approval) -> Self {
+        self.approval = Some(approval);
+        self
+    }
+}
+
+/// Merges a transport value given outside the input with one found inside
+/// it: either may be absent; both present must agree, otherwise
+/// `E_VALIDATION` (`transport_field_conflict`).
+fn merge_transport<T: PartialEq>(
+    field: &'static str,
+    outer: Option<T>,
+    inner: Option<T>,
+) -> Result<Option<T>, NasError> {
+    match (outer, inner) {
+        (Some(a), Some(b)) if a != b => Err(NasError::validation(format!(
+            "`{field}` was given twice with different values"
+        ))
+        .with_detail("field", field)
+        .with_reason(crate::error::reason::TRANSPORT_FIELD_CONFLICT)),
+        (a, b) => Ok(a.or(b)),
     }
 }
 
@@ -443,6 +562,23 @@ impl LocalInvoker {
                 .with_hint("fix config.toml; see `nas doctor`"),
             _ => e,
         })?;
+        if risk.is_high() {
+            // Plan tokens and approvals (ADR-002 §4.4) are wired by L2-01.
+            // Until then high-risk capabilities fail closed.
+            return Err(if !dry_run && transport.confirm_token.is_none() {
+                NasError::new(
+                    ErrorCode::ConfirmationRequired,
+                    format!("`{id}` needs a plan token: run it with --dry-run first"),
+                )
+                .with_detail("capability", id)
+                .with_reason(crate::error::reason::TOKEN_MISSING)
+            } else {
+                NasError::unsupported(format!(
+                    "plan tokens for `{id}` are not available in this build"
+                ))
+                .with_detail("capability", id)
+            });
+        }
         let handler = cap.handler().ok_or_else(|| {
             NasError::internal(format!("`{id}` is registered without a handler"))
                 .with_detail("capability", id)
@@ -563,16 +699,22 @@ impl Invoker for LocalInvoker {
         let mut revision = None;
         // Transport fields may arrive as request fields or still inside the
         // raw input; both are checked against what the capability exposes.
-        let (dry_run, result) = match strip_transport_fields(&mut input) {
-            Ok(t) => {
-                let transport = TransportFields {
-                    dry_run: if req.dry_run { Some(true) } else { t.dry_run },
-                    confirm_token: req.confirm_token.clone().or(t.confirm_token),
-                };
+        let merged = strip_transport_fields(&mut input).and_then(|t| {
+            Ok(TransportFields {
+                dry_run: merge_transport("dry_run", req.dry_run, t.dry_run)?,
+                confirm_token: merge_transport(
+                    "confirm_token",
+                    req.confirm_token.clone(),
+                    t.confirm_token,
+                )?,
+            })
+        });
+        let (dry_run, result) = match merged {
+            Ok(transport) => {
                 let r = self.run(&req, input, &transport, &request_id, &mut revision);
                 (transport.is_dry_run(), r)
             }
-            Err(e) => (req.dry_run, Err(e)),
+            Err(e) => (req.dry_run == Some(true), Err(e)),
         };
         let info = self.backend.info();
         let meta = Meta {
@@ -618,8 +760,27 @@ mod tests {
         )
         .expect("ok");
         assert_eq!(r.input, json!({"name": "m"}));
-        assert!(r.dry_run);
+        assert_eq!(r.dry_run, Some(true));
         assert_eq!(r.confirm_token.as_deref(), Some("t"));
+        assert!(r.approval.is_none());
+
+        // explicit false is kept distinct from absence
+        let r =
+            InvokeRequest::from_raw_input("x.y", json!({"dry_run": false}), actor()).expect("ok");
+        assert_eq!(r.dry_run, Some(false));
+        let r = InvokeRequest::from_raw_input("x.y", json!({}), actor()).expect("ok");
+        assert_eq!(r.dry_run, None);
+
+        for reserved in [
+            json!({"approval": {"source": "terminal", "by": "me"}}),
+            json!({"actor": "human"}),
+            json!({"approval": null}),
+        ] {
+            let e = InvokeRequest::from_raw_input("share.delete", reserved.clone(), actor())
+                .expect_err("reserved");
+            assert_eq!(e.code, ErrorCode::Validation, "{reserved}");
+            assert_eq!(e.reason(), Some("reserved_field"), "{reserved}");
+        }
 
         for bad in [
             json!({"dry_run": "x"}),
@@ -634,8 +795,51 @@ mod tests {
             assert_eq!(e.details["reason"], json!("type_mismatch"), "{bad}");
         }
 
-        let r = InvokeRequest::new("share.list", json!({}), actor()).with_dry_run(true);
-        assert!(r.dry_run && r.confirm_token.is_none());
+        let r = InvokeRequest::new("share.list", json!({}), actor()).with_dry_run(Some(true));
+        assert!(r.dry_run == Some(true) && r.confirm_token.is_none());
+    }
+
+    #[test]
+    fn approval_is_front_end_only() {
+        let a = Approval::terminal("alice");
+        assert_eq!(a.source(), ApprovalSource::Terminal);
+        assert_eq!(a.by(), "alice");
+        assert_eq!(
+            serde_json::to_value(&a).ok(),
+            Some(json!({"source": "terminal", "by": "alice"}))
+        );
+        assert_eq!(
+            Approval::elicitation("claude-code").source().as_str(),
+            "elicitation"
+        );
+        assert_eq!(Approval::ledger("bob").source(), ApprovalSource::Ledger);
+        let r = InvokeRequest::new("share.delete", json!({"name": "m"}), actor())
+            .with_confirm_token("nt1.a.b")
+            .with_approval(a.clone());
+        assert_eq!(r.approval, Some(a));
+        assert_eq!(r.confirm_token.as_deref(), Some("nt1.a.b"));
+    }
+
+    #[test]
+    fn transport_merge_rules() {
+        assert_eq!(
+            merge_transport::<bool>("dry_run", None, None).ok(),
+            Some(None)
+        );
+        assert_eq!(
+            merge_transport("dry_run", Some(true), None).ok(),
+            Some(Some(true))
+        );
+        assert_eq!(
+            merge_transport("dry_run", None, Some(false)).ok(),
+            Some(Some(false))
+        );
+        assert_eq!(
+            merge_transport("dry_run", Some(true), Some(true)).ok(),
+            Some(Some(true))
+        );
+        let e = merge_transport("dry_run", Some(true), Some(false)).expect_err("conflict");
+        assert_eq!(e.reason(), Some("transport_field_conflict"));
     }
 
     struct Echo;

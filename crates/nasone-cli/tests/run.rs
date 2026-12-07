@@ -19,7 +19,7 @@ fn version_is_one_envelope() {
         let v = o.json();
         assert_eq!(v["ok"], true);
         assert_eq!(v["capability"], "cli.version");
-        assert_eq!(v["api_version"], "nasone/v1-draft");
+        assert_eq!(v["api_version"], "nasone/v2-draft");
         assert!(v["data"]["version"].is_string());
         assert_eq!(v["error"], nasone_cli::Json::Null);
         assert_eq!(v["plan"], nasone_cli::Json::Null);

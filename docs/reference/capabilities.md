@@ -2,7 +2,7 @@
 
 # NASone capability reference
 
-API version: `nasone/v1-draft`. Backend: `mock` (simulated: true).
+API version: `nasone/v2-draft`. Backend: `mock` (simulated: true).
 
 Every capability is available as a `nas` CLI command and as an MCP tool with the same input and the same output envelope. Write capabilities accept `--dry-run` on the CLI and `"dry_run": true` in MCP arguments.
 

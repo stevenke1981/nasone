@@ -1,7 +1,9 @@
 //! Stable error codes, exit codes and the [`NasError`] type (ADR-001 §3.3).
 //!
 //! The string form of every [`ErrorCode`] (e.g. `"E_NOT_FOUND"`) and its exit
-//! code are part of the `nasone/v1-draft` contract and are locked by tests.
+//! code are part of the `nasone/v2-draft` contract and are locked by tests.
+//! The stable `details.reason` strings of the plan-token errors (ADR-002
+//! §4.2) live in [`reason`].
 
 use std::fmt;
 
@@ -40,13 +42,13 @@ pub enum ErrorCode {
     /// Refused by policy.
     #[serde(rename = "E_PERMISSION_DENIED")]
     PermissionDenied,
-    /// Confirmation (plan token) required; reserved for the second batch.
+    /// Plan token or human approval missing (ADR-002 K7).
     #[serde(rename = "E_CONFIRMATION_REQUIRED")]
     ConfirmationRequired,
-    /// Plan token no longer matches the current state; reserved.
+    /// Plan token expired or no longer matches state or policy.
     #[serde(rename = "E_PLAN_STALE")]
     PlanStale,
-    /// Plan token is malformed or forged; reserved.
+    /// Plan token is malformed, forged, replayed or bound to something else.
     #[serde(rename = "E_PLAN_INVALID")]
     PlanInvalid,
     /// Current state does not allow the operation.
@@ -170,9 +172,15 @@ impl ErrorCode {
             ErrorCode::AlreadyExists => "Resource already exists.",
             ErrorCode::Conflict => "Request conflicts with the current state.",
             ErrorCode::PermissionDenied => "Refused by policy (profile, deny list or max risk).",
-            ErrorCode::ConfirmationRequired => "A plan token is required (reserved).",
-            ErrorCode::PlanStale => "Plan token no longer matches the current state (reserved).",
-            ErrorCode::PlanInvalid => "Plan token is malformed or invalid (reserved).",
+            ErrorCode::ConfirmationRequired => {
+                "A plan token and human approval are required; dry-run first."
+            }
+            ErrorCode::PlanStale => {
+                "Plan token expired or no longer matches the state or policy; dry-run again."
+            }
+            ErrorCode::PlanInvalid => {
+                "Plan token is malformed, forged, replayed or for another request."
+            }
             ErrorCode::Precondition => "Current state does not allow this operation.",
             ErrorCode::NotInitialized => "State is not initialized; run `nas init`.",
             ErrorCode::StateCorrupt => "State file is corrupt; it was left untouched.",
@@ -258,6 +266,17 @@ impl NasError {
             map.insert(key.into(), value.into());
         }
         self
+    }
+
+    /// Sets `details.reason` to a stable reason string (see [`reason`]).
+    #[must_use]
+    pub fn with_reason(self, reason: &'static str) -> Self {
+        self.with_detail("reason", reason)
+    }
+
+    /// The `details.reason` string, if any.
+    pub fn reason(&self) -> Option<&str> {
+        self.details.get("reason").and_then(Value::as_str)
     }
 
     /// Sets the hint.
@@ -388,6 +407,86 @@ pub fn error_table() -> Vec<ErrorInfo> {
         .collect()
 }
 
+/// Stable `details.reason` strings (ADR-002 §4.2, §6.4, §8).
+///
+/// These strings are part of the contract: agents branch on them. Use
+/// [`NasError::with_reason`] to attach one and [`reasons_for`] to list the
+/// reasons a code may carry.
+pub mod reason {
+    /// `E_CONFIRMATION_REQUIRED`: a high-risk request was sent without
+    /// `confirm_token`.
+    pub const TOKEN_MISSING: &str = "token_missing";
+    /// `E_CONFIRMATION_REQUIRED`: the token is valid but no human approval
+    /// matches it yet.
+    pub const APPROVAL_PENDING: &str = "approval_pending";
+
+    /// `E_PLAN_INVALID`: the token is not `nt1.<payload>.<mac>` or its payload
+    /// does not decode.
+    pub const MALFORMED: &str = "malformed";
+    /// `E_PLAN_INVALID`: the MAC does not verify (forged, other profile, old
+    /// key generation).
+    pub const SIGNATURE: &str = "signature";
+    /// `E_PLAN_INVALID`: the token was issued for another capability.
+    pub const CAPABILITY: &str = "capability";
+    /// `E_PLAN_INVALID`: the canonical input differs from the issued one.
+    pub const INPUT: &str = "input";
+    /// `E_PLAN_INVALID`: another front end (`via`) or OS user.
+    pub const CALLER: &str = "caller";
+    /// `E_PLAN_INVALID`: the token's nonce was already consumed.
+    pub const REPLAYED: &str = "replayed";
+
+    /// `E_PLAN_STALE`: the effective time reached `exp`.
+    pub const EXPIRED: &str = "expired";
+    /// `E_PLAN_STALE`: the re-planned fingerprint differs.
+    pub const STATE_CHANGED: &str = "state_changed";
+    /// `E_PLAN_STALE`: the effective policy hash differs.
+    pub const POLICY_CHANGED: &str = "policy_changed";
+
+    /// `E_PRECONDITION`: the profile's `token.key` is missing.
+    pub const KEY_MISSING: &str = "key_missing";
+    /// `E_PRECONDITION`: `token.key` failed the protection check.
+    pub const KEY_UNPROTECTED: &str = "key_unprotected";
+    /// `E_PRECONDITION`: the key file's generation differs from the state's.
+    pub const KEY_GENERATION_MISMATCH: &str = "key_generation_mismatch";
+    /// `E_PRECONDITION` (and warning reason): the audit chain tail is broken.
+    pub const AUDIT_CHAIN_BROKEN: &str = "audit_chain_broken";
+
+    /// `E_UNSUPPORTED`: high-risk operations are not verified on this platform.
+    pub const PLATFORM_NOT_VERIFIED: &str = "platform_not_verified";
+
+    /// `E_PERMISSION_DENIED`: a capability with secret input was called
+    /// through MCP (ADR-002 §8).
+    pub const SECRET_INPUT_NOT_ALLOWED_VIA_MCP: &str = "secret_input_not_allowed_via_mcp";
+    /// `E_VALIDATION`: the input names a reserved field (`approval`, `actor`).
+    pub const RESERVED_FIELD: &str = "reserved_field";
+    /// `E_VALIDATION`: a transport field is not exposed by the capability.
+    pub const TRANSPORT_FIELD_NOT_SUPPORTED: &str = "transport_field_not_supported";
+    /// `E_VALIDATION`: a transport field was given twice with different values.
+    pub const TRANSPORT_FIELD_CONFLICT: &str = "transport_field_conflict";
+
+    /// Warning reason (`W_REFUSAL_NOT_RECORDED`): the audit tail is pending.
+    pub const AUDIT_TAIL_PENDING: &str = "audit_tail_pending";
+}
+
+/// The stable plan-token reasons each code may carry (ADR-002 §4.2 table).
+/// Codes outside that table return an empty slice.
+pub const fn reasons_for(code: ErrorCode) -> &'static [&'static str] {
+    use reason::*;
+    match code {
+        ErrorCode::ConfirmationRequired => &[TOKEN_MISSING, APPROVAL_PENDING],
+        ErrorCode::PlanInvalid => &[MALFORMED, SIGNATURE, CAPABILITY, INPUT, CALLER, REPLAYED],
+        ErrorCode::PlanStale => &[EXPIRED, STATE_CHANGED, POLICY_CHANGED],
+        ErrorCode::Precondition => &[
+            KEY_MISSING,
+            KEY_UNPROTECTED,
+            KEY_GENERATION_MISMATCH,
+            AUDIT_CHAIN_BROKEN,
+        ],
+        ErrorCode::Unsupported => &[PLATFORM_NOT_VERIFIED],
+        _ => &[],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,6 +578,39 @@ mod tests {
             .with_detail("k", "v");
         assert_eq!(e.details, json!({"k": "v"}));
         assert_eq!(e.to_string(), "E_INTERNAL: x");
+    }
+
+    #[test]
+    fn plan_token_reasons_match_adr_table() {
+        let flat: Vec<(&str, &str)> = ErrorCode::ALL
+            .iter()
+            .flat_map(|c| reasons_for(*c).iter().map(move |r| (c.as_str(), *r)))
+            .collect();
+        assert_eq!(
+            flat,
+            vec![
+                ("E_CONFIRMATION_REQUIRED", "token_missing"),
+                ("E_CONFIRMATION_REQUIRED", "approval_pending"),
+                ("E_PLAN_STALE", "expired"),
+                ("E_PLAN_STALE", "state_changed"),
+                ("E_PLAN_STALE", "policy_changed"),
+                ("E_PLAN_INVALID", "malformed"),
+                ("E_PLAN_INVALID", "signature"),
+                ("E_PLAN_INVALID", "capability"),
+                ("E_PLAN_INVALID", "input"),
+                ("E_PLAN_INVALID", "caller"),
+                ("E_PLAN_INVALID", "replayed"),
+                ("E_PRECONDITION", "key_missing"),
+                ("E_PRECONDITION", "key_unprotected"),
+                ("E_PRECONDITION", "key_generation_mismatch"),
+                ("E_PRECONDITION", "audit_chain_broken"),
+                ("E_UNSUPPORTED", "platform_not_verified"),
+            ]
+        );
+        let e = NasError::new(ErrorCode::PlanInvalid, "x").with_reason(reason::REPLAYED);
+        assert_eq!(e.reason(), Some("replayed"));
+        assert_eq!(e.details, json!({"reason": "replayed"}));
+        assert_eq!(NasError::internal("x").reason(), None);
     }
 
     #[test]

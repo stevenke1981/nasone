@@ -454,7 +454,10 @@ impl<'r, 'a> Session<'r, 'a> {
         // `InvokeRequest::from_raw_input`), so transport fields inside
         // `--input` get exactly the checks MCP input gets, including a
         // `dry_run` key on read capabilities.
-        let req = InvokeRequest::new(id, raw, self.actor()).with_dry_run(self.globals.dry_run);
+        // `--dry-run` absent is "not given" (None), never an explicit false,
+        // so read capabilities accept the call (ADR-002 §9).
+        let dry_run = self.globals.dry_run.then_some(true);
+        let req = InvokeRequest::new(id, raw, self.actor()).with_dry_run(dry_run);
         let invoker = LocalInvoker::new(registry, backend, resolved);
         let envelope = invoker.invoke(req);
         // A successful doctor report exits 0/20/21 (ADR-001 §3.3); a failed

@@ -14,9 +14,9 @@ Read `error.code` in the envelope (or the process exit code). Never parse messag
 | `E_ALREADY_EXISTS` | 4 | no | Resource already exists. |
 | `E_CONFLICT` | 4 | no | Request conflicts with the current state. |
 | `E_PERMISSION_DENIED` | 5 | no | Refused by policy (profile, deny list or max risk). |
-| `E_CONFIRMATION_REQUIRED` | 6 | no | A plan token is required (reserved). |
-| `E_PLAN_STALE` | 6 | no | Plan token no longer matches the current state (reserved). |
-| `E_PLAN_INVALID` | 6 | no | Plan token is malformed or invalid (reserved). |
+| `E_CONFIRMATION_REQUIRED` | 6 | no | A plan token and human approval are required; dry-run first. |
+| `E_PLAN_STALE` | 6 | no | Plan token expired or no longer matches the state or policy; dry-run again. |
+| `E_PLAN_INVALID` | 6 | no | Plan token is malformed, forged, replayed or for another request. |
 | `E_PRECONDITION` | 7 | no | Current state does not allow this operation. |
 | `E_NOT_INITIALIZED` | 8 | no | State is not initialized; run `nas init`. |
 | `E_STATE_CORRUPT` | 8 | no | State file is corrupt; it was left untouched. |

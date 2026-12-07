@@ -122,7 +122,7 @@ async fn lists_registry_tools_with_schemas_and_annotations() {
     );
     assert_eq!(
         list["outputSchema"]["properties"]["api_version"]["const"],
-        json!("nasone/v1-draft")
+        json!("nasone/v2-draft")
     );
     c.close().await;
 }

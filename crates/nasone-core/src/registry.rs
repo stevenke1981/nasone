@@ -36,13 +36,19 @@ pub enum Risk {
     Read,
     /// Creates or modifies state without losing data.
     Write,
-    /// May lose data; requires a plan token (second batch).
+    /// May lose data; needs a plan token and human approval (ADR-002 K7).
     Destructive,
-    /// Administrative change; requires a plan token (second batch).
+    /// Changes who can access data; needs a plan token and human approval.
     Admin,
 }
 
 impl Risk {
+    /// Whether the risk is high (`destructive` or `admin`): such capabilities
+    /// take `confirm_token` and need human approval (ADR-002 K7).
+    pub const fn is_high(self) -> bool {
+        matches!(self, Risk::Destructive | Risk::Admin)
+    }
+
     /// All risks in ascending order.
     pub const ALL: [Risk; 4] = [Risk::Read, Risk::Write, Risk::Destructive, Risk::Admin];
 
@@ -138,8 +144,18 @@ pub struct NoInput {}
 // Naming
 // ---------------------------------------------------------------------------
 
-/// Transport fields stripped from input by front ends (ADR-001 §4.1).
+/// Transport fields stripped from input by the invoker (ADR-001 §4.1).
 pub const RESERVED_FIELDS: [&str; 2] = ["dry_run", "confirm_token"];
+
+/// Reserved input names that no external input may carry (ADR-002 K8,
+/// §4.4): approval and actor come only from trusted front-end code. Present
+/// in input → `E_VALIDATION` (`reserved_field`); no capability may declare
+/// them.
+pub const RESERVED_INPUT_FIELDS: [&str; 2] = ["approval", "actor"];
+
+/// JSON Schema extension marking a secret input field
+/// (`#[schemars(extend("x-nasone-secret" = true))]`, ADR-002 §8).
+pub const SECRET_MARKER: &str = "x-nasone-secret";
 
 /// Top-level CLI commands built into the front end; no capability path may
 /// start with them. (`doctor` is not reserved: `nas doctor` is the alias of the
@@ -180,7 +196,7 @@ pub const GLOBAL_FLAGS: &[GlobalFlag] = &[
         flag: "--yes",
         value: None,
         env: None,
-        description: "Accepted but has no effect in the first batch; never replaces a plan token.",
+        description: "Accepted but has no effect; never replaces a plan token or human approval.",
     },
     GlobalFlag {
         flag: "--profile",
@@ -280,6 +296,18 @@ pub fn negated_field_flag(field: &str) -> String {
     format!("--no-{}", field.replace('_', "-"))
 }
 
+/// CLI flag reading a secret field from stdin (`password` →
+/// `--password-stdin`, ADR-002 §8).
+pub fn secret_stdin_flag(field: &str) -> String {
+    format!("--{}-stdin", field.replace('_', "-"))
+}
+
+/// CLI flag reading a secret field from a file (`password` →
+/// `--password-file`, ADR-002 §8).
+pub fn secret_file_flag(field: &str) -> String {
+    format!("--{}-file", field.replace('_', "-"))
+}
+
 fn is_valid_field_name(name: &str) -> bool {
     is_valid_segment(name)
 }
@@ -341,11 +369,19 @@ pub struct InputField {
     pub nullable: bool,
     /// Field description from doc comments, if any.
     pub description: Option<String>,
+    /// Whether the field is secret (`x-nasone-secret: true`, ADR-002 §8):
+    /// never a valued flag, never positional, never echoed.
+    pub secret: bool,
 }
 
 impl InputField {
-    /// CLI flags this field occupies (`--x`, plus `--no-x` for booleans).
+    /// CLI flags this field occupies: `--x`, plus `--no-x` for booleans; a
+    /// secret field has no valued flag and occupies `--x-stdin` and
+    /// `--x-file` instead.
     pub fn flags(&self) -> Vec<String> {
+        if self.secret {
+            return vec![secret_stdin_flag(&self.name), secret_file_flag(&self.name)];
+        }
         let mut flags = vec![field_flag(&self.name)];
         if self.kind == FieldKind::Boolean && !self.array {
             flags.push(negated_field_flag(&self.name));
@@ -492,6 +528,43 @@ fn analyze_property(
     Ok((kind, false, nullable))
 }
 
+fn is_secret_schema(schema: &Value) -> bool {
+    schema.get(SECRET_MARKER) == Some(&Value::Bool(true))
+}
+
+/// JSON pointer of the first `x-nasone-secret: true` anywhere in `schema`
+/// (including `$defs`), if any.
+fn find_secret_marker(schema: &Value, path: &mut Vec<String>) -> Option<String> {
+    match schema {
+        Value::Object(obj) => {
+            if is_secret_schema(schema) {
+                return Some(format!("/{}", path.join("/")));
+            }
+            for (k, v) in obj {
+                path.push(k.replace('~', "~0").replace('/', "~1"));
+                let found = find_secret_marker(v, path);
+                path.pop();
+                if found.is_some() {
+                    return found;
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            for (i, v) in items.iter().enumerate() {
+                path.push(i.to_string());
+                let found = find_secret_marker(v, path);
+                path.pop();
+                if found.is_some() {
+                    return found;
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Applies the flat-input rule (ADR-001 §3.1) to an input JSON Schema and
 /// returns its fields in schema order.
 ///
@@ -540,6 +613,7 @@ pub fn analyze_input_schema(schema: &Value) -> Result<Vec<InputField>, FlatError
                     .get("description")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                secret: is_secret_schema(prop),
             })
         })
         .collect()
@@ -575,14 +649,27 @@ fn transport_type_error(field: &str, expected: &str) -> NasError {
 /// Removes `dry_run` and `confirm_token` from a JSON object input and returns
 /// them. Types are strict: `dry_run` must be a boolean and `confirm_token` a
 /// string; an explicit `null` or any other type is `E_VALIDATION` (it never
-/// defaults to executing). Non-object input is left untouched (validation
-/// rejects it later). Whether the capability accepts the fields at all is
-/// checked by [`RegisteredCapability::check_transport`].
+/// defaults to executing). An explicit `"dry_run": false` is kept as
+/// `Some(false)` so read/probe capabilities can reject it.
+///
+/// The reserved names `approval` and `actor` (ADR-002 K8) are rejected with
+/// `E_VALIDATION` (`reserved_field`) whatever their value.
+///
+/// Non-object input is left untouched (validation rejects it later). Whether
+/// the capability accepts the fields at all is checked by
+/// [`RegisteredCapability::check_transport`].
 pub fn strip_transport_fields(input: &mut Value) -> Result<TransportFields, NasError> {
     let mut out = TransportFields::default();
     let Value::Object(obj) = input else {
         return Ok(out);
     };
+    if let Some(field) = RESERVED_INPUT_FIELDS.iter().find(|f| obj.contains_key(**f)) {
+        return Err(NasError::validation(format!(
+            "`{field}` is reserved and cannot be given as input"
+        ))
+        .with_detail("field", *field)
+        .with_reason(crate::error::reason::RESERVED_FIELD));
+    }
     match obj.remove("dry_run") {
         None => {}
         Some(Value::Bool(b)) => out.dry_run = Some(b),
@@ -600,17 +687,18 @@ fn transport_not_supported(capability: &str, field: &str, why: &str) -> NasError
     validation_error(
         capability,
         format!("`{capability}` does not accept `{field}`: {why}"),
-        "transport_field_not_supported",
+        crate::error::reason::TRANSPORT_FIELD_NOT_SUPPORTED,
     )
     .with_detail("field", field)
 }
 
-/// Checks which transport fields `kind` exposes: `dry_run` only on write
-/// capabilities; `confirm_token` on none in the first batch (plan tokens are
-/// second batch).
+/// Checks which transport fields a capability exposes (ADR-002 §3, §9):
+/// `dry_run` (any value, including `false`) only on write-kind capabilities;
+/// `confirm_token` only on high-risk (`destructive`/`admin`) ones.
 fn check_transport_for(
     capability: &str,
     kind: CapabilityKind,
+    risk: Risk,
     t: &TransportFields,
 ) -> Result<(), NasError> {
     if t.dry_run.is_some() && kind != CapabilityKind::Write {
@@ -620,11 +708,11 @@ fn check_transport_for(
             "dry-run applies only to write capabilities",
         ));
     }
-    if t.confirm_token.is_some() {
+    if t.confirm_token.is_some() && !risk.is_high() {
         return Err(transport_not_supported(
             capability,
             "confirm_token",
-            "no capability takes a plan token in this release",
+            "plan tokens apply only to destructive and admin capabilities",
         ));
     }
     Ok(())
@@ -659,9 +747,40 @@ fn validation_error(capability: &str, message: String, reason: &str) -> NasError
         .with_detail("reason", reason)
 }
 
+/// Replaces a validation error of a capability with secret input by a fixed
+/// message whose details carry only `capability` and `reason` (ADR-002 §8:
+/// nothing from the input is echoed, not even unknown field names).
+fn redact_validation(capability: &str, e: NasError) -> NasError {
+    let reason = e.reason().unwrap_or("invalid_value").to_owned();
+    NasError::new(
+        e.code,
+        format!(
+            "input of `{capability}` is invalid; details are withheld because it takes secret input"
+        ),
+    )
+    .with_detail("capability", capability)
+    .with_detail("reason", reason)
+    .with_hint(format!("see `nas help schema {capability}`"))
+}
+
 /// Validates `input` (transport fields already stripped) against fields and
 /// the typed deserializer. Shared by CLI and MCP through [`Registry`].
+/// Errors of capabilities with secret fields are redacted.
 fn validate_against(
+    capability: &str,
+    fields: &[InputField],
+    validator: InputValidator,
+    input: &Value,
+) -> Result<(), NasError> {
+    let r = validate_fields(capability, fields, validator, input);
+    if fields.iter().any(|f| f.secret) {
+        r.map_err(|e| redact_validation(capability, e))
+    } else {
+        r
+    }
+}
+
+fn validate_fields(
     capability: &str,
     fields: &[InputField],
     validator: InputValidator,
@@ -816,9 +935,16 @@ impl fmt::Debug for Handler {
     }
 }
 
-fn decode<I: DeserializeOwned>(id: &str, input: &Value) -> Result<I, NasError> {
-    I::deserialize(input)
-        .map_err(|e| validation_error(id, format!("invalid input: {e}"), "invalid_value"))
+fn decode<I: DeserializeOwned + JsonSchema>(id: &str, input: &Value) -> Result<I, NasError> {
+    I::deserialize(input).map_err(|e| {
+        let err = validation_error(id, format!("invalid input: {e}"), "invalid_value");
+        let schema = input_schema_for::<I>();
+        if find_secret_marker(&schema, &mut Vec::new()).is_some() {
+            redact_validation(id, err)
+        } else {
+            err
+        }
+    })
 }
 
 fn encode<O: Serialize>(id: &str, output: &O) -> Result<Value, NasError> {
@@ -944,21 +1070,51 @@ impl RegisteredCapability {
     }
 
     /// MCP `inputSchema`: the input schema, plus an optional boolean `dry_run`
-    /// for write capabilities (ADR-001 §4.2).
+    /// for write capabilities (ADR-001 §4.2) and an optional string
+    /// `confirm_token` for high-risk ones (ADR-002 §3).
     pub fn mcp_input_schema(&self) -> Value {
         let mut schema = self.descriptor.input_schema.clone();
-        if self.kind() == CapabilityKind::Write
-            && let Some(Value::Object(props)) = schema.get_mut("properties")
+        if self.kind() != CapabilityKind::Write {
+            return schema;
+        }
+        if !matches!(schema.get("properties"), Some(Value::Object(_)))
+            && let Value::Object(root) = &mut schema
         {
+            root.insert("properties".to_owned(), Value::Object(Map::new()));
+        }
+        if let Some(Value::Object(props)) = schema.get_mut("properties") {
+            let dry_run = if self.is_high_risk() {
+                "Plan only: return the plan and a confirmation token without changing anything."
+            } else {
+                "Plan only: return the plan without changing anything."
+            };
             props.insert(
                 "dry_run".to_owned(),
-                json!({
-                    "type": "boolean",
-                    "description": "Plan only: return the plan without changing anything."
-                }),
+                json!({ "type": "boolean", "description": dry_run }),
             );
+            if self.is_high_risk() {
+                props.insert(
+                    "confirm_token".to_owned(),
+                    json!({
+                        "type": "string",
+                        "description": "Plan token from `plan.confirmation.token` of a dry-run. \
+                            Executing also needs a human approval (`nas approve <token>`)."
+                    }),
+                );
+            }
         }
         schema
+    }
+
+    /// Whether the capability is `destructive` or `admin`.
+    pub fn is_high_risk(&self) -> bool {
+        self.spec().risk.is_high()
+    }
+
+    /// Whether any input field is secret. Such capabilities are CLI-only
+    /// (ADR-002 K12).
+    pub fn has_secret_input(&self) -> bool {
+        self.fields.iter().any(|f| f.secret)
     }
 
     /// MCP `outputSchema`: the flat envelope with this capability's `data`.
@@ -974,7 +1130,7 @@ impl RegisteredCapability {
     /// Rejects transport fields this capability does not expose
     /// (`E_VALIDATION`, reason `transport_field_not_supported`).
     pub fn check_transport(&self, t: &TransportFields) -> Result<(), NasError> {
-        check_transport_for(self.id(), self.kind(), t)
+        check_transport_for(self.id(), self.kind(), self.spec().risk, t)
     }
 
     /// Whether the capability has an executable handler. Only executable
@@ -1082,6 +1238,35 @@ pub enum RegistryError {
         /// Positional name.
         name: String,
     },
+    /// A secret field is not a plain (non-array) string.
+    InvalidSecretField {
+        /// Capability id.
+        id: String,
+        /// Field.
+        field: String,
+    },
+    /// A secret field is listed as positional.
+    SecretPositional {
+        /// Capability id.
+        id: String,
+        /// Field.
+        field: String,
+    },
+    /// The output schema marks something secret; secrets never leave.
+    SecretInOutput {
+        /// Capability id.
+        id: String,
+        /// JSON pointer of the marker in the output schema.
+        pointer: String,
+    },
+    /// A high-risk capability has a non-integer number field (canonical
+    /// JSON `c1` admits integers only, ADR-002 §4.3).
+    NumberInHighRisk {
+        /// Capability id.
+        id: String,
+        /// Field.
+        field: String,
+    },
     /// The spec has no example.
     NoExamples {
         /// Capability id.
@@ -1140,6 +1325,19 @@ impl fmt::Display for RegistryError {
             RegistryError::UnknownPositional { id, name } => {
                 write!(f, "`{id}`: positional `{name}` is not an input field")
             }
+            RegistryError::InvalidSecretField { id, field } => {
+                write!(f, "`{id}`: secret field `{field}` must be a string")
+            }
+            RegistryError::SecretPositional { id, field } => {
+                write!(f, "`{id}`: secret field `{field}` may not be positional")
+            }
+            RegistryError::SecretInOutput { id, pointer } => {
+                write!(f, "`{id}`: output schema marks `{pointer}` secret")
+            }
+            RegistryError::NumberInHighRisk { id, field } => write!(
+                f,
+                "`{id}`: high-risk input field `{field}` may not be a non-integer number"
+            ),
             RegistryError::NoExamples { id } => write!(f, "`{id}`: at least one example required"),
             RegistryError::InvalidExample { id, title, reason } => {
                 write!(f, "`{id}`: example `{title}` is invalid: {reason}")
@@ -1221,7 +1419,9 @@ impl Registry {
         // Reserved and malformed names first, so they get specific errors.
         if let Some(props) = d.input_schema.get("properties").and_then(Value::as_object) {
             for name in props.keys() {
-                if RESERVED_FIELDS.contains(&name.as_str()) {
+                if RESERVED_FIELDS.contains(&name.as_str())
+                    || RESERVED_INPUT_FIELDS.contains(&name.as_str())
+                {
                     return Err(RegistryError::ReservedField {
                         id: sid(),
                         field: name.clone(),
@@ -1240,6 +1440,29 @@ impl Registry {
             field: e.field,
             reason: e.reason,
         })?;
+        for field in &fields {
+            if field.secret && (field.kind != FieldKind::String || field.array) {
+                return Err(RegistryError::InvalidSecretField {
+                    id: sid(),
+                    field: field.name.clone(),
+                });
+            }
+            if field.secret && d.spec.positional.contains(&field.name.as_str()) {
+                return Err(RegistryError::SecretPositional {
+                    id: sid(),
+                    field: field.name.clone(),
+                });
+            }
+            if d.spec.risk.is_high() && field.kind == FieldKind::Number {
+                return Err(RegistryError::NumberInHighRisk {
+                    id: sid(),
+                    field: field.name.clone(),
+                });
+            }
+        }
+        if let Some(pointer) = find_secret_marker(&d.output_schema, &mut Vec::new()) {
+            return Err(RegistryError::SecretInOutput { id: sid(), pointer });
+        }
         let mut flags: BTreeMap<String, String> = GLOBAL_FLAGS
             .iter()
             .map(|g| (g.flag.to_owned(), "global".to_owned()))
@@ -1280,7 +1503,21 @@ impl Registry {
             let mut args: Value =
                 serde_json::from_str(ex.args).map_err(|e| invalid(format!("not JSON: {e}")))?;
             let transport = strip_transport_fields(&mut args).map_err(|e| invalid(e.message))?;
-            check_transport_for(id, d.kind, &transport).map_err(|e| invalid(e.message))?;
+            check_transport_for(id, d.kind, d.spec.risk, &transport)
+                .map_err(|e| invalid(e.message))?;
+            // Examples are published (help, catalog, MCP): they never carry a
+            // secret value. Secret fields are validated with a placeholder.
+            if let Value::Object(obj) = &mut args {
+                for field in fields.iter().filter(|f| f.secret) {
+                    if obj.contains_key(&field.name) {
+                        return Err(invalid(format!(
+                            "example carries secret field `{}`",
+                            field.name
+                        )));
+                    }
+                    obj.insert(field.name.clone(), json!("[redacted]"));
+                }
+            }
             validate_against(id, &fields, d.validator, &args).map_err(|e| invalid(e.message))?;
         }
         Ok(RegisteredCapability {
@@ -2117,7 +2354,7 @@ mod tests {
             )
             .expect("explicit false");
         assert_eq!(t.dry_run, Some(false));
-        // confirm_token is exposed by no capability in the first batch
+        // confirm_token is exposed only by high-risk capabilities
         for (id, input) in [
             (
                 "share.create",
@@ -2300,6 +2537,314 @@ mod tests {
         let mut d = Registry::new();
         assert_eq!(d.register_descriptor(list("share.list")), Ok(()));
         assert!(d.get("share.list").and_then(|c| c.handler()).is_none());
+    }
+
+    // --- ADR-002 registration checks and projection ----------------------
+
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct PasswordInput {
+        /// User name.
+        name: String,
+        /// New password.
+        #[schemars(extend("x-nasone-secret" = true))]
+        password: String,
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct OptionalSecretInput {
+        name: String,
+        #[schemars(extend("x-nasone-secret" = true))]
+        token: Option<String>,
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct SecretNumber {
+        name: String,
+        #[schemars(extend("x-nasone-secret" = true))]
+        pin: u32,
+    }
+
+    #[derive(Serialize, JsonSchema)]
+    struct SecretOut {
+        name: String,
+        #[schemars(extend("x-nasone-secret" = true))]
+        hash: String,
+    }
+
+    #[derive(Serialize, JsonSchema)]
+    struct NestedSecretOut {
+        user: SecretOut,
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FloatInput {
+        name: String,
+        ratio: Option<f64>,
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct IntInput {
+        name: String,
+        count: Option<u32>,
+        ids: Option<Vec<i64>>,
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct ApprovalField {
+        approval: Option<String>,
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct ActorField {
+        actor: Option<String>,
+    }
+
+    const EX_NAME: &[Example] = &[Example {
+        title: "by name",
+        args: r#"{"name":"alice"}"#,
+        note: "",
+    }];
+    const EX_NAME_DRY: &[Example] = &[Example {
+        title: "plan",
+        args: r#"{"name":"alice","dry_run":true}"#,
+        note: "",
+    }];
+    const EX_LEAKS_SECRET: &[Example] = &[Example {
+        title: "leaks",
+        args: r#"{"name":"alice","password":"hunter2"}"#,
+        note: "",
+    }];
+
+    fn write_desc<I: DeserializeOwned + JsonSchema, O: JsonSchema>(
+        id: &'static str,
+        risk: Risk,
+        examples: &'static [Example],
+    ) -> CapabilityDescriptor {
+        CapabilityDescriptor::new::<I, O>(spec(id, risk, examples), CapabilityKind::Write)
+    }
+
+    #[test]
+    fn risk_is_high() {
+        assert!(!Risk::Read.is_high());
+        assert!(!Risk::Write.is_high());
+        assert!(Risk::Destructive.is_high());
+        assert!(Risk::Admin.is_high());
+    }
+
+    #[test]
+    fn secret_fields_are_detected() {
+        let mut r = Registry::new();
+        let d = write_desc::<PasswordInput, Out>("user.password.set", Risk::Admin, EX_NAME);
+        assert_eq!(r.register_descriptor(d), Ok(()));
+        let c = r.get("user.password.set").expect("registered");
+        let pw = c
+            .fields()
+            .iter()
+            .find(|f| f.name == "password")
+            .expect("pw");
+        assert!(pw.secret && pw.required);
+        assert_eq!(pw.flags(), ["--password-stdin", "--password-file"]);
+        assert!(!c.fields()[0].secret);
+        assert!(c.has_secret_input());
+        assert!(c.is_high_risk());
+
+        let d = write_desc::<OptionalSecretInput, Out>("a.b", Risk::Write, EX_NAME);
+        assert_eq!(r.register_descriptor(d), Ok(()));
+        let f = &r.get("a.b").expect("a.b").fields()[1];
+        assert!(f.secret && f.nullable && !f.required);
+    }
+
+    #[test]
+    fn secret_validation_errors_echo_nothing() {
+        let mut r = Registry::new();
+        let d = write_desc::<PasswordInput, Out>("user.password.set", Risk::Admin, EX_NAME);
+        assert_eq!(r.register_descriptor(d), Ok(()));
+        for bad in [
+            json!({"name": "alice", "password": 1234}),
+            json!({"name": "alice", "password": "hunter2", "hunter2x": 1}),
+            json!({"password": "hunter2"}),
+            json!("hunter2"),
+        ] {
+            let e = r
+                .prepare_input("user.password.set", bad.clone())
+                .expect_err("invalid");
+            assert_eq!(e.code, ErrorCode::Validation, "{bad}");
+            let text = serde_json::to_string(&e).unwrap_or_default();
+            assert!(!text.contains("hunter2"), "{text}");
+            assert!(!text.contains("1234"), "{text}");
+            let keys: Vec<&String> = e
+                .details
+                .as_object()
+                .map(|o| o.keys().collect())
+                .unwrap_or_default();
+            assert_eq!(keys, ["capability", "reason"], "{bad}");
+        }
+        r.prepare_input(
+            "user.password.set",
+            json!({"name": "alice", "password": "hunter2"}),
+        )
+        .expect("valid");
+    }
+
+    #[test]
+    fn secret_registration_checks() {
+        let r = Registry::new();
+        // positional secret
+        let mut sp = spec("user.password.set", Risk::Admin, EX_NAME);
+        sp.positional = &["name", "password"];
+        let d = CapabilityDescriptor::new::<PasswordInput, Out>(sp, CapabilityKind::Write);
+        assert_eq!(
+            r.check(&d).map(|_| ()),
+            Err(RegistryError::SecretPositional {
+                id: "user.password.set".into(),
+                field: "password".into()
+            })
+        );
+        // non-string secret
+        let d = write_desc::<SecretNumber, Out>("a.b", Risk::Write, EX_NAME);
+        assert!(matches!(
+            r.check(&d),
+            Err(RegistryError::InvalidSecretField { .. })
+        ));
+        // secret in output, directly and through $defs
+        let d = write_desc::<NoInput, SecretOut>("a.b", Risk::Write, EX_EMPTY);
+        assert!(matches!(
+            r.check(&d),
+            Err(RegistryError::SecretInOutput { ref pointer, .. }) if pointer.ends_with("/hash")
+        ));
+        let d = write_desc::<NoInput, NestedSecretOut>("a.b", Risk::Write, EX_EMPTY);
+        assert!(matches!(
+            r.check(&d),
+            Err(RegistryError::SecretInOutput { .. })
+        ));
+        // published examples never carry a secret value
+        let d = write_desc::<PasswordInput, Out>("a.b", Risk::Admin, EX_LEAKS_SECRET);
+        assert!(matches!(
+            r.check(&d),
+            Err(RegistryError::InvalidExample { ref reason, .. }) if reason.contains("secret")
+        ));
+    }
+
+    #[test]
+    fn high_risk_inputs_are_integer_only() {
+        let r = Registry::new();
+        for risk in [Risk::Destructive, Risk::Admin] {
+            let d = write_desc::<FloatInput, Out>("a.b", risk, EX_NAME);
+            assert_eq!(
+                r.check(&d).map(|_| ()),
+                Err(RegistryError::NumberInHighRisk {
+                    id: "a.b".into(),
+                    field: "ratio".into()
+                })
+            );
+            let d = write_desc::<IntInput, Out>("a.b", risk, EX_NAME);
+            assert!(r.check(&d).is_ok(), "{risk}");
+        }
+        // write level may keep non-integer numbers
+        let d = write_desc::<FloatInput, Out>("a.b", Risk::Write, EX_NAME);
+        assert!(r.check(&d).is_ok());
+    }
+
+    #[test]
+    fn approval_and_actor_are_reserved() {
+        let r = Registry::new();
+        for d in [
+            CapabilityDescriptor::new::<ApprovalField, Out>(
+                spec("a.b", Risk::Read, EX_EMPTY),
+                CapabilityKind::Read,
+            ),
+            CapabilityDescriptor::new::<ActorField, Out>(
+                spec("a.b", Risk::Read, EX_EMPTY),
+                CapabilityKind::Read,
+            ),
+        ] {
+            assert!(matches!(
+                r.check(&d),
+                Err(RegistryError::ReservedField { .. })
+            ));
+        }
+        let reg = registry();
+        for input in [
+            json!({"approval": "yes"}),
+            json!({"actor": {"kind": "human"}}),
+        ] {
+            let e = reg
+                .prepare_input("share.list", input)
+                .expect_err("reserved");
+            assert_eq!(reason(&e), "reserved_field");
+        }
+    }
+
+    #[test]
+    fn high_risk_transport_and_projection() {
+        let mut r = registry();
+        for (id, risk) in [
+            ("share.delete", Risk::Destructive),
+            ("group.delete", Risk::Admin),
+        ] {
+            let d = write_desc::<IntInput, Out>(id, risk, EX_NAME_DRY);
+            assert_eq!(r.register_descriptor(d), Ok(()), "{id}");
+            let c = r.get(id).expect("registered");
+            let schema = c.mcp_input_schema();
+            assert_eq!(schema["properties"]["dry_run"]["type"], json!("boolean"));
+            assert_eq!(
+                schema["properties"]["confirm_token"]["type"],
+                json!("string")
+            );
+            assert!(
+                c.input_schema()["properties"]
+                    .get("confirm_token")
+                    .is_none()
+            );
+            let (input, t) = r
+                .prepare_input(id, json!({"name": "a", "confirm_token": "nt1.p.m"}))
+                .expect("token accepted");
+            assert_eq!(input, json!({"name": "a"}));
+            assert_eq!(t.confirm_token.as_deref(), Some("nt1.p.m"));
+            let e = r
+                .prepare_input(id, json!({"name": "a", "confirm_token": null}))
+                .expect_err("null token");
+            assert_eq!(reason(&e), "type_mismatch");
+        }
+        // write level: dry_run but no confirm_token
+        let c = r.get("share.create").expect("c");
+        assert!(
+            c.mcp_input_schema()["properties"]
+                .get("confirm_token")
+                .is_none()
+        );
+        assert!(!c.is_high_risk() && !c.has_secret_input());
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct EmptyStruct {}
+
+    #[test]
+    fn high_risk_projection_without_properties() {
+        let mut r = Registry::new();
+        let d = write_desc::<EmptyStruct, Out>("system.reset", Risk::Admin, EX_EMPTY);
+        assert_eq!(r.register_descriptor(d), Ok(()));
+        let schema = r.get("system.reset").expect("reg").mcp_input_schema();
+        assert_eq!(
+            schema["properties"]["confirm_token"]["type"],
+            json!("string")
+        );
+        assert_eq!(schema["additionalProperties"], json!(false));
     }
 
     #[test]
