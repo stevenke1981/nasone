@@ -823,27 +823,11 @@ fn adr_limits_block() -> String {
         "/../../docs/design/ADR-002-batch2.md"
     ))
     .expect("ADR-002")
-    .replace(
-        "
-", "
-",
-    );
+    .replace("\r\n", "\n");
     let start = adr.find("## 1.").expect("§1");
     let body = &adr[start..];
-    let body = &body[body
-        .find(
-            "
-
-",
-        )
-        .unwrap()
-        + 2..];
-    let end = body
-        .find(
-            "
-## 2.",
-        )
-        .expect("end of §1");
+    let body = &body[body.find("\n\n").unwrap() + 2..];
+    let end = body.find("\n## 2.").expect("end of §1");
     body[..end].trim_end().to_owned()
 }
 
@@ -851,7 +835,7 @@ fn adr_limits_block() -> String {
 fn limits_constant_is_the_adr_block_byte_for_byte() {
     let block = adr_limits_block();
     assert!(block.ends_with("明載。"), "{block}");
-    let mut h = Harness::v2("limits-block");
+    let h = Harness::v2("limits-block");
     for topic in [&["help"][..], &["help", "agent"]] {
         let o = h.run(topic);
         let limits = o.json()["data"]["limits"].as_str().unwrap().to_owned();
@@ -862,11 +846,7 @@ fn limits_constant_is_the_adr_block_byte_for_byte() {
             "{}/../../skills/{skill}/SKILL.md",
             env!("CARGO_MANIFEST_DIR")
         );
-        let text = std::fs::read_to_string(path).unwrap().replace(
-            "
-", "
-",
-        );
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
         assert!(text.contains(&block), "{skill} lacks the ADR §1 block");
     }
 }
