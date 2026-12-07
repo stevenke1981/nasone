@@ -285,8 +285,14 @@ fn registry_order_and_categories() {
             ("registry.selfcheck", "registry"),
             ("audit.gap", "audit"),
             ("audit.chain", "audit"),
+            ("audit.size", "audit"),
             ("token.key", "token"),
             ("clock.regression", "clock"),
+            ("storage.disk.health", "storage"),
+            ("storage.pool.health", "storage"),
+            ("storage.volume.usage", "storage"),
+            ("share.volume", "share"),
+            ("job.unsettled", "job"),
         ]
     );
     for c in default_checks() {
@@ -303,9 +309,11 @@ fn healthy_state_is_all_ok_except_simulation() {
     let mut registry = Registry::new();
     register(&mut registry, DoctorEnv::new(tmp.path())).unwrap();
     let report = run_all(&backend, tmp.path(), None, Some(&registry));
+    // The six ADR-003 §9 rows skip on a v2 state (see doctor_v3.rs).
     assert_eq!(report.summary.ok, 11, "{report:#?}");
+    assert_eq!(report.summary.skip, 6, "{report:#?}");
     assert_eq!(report.exit_code(), 0);
-    assert_eq!(report.checks.len(), 11);
+    assert_eq!(report.checks.len(), 17);
     let platform = find(&report, "env.platform");
     assert_eq!(platform.evidence["backend"], "fake");
     assert!(platform.suggestion.is_none());
