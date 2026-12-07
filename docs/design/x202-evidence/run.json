@@ -1,0 +1,11 @@
+{
+  "write_pairs": 48,
+  "write_warmups": 4,
+  "audit_runs_per_mode": 24,
+  "audit_warmups_per_mode": 3,
+  "audit_lines": 10000,
+  "audit_bytes": 4033539,
+  "audit_sha256": "342F211CD07E3D9D02F3F9C66BF16A5FBFF423F502B3C6E0C74BEA0D354D3BDB",
+  "batch1_nas_sha256": "77409BB2B2DB0223EBEB55BF52AC8FBA6B9EBC9A5DCE4EF10ACB9A7708BD267F",
+  "batch2_nas_sha256": "0250820FFE4B54BA083B66197C3630772FB0AFA18687882EDE9DBD4DE77AB89A"
+}

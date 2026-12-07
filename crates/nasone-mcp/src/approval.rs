@@ -263,20 +263,18 @@ impl ElicitationApproval {
 
     /// The prompt shown to the human.
     pub fn message(&self, cap: &RegisteredCapability, preview: &PendingApproval) -> String {
-        const MAX_ITEMS: usize = 20;
+        // Every item of the signed summary is shown (X2-02-01): the human
+        // approves exactly what the token covers. The token's 8 KiB limit
+        // (ADR-002 §4.2) bounds the list, so no truncation is needed.
         let list = |items: &[nasone_core::envelope::ResourceRef]| -> String {
             if items.is_empty() {
                 return "none".to_owned();
             }
-            let mut out: Vec<String> = items
+            items
                 .iter()
-                .take(MAX_ITEMS)
                 .map(|r| format!("{} {}", r.kind, r.id))
-                .collect();
-            if items.len() > MAX_ITEMS {
-                out.push(format!("… and {} more", items.len() - MAX_ITEMS));
-            }
-            out.join(", ")
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         let data_loss = serde_json::to_value(preview.summary.data_loss)
             .ok()

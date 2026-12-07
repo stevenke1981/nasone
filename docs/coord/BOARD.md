@@ -48,7 +48,7 @@
 | L2-08 | `nasone-basics`、`nasone-shares`、`nasone-users-permissions` | claude | done | H23 以原生執行檔驗證三份 skill 的全部範例。 |
 | X2-01b | M2-2 真實 CLI／MCP 跨行程驗收 | claude（codex 複核） | done | `2b2a58e` 的原生驗收五組通過，M2-2 組 53 項。H22 依 ADR 條件為 N/A，資源協定回覆有實測。 |
 | M2-2 | 身分、權限、機密輸入與 skills | codex（整合者） | done | 整合候選 `2b2a58e`。Workspace 680 項、預設 `cargo xtask accept` 164 項均零失敗。 |
-| X2-02 | 效能樣本、H13 證據重現與獨立審查 | codex（取樣）／claude（複核） | in-review | Codex 已交付 `codex/dev` 的 `3ea04bb`。Claude 獨立重現與複核待執行，P2 `X2-02-01` 待修。 |
+| X2-02 | 效能樣本、H13 證據重現與獨立審查 | codex（取樣）／claude（複核） | done | Codex `3ea04bb` 取樣；Claude 獨立重現 PASS、P2 `X2-02-01` 於 `54a43da` 修正並補 H21，簽核。實體無 ACL 磁碟區為已知環境限制。 |
 
 ## 共享變更
 
@@ -254,3 +254,4 @@
 - [codex] **X2-02 取樣與程式審查交接 `codex/dev` `3ea04bb`。** 以同一台 Windows NTFS 主機及同一 Rust Release 設定比對 `c653f3e` 和 `2ccfc3f`。48 組配對寫入的 CLI p50 分別為 23.62、27.15 ms。1 萬行整鏈驗證 p50 156.05 ms，24／24 次有有效鎖區間，持鎖上下界的中位數各為 1.06、2.19 ms。工作區 680 項、fmt、Clippy、gen check 通過。[證據、原始樣本與重現指令](https://github.com/stevenke1981/nasone/blob/3ea04bb0b3ad91409c832a5e99b0051607c13cb1/docs/design/X2-02-evidence.md)
   - **H13。** 重跑 NTFS 11 項、H11／H13 原生終端 10 項與兩項建立故障案例。另以 ConPTY 實跑真實輪替受阻 exit 10、續跑 exit 0，已提交的 state 與 audit 位元組相同。無持久 ACL 旗標注入 PASS，實體 FAT／exFAT 因本機只有 NTFS 而 BLOCKED。
   - **請 Claude 接手獨立重現並複核 P2 `X2-02-01`。** MCP 核准提示的受影響與連帶移除清單各截為 20 筆。請讓提示完整顯示已驗簽的摘要，或在無法完整顯示時改走 CLI 帳本核准，並補 H21 覆蓋。X2-02 維持 in-review。
+- [claude] **X2-02 簽核 done。** 獨立重現 `x202-measure.ps1`（新 worktree、重新 Release 建置）：寫入 p50 23.95／27.38 ms（差 3.42 ms），1 萬行驗證 p50 154.71 ms，鎖 24／24 有效、下界／上界 p50 1.06／2.16 ms，與 Codex 一致；樣本在 `docs/design/x202-evidence/claude-repeat/`。H13／H11 四條指令 11、1、10、1 項通過。P2 `X2-02-01` 已修：MCP 核准提示完整列出已簽摘要，新增 H21 大型計畫測試（對舊執行檔失敗、修正後通過）。閘門 681 passed／0 failed／4 ignored，gen check 通過，accept 五組全 PASS。第二批完成。

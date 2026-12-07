@@ -1,0 +1,27 @@
+{
+  "task_id": "X2-02",
+  "head_sha": "2ccfc3f0e048cb8605694e87bcb2b8671d1406f5",
+  "reviewer_role": "independent_reviewer",
+  "result": "FAIL",
+  "runtime_review": "NOT_RUN",
+  "findings": [
+    {
+      "id": "X2-02-01",
+      "severity": "P2",
+      "status": "fixed",
+      "path": "crates/nasone-mcp/src/approval.rs",
+      "line": 266,
+      "contract": "ADR-002 §4.2, §4.5(c), H21",
+      "condition": "An authenticated summary contains more than 20 affected or removed items.",
+      "impact": "The human can accept the operation without seeing each affected or removed resource in the confirmation.",
+      "correction": "Show the signed summary in full, or use the approval ledger when the summary cannot be fully displayed. Cover the last item with a normal H21 confirmation test.",
+      "fixed_in": "claude/dev 54a43da",
+      "verification": "crates/nasone-cli/tests/h_elicit.rs h21_a_large_plan_shows_every_affected_and_removed_item_in_the_prompt: 25 cascaded removals, each listed, failed against the old nas-mcp and passes with the fix."
+    }
+  ],
+  "claude_review": {
+    "runtime_review": "RUN",
+    "result": "PASS",
+    "reproduction": "docs/design/x202-evidence/claude-repeat"
+  }
+}
