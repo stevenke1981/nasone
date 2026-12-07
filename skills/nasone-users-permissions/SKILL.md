@@ -167,7 +167,7 @@ Delete is destructive or admin, so it always takes the three steps. Example: use
    ```
 
    ```json
-   {"ok":true,"capability":"user.delete","data":{"name":"alice","uid":4},"meta":{"revision":18,...}}
+   {"ok":true,"capability":"user.delete","data":{"name":"alice","uid":4},...}
    ```
 
    Afterwards `user get alice` returns `E_NOT_FOUND` (exit 3), `group get editors` shows `members: []`, and `share permission get media` shows `permissions: []`.
@@ -210,7 +210,9 @@ steps[0] = "Set user alice on media from none to rw."
 
 Then approve and redeem with the same arguments and `--confirm-token <token>`. The redeem returns `data: {"access":"rw","name":"media","principal":"alice","principal_kind":"user","principal_uid":4,"share_uid":6}`.
 
-**No-change plans still need approval.** Setting a principal to the access it already has produces a plan with `affected: []` and `steps: []`, and it still issues `plan.confirmation`. Check first with `share permission get` and skip the call when the entry already matches. If you do run it, the person still has to approve; the approval prompt names the capability id (`share.permission.set`) and shows `removes (none)`. Redeeming it after approval returns `ok: true` and writes nothing except the approval line (the revision goes up by one, for the approval only).
+**No-change plans still need approval.** Setting a principal to the access it already has produces a plan with `affected: []` and `steps: []`, and it still issues `plan.confirmation`. Check first with `share permission get` and skip the call when the entry already matches. If you do run it, the person still has to approve; the approval prompt names the capability id (`share.permission.set`) and shows `removes (none)`.
+
+A confirmed no-change redeem is still a commit. It returns `ok: true`, changes no entry, and raises `meta.revision` by one (the approval raised it by one before that); the audit trail gets one `commit` line. It **spends the token**: a second use of the same token is refused with `E_PLAN_INVALID` (exit 6, `details.reason = "replayed"`) and commits nothing. The same holds for every admin capability, for example adding a user who is already a member.
 
 Removing an entry is `--access none`:
 
@@ -226,15 +228,51 @@ Idempotency: setting the same access again is a no-change plan (above). `share.p
 
 ## Group membership
 
-<!-- TODO(L2-08): once the CLI `nas group member add/remove` crash (exit 101) is fixed on claude/m22-fixes, document the CLI commands here and in "Known defects", and drop the MCP-only wording. -->
+`group.member.add` and `group.member.remove` take the group and then the user, both as positional arguments, one user per call. They are admin, with the same plan, approve, redeem flow. Example: add `alice` (uid 4) to `editors` (uid 5).
 
-Membership changes are admin, with the same plan, approve, redeem flow. Use the MCP tools `nas_group_member_add` and `nas_group_member_remove` with arguments `{"group":"editors","user":"alice"}` (see "Known defects" for why the CLI form is not usable in this build).
+```sh
+nas group member add editors alice --dry-run --json
+```
+
+```text
+plan.affected = [{"id":"editors/alice","kind":"membership"}]   data_loss = "none"   reversible = true
+steps[0] = "Add alice to editors. This can change their access."
+```
+
+After the person approves, redeem with the same arguments and the token:
+
+```sh
+nas group member add editors alice --confirm-token <token> --json
+```
+
+```json
+{"ok":true,"capability":"group.member.add","data":{"group_uid":5,"present":true,"user_uid":4},...}
+```
+
+`group get editors` now shows `members: [4]`. A replay of the token gives `E_PLAN_INVALID` (`replayed`). Adding a user who is already a member is a no-change plan (`affected: []`) that still needs approval and still spends its token (see "No-change plans" above).
+
+Removing works the same way:
+
+```sh
+nas group member remove editors alice --dry-run --json
+nas group member remove editors alice --confirm-token <token> --json
+```
+
+```text
+steps[0] = "Remove alice from editors. Leaving a group with a deny entry can grant access."
+```
+
+```json
+{"ok":true,"capability":"group.member.remove","data":{"group_uid":5,"present":false,"user_uid":4},...}
+```
+
+An unknown user or group is `E_NOT_FOUND` (exit 3, for example ``User ghost does not exist.``); leaving out the user is `E_VALIDATION` (exit 2, `reason: missing_field`, `field: "user"`).
+
+Over MCP the same capabilities are the tools `nas_group_member_add` and `nas_group_member_remove`, with arguments `group` and `user`:
 
 ```json
 {"name":"nas_group_member_add","arguments":{"group":"editors","user":"alice","dry_run":true}}
 ```
-
-Real dry-run: `plan.affected = [{"id":"editors/alice","kind":"membership"}]`, `data_loss = "none"`. After approval, redeeming gives `data: {"group_uid":5,"present":true,"user_uid":4}`; a replay gives `E_PLAN_INVALID` (`replayed`). Adding a user who is already a member is a no-change plan (`affected: []`) that still needs approval. Removing gives `data: {"group_uid":5,"present":false,"user_uid":4}`.
 
 A user's effective access changes as soon as membership changes; check `share permission effective` after each change.
 
@@ -254,7 +292,7 @@ A user's effective access changes as soon as membership changes; check `share pe
   nas user get alice --json
   ```
 
-  `password_set: true` and a `password_changed_at` timestamp. Nothing else about the password is visible or stored in plaintext: the state and audit files hold no password.
+  `password_set: true` and `password_changed_at` set to the time of the change (Unix seconds). Nothing else about the password is visible or stored in plaintext: the state and audit files hold no password.
 
 What the person runs (verified with a dummy value on a mock state; the value is an input from a file or stdin, never an argument):
 
@@ -266,6 +304,7 @@ nas user password set alice --password-stdin --confirm-token <token> --json < <s
 Notes on the secret flags:
 
 - The flags take no value: `--password-stdin` reads the secret from stdin, `--password-file <path>` reads it from a file. Omitting both gives `E_VALIDATION` (`reason: missing_field`); a `--password <value>` flag does not exist (`E_VALIDATION`, `reason: unknown_field`); `--input` combined with field flags gives `input_with_flags`.
+- A whole-document `--input @file` or `--input -` that repeats a key (for example `password` twice) is refused with `E_VALIDATION` (`reason: duplicate_key`); give each field once. Inline `--input '<json>'` with a password is refused anyway (`secret_inline_input`).
 - Errors for this capability never echo the input: `details` carries only the capability, a `reason` and, for flag mistakes, the flag name (for example `field: "--password"`, never a value).
 - Without `--dry-run` and without a token the command issues nothing and returns `token_missing` (exit 6). With a token that the person has not approved yet it returns `approval_pending` (exit 6).
 
@@ -274,12 +313,13 @@ Notes on the secret flags:
 Start the server with a ceiling that includes what you need:
 
 ```sh
-nas-mcp --state-dir ./nas-state --max-risk read     # user.list/get, group.list/get, share.permission.get/effective
-nas-mcp --state-dir ./nas-state --max-risk write    # also user.create, group.create (default)
-nas-mcp --state-dir ./nas-state --max-risk admin    # also delete, membership and permission set; a person decides this
+nas-mcp --state-dir ./nas-state --max-risk read          # 11 tools: user.list/get, group.list/get, share.permission.get/effective and the basics read tools
+nas-mcp --state-dir ./nas-state --max-risk write         # 15 tools: also user.create, group.create (default)
+nas-mcp --state-dir ./nas-state --max-risk destructive   # 17 tools: also user.delete; a person decides this
+nas-mcp --state-dir ./nas-state --max-risk admin         # 21 tools: also group.delete, group.member.add/remove, share.permission.set; a person decides this
 ```
 
-At the default ceiling (`write`) the server lists 15 tools and no admin or destructive tool. The ceiling is per process; the profile in `config.toml` must allow the risk as well.
+At the default ceiling (`write`) the server lists 15 tools and no admin or destructive tool. `nas_user_password_set` is not listed at any ceiling. The ceiling is per process; the profile in `config.toml` must allow the risk as well.
 
 High-risk tools (`nas_user_delete`, `nas_group_delete`, `nas_group_member_add`, `nas_group_member_remove`, `nas_share_permission_set`) take `dry_run` and `confirm_token`, and are annotated `destructiveHint: true`. Argument names: `name`; for membership `group` and `user`; for permissions `name`, `access`, `principal`, `principal_kind`; for effective access `name` and `user`. The envelope is in `structuredContent`, and `isError` is set on a failed call.
 
@@ -297,17 +337,11 @@ High-risk tools (`nas_user_delete`, `nas_group_delete`, `nas_group_member_add`, 
 | `E_PRECONDITION` | 7 | Built-in user or group cannot be deleted. |
 | `E_STATE_VERSION` | 8 | State is still v1: run `nas migrate` (see `nasone-basics`). |
 
-For a stale plan, the reason is explicit. Example from a real run: a dry-run of `user delete bob` was followed by an MCP membership add of `bob` to `staff`; the old token then gave:
+For a stale plan, the reason is explicit. Example from a real run: a dry-run of `user delete bob` was followed by a membership add of `bob` to `staff`; the old token, approved after that, then gave:
 
 ```text
 exit 6   E_PLAN_STALE   details.reason = "state_changed"
 ```
-
-## Known defects in this build
-
-- **`nas group member add` and `nas group member remove` abort on the CLI** in debug builds: clap's debug assertion fails on the two positional arguments (`Positional argument [USER]... must have required(true)...`), exit 101, before anything runs. Use the MCP tools for membership. Behaviour of a release build was not verified.
-- **The generated usage line shows `--password-stdin <string>`.** The flag takes no value. Ignore the placeholder; see "Passwords".
-- **A no-change redeem does not spend its token.** After approval, a no-change plan (`affected: []`) redeems with `ok: true` and can be redeemed again with the same token, because no nonce is recorded and no commit line is written. Do not rely on the token being single-use for no-change plans; only use one for the change it was issued for.
 
 ## Command reference
 

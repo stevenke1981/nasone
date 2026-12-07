@@ -198,10 +198,22 @@ nas audit verify --json
 `nas-mcp` serves the same capabilities over stdio. Create state first with `nas init`, then start it with a state dir and a risk ceiling:
 
 ```sh
-nas-mcp --state-dir ./nas-state --max-risk read     # read-only tools
-nas-mcp --state-dir ./nas-state --max-risk write    # also share.create, share.update (default)
-nas-mcp --state-dir ./nas-state --max-risk destructive   # also share.delete; a person decides this
+nas-mcp --state-dir ./nas-state --max-risk read          # 11 read-only tools
+nas-mcp --state-dir ./nas-state --max-risk write         # 15 tools (default)
+nas-mcp --state-dir ./nas-state --max-risk destructive   # 17 tools; a person decides this
+nas-mcp --state-dir ./nas-state --max-risk admin         # 21 tools; a person decides this
 ```
+
+Each ceiling lists the tools of every lower one plus:
+
+| Ceiling | Tools | Adds |
+|---|---|---|
+| `read` | 11 | `system.info`, `share.list`, `share.get`, `user.list`, `user.get`, `group.list`, `group.get`, `share.permission.get`, `share.permission.effective`, `audit.verify`, `doctor.run` |
+| `write` | 15 | `share.create`, `share.update`, `user.create`, `group.create` |
+| `destructive` | 17 | `share.delete`, `user.delete` |
+| `admin` | 21 | `group.delete`, `group.member.add`, `group.member.remove`, `share.permission.set` |
+
+The tool name is the capability id with `nas_` in front and `_` for `.` (`share.permission.set` is `nas_share_permission_set`). `user.password.set` is not an MCP tool at any ceiling: it takes a secret, so it is CLI only (see `nasone-users-permissions`). `nas init`, `nas migrate`, `nas approve`, `nas audit repair` and `nas audit reanchor` have no MCP tool either.
 
 The ceiling is per process; the profile in `config.toml` also has to allow the risk. Tools above the ceiling are not listed, and calling one anyway returns `E_PERMISSION_DENIED`. Start with `read` unless writes are needed. Write tools accept `"dry_run": true` in their arguments; destructive and admin tools need `dry_run` to get the token and then `confirm_token` to redeem, with the human approval in between. `--approval` defaults to `ledger`; `elicitation` needs `--max-risk destructive` or `admin`.
 

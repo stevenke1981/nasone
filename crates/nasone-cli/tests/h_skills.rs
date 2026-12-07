@@ -12,9 +12,7 @@
 //! has an example (command line or config fence) the scenario never ran, so a
 //! new or changed example breaks the gate until it is covered.
 //!
-//! The third skill, `nasone-users-permissions` (L2-08, being written in
-//! parallel), is PENDING: see `users_permissions` and the ignored test. Adding
-//! it is the one table line marked below plus the scenario body.
+//! Adding a skill is one line in [`SKILLS`] plus its scenario function.
 
 mod acc;
 
@@ -35,13 +33,8 @@ type Scenario = fn(&mut Doc);
 const SKILLS: &[(&str, Scenario)] = &[
     ("nasone-basics", basics),
     ("nasone-shares", shares),
-    // PENDING (L2-08): `skills/nasone-users-permissions/SKILL.md` is being
-    // written in the l208b worktree. When it lands, fill `users_permissions`
-    // below and delete the `#[ignore]` on its test; this line stays.
     ("nasone-users-permissions", users_permissions),
 ];
-
-const PENDING_SKILL: &str = "nasone-users-permissions";
 
 fn skills_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -62,6 +55,8 @@ struct Fence {
 
 struct Doc {
     skill: &'static str,
+    /// The whole SKILL.md, for claims that sit in prose or tables.
+    text: String,
     fences: Vec<Fence>,
     /// (command line, taken)
     lines: Vec<(String, bool)>,
@@ -159,6 +154,7 @@ impl Doc {
         assert!(cur.is_none(), "{skill}: unterminated code fence");
         Doc {
             skill,
+            text: text.replace("\r\n", "\n"),
             fences,
             lines,
         }
@@ -232,7 +228,26 @@ impl Line {
         self.run_with(state, Some(tok))
     }
 
+    /// A line that ends in `< <file>`: the redirection is dropped and
+    /// `stdin` is what the file would hold.
+    fn run_stdin(&self, state: &Path, tok: Option<&str>, stdin: &[u8]) -> Run {
+        let n = self.argv.len();
+        assert!(
+            n > 2 && self.argv[n - 2] == "<",
+            "no `< file` redirection in {:?}",
+            self.argv
+        );
+        Line {
+            argv: self.argv[..n - 2].to_vec(),
+        }
+        .exec(state, tok, Some(stdin))
+    }
+
     fn run_with(&self, state: &Path, tok: Option<&str>) -> Run {
+        self.exec(state, tok, None)
+    }
+
+    fn exec(&self, state: &Path, tok: Option<&str>, stdin: Option<&[u8]>) -> Run {
         assert_eq!(self.argv[0], "nas", "{:?}", self.argv);
         let args: Vec<String> = self.argv[1..]
             .iter()
@@ -246,7 +261,7 @@ impl Line {
             "unreplaced placeholder in {args:?}"
         );
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        nas_io(state, &args, &[], None)
+        nas_io(state, &args, &[], stdin)
     }
 
     /// `nas-mcp ...` with the documented args, the state dir swapped in.
@@ -574,6 +589,83 @@ fn basics_mcp(doc: &mut Doc) {
     let read = doc.take("nas-mcp --state-dir ./nas-state --max-risk read");
     let write = doc.take("nas-mcp --state-dir ./nas-state --max-risk write");
     let destructive = doc.take("nas-mcp --state-dir ./nas-state --max-risk destructive");
+    let admin = doc.take("nas-mcp --state-dir ./nas-state --max-risk admin");
+
+    // The per-ceiling table: counts and the tools each ceiling adds.
+    let mut lower: Vec<String> = Vec::new();
+    for (line, ceiling, count, adds) in [
+        (
+            &read,
+            "read",
+            11,
+            &[
+                "system.info",
+                "share.list",
+                "share.get",
+                "user.list",
+                "user.get",
+                "group.list",
+                "group.get",
+                "share.permission.get",
+                "share.permission.effective",
+                "audit.verify",
+                "doctor.run",
+            ][..],
+        ),
+        (
+            &write,
+            "write",
+            15,
+            &[
+                "share.create",
+                "share.update",
+                "user.create",
+                "group.create",
+            ],
+        ),
+        (
+            &destructive,
+            "destructive",
+            17,
+            &["share.delete", "user.delete"],
+        ),
+        (
+            &admin,
+            "admin",
+            21,
+            &[
+                "group.delete",
+                "group.member.add",
+                "group.member.remove",
+                "share.permission.set",
+            ],
+        ),
+    ] {
+        let mut p = line.spawn_mcp(&st);
+        let names = names_of(&tool_list(&mut p));
+        acc::mcp_finish(p);
+        assert_eq!(names.len(), count, "{ceiling}: {names:?}");
+        let mut want: Vec<String> = lower
+            .iter()
+            .cloned()
+            .chain(adds.iter().map(|c| format!("nas_{}", c.replace('.', "_"))))
+            .collect();
+        want.sort();
+        assert_eq!(names, want, "{ceiling}");
+        assert!(
+            !names.contains(&"nas_user_password_set".to_owned()),
+            "{ceiling}: a secret capability is listed"
+        );
+        let row = format!(
+            "| `{ceiling}` | {count} | {} |",
+            adds.iter()
+                .map(|c| format!("`{c}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        assert!(doc.text.contains(&row), "the skill lacks the row {row}");
+        lower = names;
+    }
 
     let mut p = read.spawn_mcp(&st);
     let tools = tool_list(&mut p);
@@ -907,19 +999,620 @@ fn shares_mcp(doc: &mut Doc) {
 }
 
 // ---------------------------------------------------------------------------
-// nasone-users-permissions: PENDING (L2-08, being written in l208b)
+// nasone-users-permissions
 // ---------------------------------------------------------------------------
 
-/// PENDING. Replace this body with the scenario for
-/// `skills/nasone-users-permissions/SKILL.md` once it exists: `doc.take(..)`
-/// each example line, run it, assert what the skill says (see `shares_delete`
-/// above for the pattern, and `acc::ident` for user / group / permission
-/// helpers; H19 in `h_access.rs` already exercises every capability the skill
-/// covers).
-fn users_permissions(_doc: &mut Doc) {
-    panic!(
-        "PENDING: nasone-users-permissions has no scenario yet; write it with the skill (L2-08)"
+fn users_permissions(doc: &mut Doc) {
+    up_default_profile(doc);
+    up_walkthrough(doc);
+    up_passwords(doc);
+    up_mcp(doc);
+}
+
+/// `plan.steps[i].description`.
+fn step(r: &Run, i: usize) -> &str {
+    r.env["plan"]["steps"][i]["description"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no plan.steps[{i}]: {}", r.env))
+}
+
+fn last_kind(root: &Root) -> String {
+    root.kinds().pop().expect("an audit line")
+}
+
+/// "Against [the default profile], admin and destructive dry-runs are refused
+/// before any token exists".
+fn up_default_profile(doc: &mut Doc) {
+    let root = Root::new("h23up-def");
+    root.init();
+    let st = root.state();
+    assert!(!st.join("config.toml").exists());
+    let before = root.files();
+    for line in [
+        "nas share permission set media --access rw --principal alice --principal-kind user --dry-run --json",
+        "nas user delete alice --dry-run --json",
+    ] {
+        let r = doc.take(line).run(&st);
+        assert_eq!(
+            (r.code, r.err_code()),
+            (5, "E_PERMISSION_DENIED"),
+            "{line}: {}",
+            r.env
+        );
+        assert_eq!(r.env["error"]["details"]["rule"], json!("profile.max_risk"));
+        assert_eq!(r.env["plan"], Value::Null, "{}", r.env);
+    }
+    assert!(root.files() == before, "a refused dry-run wrote");
+}
+
+/// Read, create, permissions, membership, effective access, delete, on one
+/// admin mock root in the order the skill's numbers (uids, revisions) assume.
+#[allow(clippy::too_many_lines)]
+fn up_walkthrough(doc: &mut Doc) {
+    let root = Root::v2("h23up", &[]);
+    let st = root.state();
+    let set_args = |share: &str, kind: &str, who: &str, access: &str| -> Vec<String> {
+        [
+            "share",
+            "permission",
+            "set",
+            share,
+            "--access",
+            access,
+            "--principal",
+            who,
+            "--principal-kind",
+            kind,
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    };
+    let redeem_set = |args: &[String], tok: &str| -> Run {
+        let mut a: Vec<&str> = args.iter().map(String::as_str).collect();
+        a.extend_from_slice(&["--confirm-token", tok, "--json"]);
+        sh(&st, &a)
+    };
+    let effective = || -> Value {
+        get_data(
+            &st,
+            &[
+                "share",
+                "permission",
+                "effective",
+                "media",
+                "--user",
+                "alice",
+            ],
+        )
+    };
+
+    // "Real outputs on a seeded state": one fence, one output per line.
+    let reads: Vec<Value> = doc
+        .fence("json", r#""capability":"user.list""#)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_str(&l.replace(",...}", "}")).expect("read example"))
+        .collect();
+    assert_eq!(reads.len(), 3, "{reads:?}");
+
+    // Read.
+    let r = doc.take("nas user list --json").run(&st);
+    assert_example(&reads[0], &r, "user list");
+    assert_eq!(revision(&r), 0, "{}", r.env);
+    let r = doc.take("nas user get admin --json").run(&st);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(r.env["data"]["uid"], json!(1), "{}", r.env);
+    let r = doc.take("nas group list --json").run(&st);
+    assert_example(&reads[1], &r, "group list");
+    let r = doc.take("nas group get administrators --json").run(&st);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(r.env["data"]["uid"], json!(2), "{}", r.env);
+    // Unknown names.
+    for (args, msg) in [
+        (&["user", "get", "ghost"][..], "User ghost does not exist."),
+        (
+            &["group", "get", "nosuch"][..],
+            "Group nosuch does not exist.",
+        ),
+        (
+            &["share", "permission", "get", "nosuch"][..],
+            "Share `nosuch` does not exist.",
+        ),
+    ] {
+        let r = sh(&st, args);
+        assert_eq!((r.code, r.err_code()), (3, "E_NOT_FOUND"), "{}", r.env);
+        assert_eq!(r.env["error"]["message"], json!(msg), "{}", r.env);
+    }
+
+    // Create users and groups (the table).
+    let r = doc
+        .take("nas user create alice --description Alice --dry-run --json")
+        .run(&st);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(r.env["dry_run"], json!(true));
+    assert_eq!(
+        r.env["plan"]["affected"],
+        json!([{"id": "alice", "kind": "user"}])
     );
+    assert_eq!(r.env["plan"]["data_loss"], json!("none"));
+    assert_eq!(r.env["plan"]["confirmation"], Value::Null);
+    let r = doc
+        .take("nas user create alice --description Alice --json")
+        .run(&st);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(r.env["data"]["uid"], json!(4), "{}", r.env);
+    assert_eq!(r.env["data"]["password_set"], json!(false), "{}", r.env);
+    assert_eq!(revision(&r), 1, "meta.revision goes from 0 to 1");
+    let r = doc.take("nas user create alice --json").run(&st);
+    assert_eq!((r.code, r.err_code()), (4, "E_ALREADY_EXISTS"), "{}", r.env);
+    let r = doc.take("nas user create CON --dry-run --json").run(&st);
+    assert_eq!((r.code, r.err_code()), (2, "E_VALIDATION"), "{}", r.env);
+    assert_eq!(r.reason(), "invalid_value", "{}", r.env);
+    let r = doc
+        .take("nas group create editors --description Editors --json")
+        .run(&st);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(r.env["data"]["uid"], json!(5), "{}", r.env);
+    assert_eq!(r.env["data"]["members"], json!([]), "{}", r.env);
+    share_create(&st, "media");
+    let r = doc.take("nas share permission get media --json").run(&st);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(r.env["data"]["permissions"], json!([]), "{}", r.env);
+    assert_eq!(r.env["data"]["share_uid"], json!(6), "{}", r.env);
+    let r = doc
+        .take("nas share permission effective media --user alice --json")
+        .run(&st);
+    assert_example(&reads[2], &r, "effective access");
+
+    // Share permissions: set.
+    let r = doc
+        .take("nas share permission set media --access rw --principal alice --principal-kind user --dry-run --json")
+        .run(&st);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(
+        r.env["plan"]["affected"],
+        json!([{"id": "media/user/alice", "kind": "permission"}])
+    );
+    assert_eq!(r.env["plan"]["data_loss"], json!("none"));
+    assert_eq!(step(&r, 0), "Set user alice on media from none to rw.");
+    let tok = r.token();
+    approve_ok(&st, &tok);
+    let r = redeem_set(&set_args("media", "user", "alice", "rw"), &tok);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(
+        r.env["data"],
+        json!({"access": "rw", "name": "media", "principal": "alice",
+               "principal_kind": "user", "principal_uid": 4, "share_uid": 6}),
+        "{}",
+        r.env
+    );
+
+    // "No-change plans still need approval", and a confirmed no-change
+    // redeem commits, raises the revision and spends the token.
+    let entries = get_data(&st, &["share", "permission", "get", "media"]);
+    let same = perm("media", "user", "alice", "rw");
+    let d = same.dry(&st);
+    assert_eq!(d.code, 0, "{}", d.env);
+    assert_eq!(d.env["plan"]["affected"], json!([]), "{}", d.env);
+    assert_eq!(d.env["plan"]["steps"], json!([]), "{}", d.env);
+    assert!(d.env["plan"]["confirmation"].is_object(), "{}", d.env);
+    let rev = root.revision();
+    let tok = d.token();
+    approve_ok(&st, &tok);
+    assert_eq!(root.revision(), rev + 1, "the approval raises the revision");
+    let lines = root.audit_lines().len();
+    let r = same.redeem(&st, &tok);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(revision(&r), rev + 2, "and the no-change redeem once more");
+    assert_eq!(root.audit_lines().len(), lines + 1);
+    assert_eq!(last_kind(&root), "commit");
+    assert_eq!(
+        get_data(&st, &["share", "permission", "get", "media"]),
+        entries
+    );
+    let again = same.redeem(&st, &tok);
+    again.assert_refused("E_PLAN_INVALID", "replayed");
+    assert_eq!(again.code, 6);
+    assert_eq!(root.revision(), rev + 2, "a replay commits nothing");
+
+    // Group membership over the CLI.
+    let add_dry = doc.take("nas group member add editors alice --dry-run --json");
+    let add = doc.take("nas group member add editors alice --confirm-token <token> --json");
+    let add_ok = doc.json_example(r#""capability":"group.member.add""#);
+    let r = add_dry.run(&st);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(
+        r.env["plan"]["affected"],
+        json!([{"id": "editors/alice", "kind": "membership"}])
+    );
+    assert_eq!(r.env["plan"]["data_loss"], json!("none"));
+    assert_eq!(r.env["plan"]["reversible"], json!(true));
+    assert_eq!(
+        step(&r, 0),
+        "Add alice to editors. This can change their access."
+    );
+    let tok = r.token();
+    approve_ok(&st, &tok);
+    let r = add.with_token(&st, &tok);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_example(&add_ok, &r, "group member add");
+    assert_eq!(group_members(&st, "editors"), vec![4]);
+    add.with_token(&st, &tok)
+        .assert_refused("E_PLAN_INVALID", "replayed");
+    // Already a member: a no-change plan that still needs approval and
+    // still spends its token.
+    let d = add_dry.run(&st);
+    assert_eq!(d.env["plan"]["affected"], json!([]), "{}", d.env);
+    let tok = d.token();
+    let rev = root.revision();
+    approve_ok(&st, &tok);
+    let r = add.with_token(&st, &tok);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(revision(&r), rev + 2, "{}", r.env);
+    add.with_token(&st, &tok)
+        .assert_refused("E_PLAN_INVALID", "replayed");
+    // Errors.
+    let r = sh(
+        &st,
+        &["group", "member", "add", "editors", "ghost", "--dry-run"],
+    );
+    assert_eq!((r.code, r.err_code()), (3, "E_NOT_FOUND"), "{}", r.env);
+    assert_eq!(
+        r.env["error"]["message"],
+        json!("User ghost does not exist.")
+    );
+    let r = sh(&st, &["group", "member", "add", "editors", "--dry-run"]);
+    assert_eq!((r.code, r.err_code()), (2, "E_VALIDATION"), "{}", r.env);
+    assert_eq!(r.reason(), "missing_field", "{}", r.env);
+    assert_eq!(
+        r.env["error"]["details"]["field"],
+        json!("user"),
+        "{}",
+        r.env
+    );
+
+    // Effective access: the four rows of the skill's table.
+    let e = effective();
+    assert_eq!(
+        (&e["access"], &e["reason"]),
+        (&json!("rw"), &json!("matching_rw")),
+        "{e}"
+    );
+    assert_eq!(e["basis"].as_array().map(Vec::len), Some(1), "{e}");
+    perm_set(&st, "media", "group", "editors", "rw");
+    let e = effective();
+    assert_eq!(
+        (&e["access"], &e["reason"]),
+        (&json!("rw"), &json!("matching_rw")),
+        "{e}"
+    );
+    assert_eq!(e["basis"].as_array().map(Vec::len), Some(2), "{e}");
+    perm_set(&st, "media", "group", "editors", "deny");
+    let e = effective();
+    assert_eq!(
+        (&e["access"], &e["reason"]),
+        (&json!("none"), &json!("matching_deny")),
+        "{e}"
+    );
+    assert_eq!(e["basis"].as_array().map(Vec::len), Some(2), "{e}");
+    // Removing an entry is `--access none` (here the group's deny).
+    let r = doc
+        .take("nas share permission set media --access none --principal editors --principal-kind group --dry-run --json")
+        .run(&st);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(
+        step(&r, 0),
+        "Remove the deny permission for group editors on media. Removing this deny entry can grant access."
+    );
+    let tok = r.token();
+    approve_ok(&st, &tok);
+    let r = redeem_set(&set_args("media", "group", "editors", "none"), &tok);
+    assert_eq!(r.code, 0, "{}", r.env);
+    let e = effective();
+    assert_eq!(
+        (&e["access"], &e["reason"]),
+        (&json!("rw"), &json!("matching_rw")),
+        "{e}"
+    );
+    assert_eq!(e["basis"].as_array().map(Vec::len), Some(1), "{e}");
+
+    // Membership: remove, over the CLI.
+    let rm_dry = doc.take("nas group member remove editors alice --dry-run --json");
+    let rm = doc.take("nas group member remove editors alice --confirm-token <token> --json");
+    let rm_ok = doc.json_example(r#""capability":"group.member.remove""#);
+    let r = rm_dry.run(&st);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(
+        r.env["plan"]["affected"],
+        json!([{"id": "editors/alice", "kind": "membership"}])
+    );
+    assert_eq!(
+        step(&r, 0),
+        "Remove alice from editors. Leaving a group with a deny entry can grant access."
+    );
+    let tok = r.token();
+    approve_ok(&st, &tok);
+    let r = rm.with_token(&st, &tok);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_example(&rm_ok, &r, "group member remove");
+    assert_eq!(group_members(&st, "editors"), Vec::<u64>::new());
+    // Back in, for the delete example ("a member of editors").
+    cmd(&["group", "member", "add", "editors", "alice"]).flow_ok(&st);
+
+    // Delete a user: plan, approve, redeem.
+    let del_dry = doc.take("nas user delete alice --dry-run --json");
+    let del_pending = doc.take("nas user delete alice --confirm-token <token> --json");
+    let del = doc.take("nas user delete alice --confirm-token <token> --json");
+    let want_plan = doc.json_example(r#""capability":"user.delete","dry_run":true"#);
+    let want_ok = doc.json_example(r#""capability":"user.delete","data""#);
+    let r = del_dry.run(&st);
+    assert_eq!(r.code, 0, "{}", r.env);
+    let (got, want) = (&r.env["plan"], &want_plan["plan"]);
+    for k in ["affected", "data_loss", "reversible"] {
+        assert_eq!(got[k], want[k], "plan.{k}: {got}");
+    }
+    let actions = |steps: &Value| -> Vec<Value> {
+        steps
+            .as_array()
+            .expect("steps")
+            .iter()
+            .map(|s| s["action"].clone())
+            .collect()
+    };
+    assert_eq!(actions(&got["steps"]), actions(&want["steps"]), "{got}");
+    let tok = r.token();
+    assert_eq!(
+        got["confirmation"]["approve_command"],
+        json!(format!("nas approve {tok}"))
+    );
+    assert!(got["confirmation"]["expires_at"].is_string(), "{got}");
+    // Before approval: pending, no state change, one refusal line.
+    let rev = root.revision();
+    let r = del_pending.with_token(&st, &tok);
+    assert_eq!(r.code, 6, "{}", r.env);
+    r.assert_refused("E_CONFIRMATION_REQUIRED", "approval_pending");
+    assert_eq!(root.revision(), rev);
+    assert_eq!(last_kind(&root), "refusal");
+    approve_ok(&st, &tok);
+    let r = del.with_token(&st, &tok);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_example(&want_ok, &r, "user delete");
+    assert_eq!(sh(&st, &["user", "get", "alice"]).code, 3);
+    assert_eq!(group_members(&st, "editors"), Vec::<u64>::new());
+    assert_eq!(
+        get_data(&st, &["share", "permission", "get", "media"])["permissions"],
+        json!([])
+    );
+    let r = del.with_token(&st, &tok);
+    assert_eq!(r.code, 6, "{}", r.env);
+    r.assert_refused("E_PLAN_INVALID", "replayed");
+
+    // group delete: the deny warning first, one entry per dependent.
+    user_create(&st, "bob");
+    cmd(&["group", "member", "add", "editors", "bob"]).flow_ok(&st);
+    perm_set(&st, "media", "group", "editors", "deny");
+    let r = doc
+        .take("nas group delete editors --dry-run --json")
+        .run(&st);
+    assert_eq!(r.code, 0, "{}", r.env);
+    let affected = r.env["plan"]["affected"]
+        .as_array()
+        .expect("affected")
+        .clone();
+    assert_eq!(affected[0], json!({"id": "editors", "kind": "group"}));
+    let kinds: Vec<&str> = affected[1..]
+        .iter()
+        .map(|a| a["kind"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(kinds, ["membership", "permission"], "{affected:?}");
+    assert_eq!(r.env["plan"]["data_loss"], json!("certain"));
+    assert_eq!(
+        step(&r, 0),
+        "Delete group editors and its memberships and permissions. Removing a deny entry can grant access to former members."
+    );
+    let r = doc
+        .take("nas group delete administrators --dry-run --json")
+        .run(&st);
+    assert_eq!((r.code, r.err_code()), (7, "E_PRECONDITION"), "{}", r.env);
+    assert_eq!(
+        r.env["error"]["message"],
+        json!("The built-in group administrators cannot be deleted.")
+    );
+    assert_eq!(r.env["plan"], Value::Null, "no token is issued");
+
+    // The stale example in "Errors at a glance".
+    group_create(&st, "staff");
+    let tok = cmd(&["user", "delete", "bob"]).issue(&st);
+    cmd(&["group", "member", "add", "staff", "bob"]).flow_ok(&st);
+    approve_ok(&st, &tok);
+    let r = sh(&st, &["user", "delete", "bob", "--confirm-token", &tok]);
+    assert_eq!(r.code, 6, "{}", r.env);
+    r.assert_refused("E_PLAN_STALE", "state_changed");
+}
+
+/// "Passwords: the agent never handles them", with a dummy value on its own
+/// mock root.
+fn up_passwords(doc: &mut Doc) {
+    const SECRET: &str = "H23-dummy-Pass-7f3a";
+    let root = Root::v2("h23up-pw", &[]);
+    let st = root.state();
+    user_create(&st, "alice");
+    let input = format!("{SECRET}\n");
+    let dry = doc.take(
+        "nas user password set alice --password-stdin --dry-run --json < <file-the-person-controls>",
+    );
+    let redeem = doc.take(
+        "nas user password set alice --password-stdin --confirm-token <token> --json < <same-file>",
+    );
+    let get = doc.take("nas user get alice --json");
+
+    let r = dry.run_stdin(&st, None, input.as_bytes());
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_run_clean(&r, SECRET, "password dry-run");
+    let tok = r.token();
+    // A token the person has not approved yet: approval_pending (exit 6).
+    let r = redeem.run_stdin(&st, Some(&tok), input.as_bytes());
+    assert_eq!(r.code, 6, "{}", r.env);
+    r.assert_refused("E_CONFIRMATION_REQUIRED", "approval_pending");
+    approve_ok(&st, &tok);
+    let r = redeem.run_stdin(&st, Some(&tok), input.as_bytes());
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_run_clean(&r, SECRET, "password redeem");
+    let r = get.run(&st);
+    assert_eq!(r.env["data"]["password_set"], json!(true), "{}", r.env);
+    assert!(
+        r.env["data"]["password_changed_at"].is_u64(),
+        "{}",
+        r.env
+    );
+    assert_root_clean(&root, SECRET, "after the password was set");
+
+    // "Notes on the secret flags".
+    let set = |extra: &[&str], stdin: Option<&[u8]>| -> Run {
+        let mut a = vec!["user", "password", "set"];
+        a.extend_from_slice(extra);
+        nas_io(&st, &a, &[], stdin)
+    };
+    let r = set(&["alice", "--dry-run"], None);
+    assert_eq!((r.code, r.reason()), (2, "missing_field"), "{}", r.env);
+    let r = set(&["alice", "--password", SECRET, "--dry-run"], None);
+    assert_eq!((r.code, r.reason()), (2, "unknown_field"), "{}", r.env);
+    assert_eq!(r.env["error"]["details"]["field"], json!("--password"));
+    assert_run_clean(&r, SECRET, "unknown flag");
+    let r = set(
+        &[
+            "alice",
+            "--password-stdin",
+            "--input",
+            r#"{"name":"alice"}"#,
+            "--dry-run",
+        ],
+        Some(input.as_bytes()),
+    );
+    assert_eq!((r.code, r.reason()), (2, "input_with_flags"), "{}", r.env);
+    let r = set(&["alice", "--password-stdin"], Some(input.as_bytes()));
+    assert_eq!((r.code, r.reason()), (6, "token_missing"), "{}", r.env);
+    let dup = format!(r#"{{"name":"alice","password":"{SECRET}","password":"x{SECRET}"}}"#);
+    let r = set(&["--input", "-", "--dry-run"], Some(dup.as_bytes()));
+    assert_eq!((r.code, r.reason()), (2, "duplicate_key"), "{}", r.env);
+    assert_run_clean(&r, SECRET, "duplicate key");
+    let r = set(
+        &[
+            "--input",
+            &format!(r#"{{"name":"alice","password":"{SECRET}"}}"#),
+            "--dry-run",
+        ],
+        None,
+    );
+    assert_eq!(
+        (r.code, r.reason()),
+        (2, "secret_inline_input"),
+        "{}",
+        r.env
+    );
+    assert_run_clean(&r, SECRET, "inline");
+
+    // "Never set a password over MCP": refused even with dry_run.
+    let mut p = root.mcp(&["--max-risk", "admin"]);
+    let e = acc::mcp_call(
+        &mut p,
+        "nas_user_password_set",
+        json!({"name": "alice", "password": SECRET, "dry_run": true}),
+    );
+    assert_refused(
+        &e,
+        "E_PERMISSION_DENIED",
+        "secret_input_not_allowed_via_mcp",
+    );
+    assert_no_secret(e.to_string().as_bytes(), SECRET, "MCP refusal");
+    acc::mcp_finish(p);
+    assert_root_clean(&root, SECRET, "at the end");
+}
+
+/// The MCP section and the MCP membership example.
+fn up_mcp(doc: &mut Doc) {
+    let root = Root::v2("h23up-mcp", &[]);
+    let st = root.state();
+    user_create(&st, "alice");
+    group_create(&st, "editors");
+    let mut lower: Vec<String> = Vec::new();
+    for (ceiling, count, adds) in [
+        (
+            "read",
+            11,
+            &[
+                "nas_user_list",
+                "nas_user_get",
+                "nas_group_list",
+                "nas_group_get",
+                "nas_share_permission_get",
+                "nas_share_permission_effective",
+            ][..],
+        ),
+        ("write", 15, &["nas_user_create", "nas_group_create"]),
+        ("destructive", 17, &["nas_user_delete"]),
+        (
+            "admin",
+            21,
+            &[
+                "nas_group_delete",
+                "nas_group_member_add",
+                "nas_group_member_remove",
+                "nas_share_permission_set",
+            ],
+        ),
+    ] {
+        let line = doc.take(&format!(
+            "nas-mcp --state-dir ./nas-state --max-risk {ceiling}"
+        ));
+        let mut p = line.spawn_mcp(&st);
+        let tools = tool_list(&mut p);
+        let names = names_of(&tools);
+        assert_eq!(names.len(), count, "{ceiling}: {names:?}");
+        for t in adds {
+            assert!(names.contains(&(*t).to_owned()), "{ceiling} lacks {t}");
+            assert!(
+                !lower.contains(&(*t).to_owned()),
+                "{t} is listed below {ceiling}"
+            );
+        }
+        assert!(lower.iter().all(|t| names.contains(t)), "{ceiling}");
+        assert!(!names.contains(&"nas_user_password_set".to_owned()));
+        if ceiling == "write" {
+            assert!(!has_destructive(&tools), "{names:?}");
+        }
+        if ceiling == "admin" {
+            for t in [
+                "nas_user_delete",
+                "nas_group_delete",
+                "nas_group_member_add",
+                "nas_group_member_remove",
+                "nas_share_permission_set",
+            ] {
+                let tool = tools.iter().find(|x| x["name"] == json!(t)).expect(t);
+                assert_eq!(tool["annotations"]["destructiveHint"], json!(true), "{t}");
+                for k in ["dry_run", "confirm_token"] {
+                    assert!(tool["inputSchema"]["properties"][k].is_object(), "{t}: {k}");
+                }
+            }
+            // The documented MCP call.
+            let call: Value = serde_json::from_str(&doc.fence("json", "nas_group_member_add"))
+                .expect("MCP example");
+            let name = call["name"].as_str().expect("name");
+            let e = acc::mcp_call(&mut p, name, call["arguments"].clone());
+            assert_eq!(e["ok"], json!(true), "{e}");
+            assert_eq!(
+                e["plan"]["affected"],
+                json!([{"id": "editors/alice", "kind": "membership"}]),
+                "{e}"
+            );
+            assert_eq!(e["plan"]["data_loss"], json!("none"), "{e}");
+            assert!(e["plan"]["confirmation"]["token"].is_string(), "{e}");
+        }
+        acc::mcp_finish(p);
+        lower = names;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -937,13 +1630,8 @@ fn h23_nasone_shares_every_example_matches_the_product() {
 }
 
 #[test]
-#[ignore = "pending: skills/nasone-users-permissions/SKILL.md (L2-08, written in parallel in the l208b worktree) does not exist on this branch; write `users_permissions` and remove this ignore"]
 fn h23_nasone_users_permissions_every_example_matches_the_product() {
-    let (name, scenario) = SKILLS
-        .iter()
-        .find(|(n, _)| *n == PENDING_SKILL)
-        .expect("listed in SKILLS");
-    run_check(name, *scenario);
+    run_check("nasone-users-permissions", users_permissions);
 }
 
 #[test]
@@ -962,7 +1650,7 @@ fn h23_every_skill_on_disk_is_in_the_table_and_the_table_has_no_phantoms() {
     }
     for (n, _) in SKILLS {
         assert!(
-            *n == PENDING_SKILL || on_disk.iter().any(|d| d == n),
+            on_disk.iter().any(|d| d == n),
             "SKILLS lists {n}, which is not on disk"
         );
     }
@@ -992,9 +1680,8 @@ fn h23_the_section_1_limits_appear_verbatim_in_every_skill_and_in_nas_help() {
     assert!(section.len() >= 7, "{section:?}");
     for (skill, _) in SKILLS {
         let path = skills_dir().join(skill).join("SKILL.md");
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue; // the pending skill: checked once it exists
-        };
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
         let text = text.replace("\r\n", "\n");
         for l in &section {
             assert!(
