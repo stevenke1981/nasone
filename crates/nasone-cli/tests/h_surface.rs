@@ -9,13 +9,16 @@
 //! H24 (M2-2 part): "both entries compared, excluding only the volatile
 //! fields listed: `request_id`, `duration_ms`, `token`, `expires_at`".
 //! `plan.confirmation.approve_command` is `nas approve <token>`; it is
-//! checked to be exactly that and then compared with the token elided, since
-//! the token is the one volatile value inside it.
+//! checked to be exactly that and then replaced by the fixed form
+//! `nas approve <token>` (the token is the one volatile value inside it), so
+//! the rest of `plan.confirmation` is still compared. Every successful
+//! high-risk dry-run is also checked to carry the required confirmation
+//! fields.
 
 mod acc;
 
 use acc::ident::*;
-use acc::{Root, mcp_finish};
+use acc::{McpProc, Root, mcp_finish};
 use serde_json::{Value, json};
 
 // ---------------------------------------------------------------------------
@@ -26,7 +29,12 @@ use serde_json::{Value, json};
 fn h22_not_applicable_resources_are_not_delivered() {
     let root = Root::v2("h22", &["media"]);
     for ceiling in [&[][..], &["--max-risk", "admin"][..]] {
-        let mut p = root.mcp(ceiling);
+        // Spawned by hand (not `Root::mcp`, which already initializes) so
+        // the one and only handshake is the one inspected.
+        let dir = root.state().display().to_string();
+        let mut args = vec!["--profile", "default", "--state-dir", dir.as_str()];
+        args.extend_from_slice(ceiling);
+        let mut p = McpProc::spawn(acc::mcp_exe().to_str().expect("utf-8"), &args);
         let init = p.initialize();
         let caps = init["result"]["capabilities"]
             .as_object()
@@ -71,10 +79,44 @@ fn normalize(env: &Value) -> Value {
         let tok = c.remove("token").expect("token");
         let tok = tok.as_str().expect("token string").to_owned();
         c.remove("expires_at").expect("expires_at");
-        let cmd = c.remove("approve_command").expect("approve_command");
-        assert_eq!(cmd, json!(format!("nas approve {tok}")), "{env}");
+        let cmd = c.get_mut("approve_command").expect("approve_command");
+        assert_eq!(*cmd, json!(format!("nas approve {tok}")), "{env}");
+        *cmd = json!("nas approve <token>");
     }
     v
+}
+
+const HIGH_RISK_TOOLS: &[&str] = &[
+    "nas_user_delete",
+    "nas_group_delete",
+    "nas_group_member_add",
+    "nas_group_member_remove",
+    "nas_share_permission_set",
+    "nas_share_delete",
+];
+
+/// A successful high-risk dry-run carries `plan.confirmation` with exactly
+/// `token`, `expires_at` and `approve_command`.
+fn assert_confirmation(env: &Value, what: &str) {
+    assert_eq!(env["ok"], json!(true), "{what}: {env}");
+    assert_eq!(env["dry_run"], json!(true), "{what}: {env}");
+    let c = env["plan"]["confirmation"]
+        .as_object()
+        .unwrap_or_else(|| panic!("{what}: no plan.confirmation: {env}"));
+    let mut keys: Vec<&str> = c.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["approve_command", "expires_at", "token"], "{what}");
+    let tok = c["token"].as_str().expect("token");
+    assert!(tok.starts_with("nt1."), "{what}: {tok}");
+    assert!(
+        c["expires_at"].as_str().is_some_and(|e| !e.is_empty()),
+        "{what}"
+    );
+    assert_eq!(
+        c["approve_command"],
+        json!(format!("nas approve {tok}")),
+        "{what}"
+    );
 }
 
 fn world(tag: &str) -> Root {
@@ -198,6 +240,21 @@ fn h24_cli_and_mcp_answer_alike_for_the_m2_2_capabilities() {
                    "access": "rw", "dry_run": true}),
         ),
         (
+            vec!["group", "member", "add", "staff", "alice", "--dry-run"],
+            "nas_group_member_add",
+            json!({"group": "staff", "user": "alice", "dry_run": true}),
+        ),
+        (
+            vec!["group", "member", "remove", "staff", "alice", "--dry-run"],
+            "nas_group_member_remove",
+            json!({"group": "staff", "user": "alice", "dry_run": true}),
+        ),
+        (
+            vec!["group", "member", "add", "staff", "ghost", "--dry-run"],
+            "nas_group_member_add",
+            json!({"group": "staff", "user": "ghost", "dry_run": true}),
+        ),
+        (
             vec!["share", "delete", "media", "--dry-run"],
             "nas_share_delete",
             json!({"name": "media", "dry_run": true}),
@@ -212,6 +269,10 @@ fn h24_cli_and_mcp_answer_alike_for_the_m2_2_capabilities() {
             "{argv:?}: exit vs ok"
         );
         assert_eq!(normalize(&cli.env), normalize(&mcp), "{argv:?} vs {tool}");
+        if HIGH_RISK_TOOLS.contains(&tool) && cli.code == 0 {
+            assert_confirmation(&cli.env, &format!("{argv:?}"));
+            assert_confirmation(&mcp, tool);
+        }
     }
     mcp_finish(p);
 }
@@ -251,6 +312,23 @@ fn h24_committed_writes_answer_alike_on_two_identical_roots() {
         &json!({"name": "media", "principal_kind": "user", "principal": "bob", "access": "ro"}),
     );
     assert_eq!(normalize(&cli.env), normalize(&mcp));
+    for (verb, tool) in [
+        ("add", "nas_group_member_add"),
+        ("remove", "nas_group_member_remove"),
+    ] {
+        let c = cmd(&["group", "member", verb, "staff", "bob"]);
+        let args = json!({"group": "staff", "user": "bob"});
+        // The previews, then the redeems.
+        let cli = c.dry(&as_);
+        let mcp = mcp_dry(&mut p, tool, &args);
+        assert_eq!(normalize(&cli.env), normalize(&mcp), "{verb} preview");
+        assert_confirmation(&cli.env, verb);
+        assert_confirmation(&mcp, tool);
+        let cli = c.flow_ok(&as_);
+        let mcp = mcp_flow_ok(&mut p, &bs, tool, &args);
+        assert_eq!(normalize(&cli.env), normalize(&mcp), "{verb} redeem");
+        assert_eq!(cli.env["data"]["present"], json!(verb == "add"));
+    }
     let cli = cmd(&["user", "delete", "dave"]).flow_ok(&as_);
     let mcp = mcp_flow_ok(&mut p, &bs, "nas_user_delete", &json!({"name": "dave"}));
     assert_eq!(normalize(&cli.env), normalize(&mcp));

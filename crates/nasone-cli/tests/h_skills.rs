@@ -1461,11 +1461,7 @@ fn up_passwords(doc: &mut Doc) {
     assert_run_clean(&r, SECRET, "password redeem");
     let r = get.run(&st);
     assert_eq!(r.env["data"]["password_set"], json!(true), "{}", r.env);
-    assert!(
-        r.env["data"]["password_changed_at"].is_u64(),
-        "{}",
-        r.env
-    );
+    assert!(r.env["data"]["password_changed_at"].is_u64(), "{}", r.env);
     assert_root_clean(&root, SECRET, "after the password was set");
 
     // "Notes on the secret flags".

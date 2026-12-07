@@ -263,13 +263,20 @@ fn h21_a_client_that_did_not_declare_elicitation_is_never_asked() {
 // capability declared, a policy change during the wait, expiry" -> "only an
 // accept that survives the re-verification executes".
 //
-// "Expiry during the wait" cannot be reached with an accept in the real
-// binary: the server waits at most the token's remaining whole seconds, so
-// the wait ends (timeout, `approval_pending`) at or before the token expires
-// and a late accept is dropped. The in-process case (a fake clock moving past
-// `exp` during the wait, then an accept refused as `expired`) is
-// `nasone-mcp/tests/l204_high_risk.rs`; here the real-time path is the
-// timeout test below, followed by redeeming the now-expired token.
+// "Expiry during the wait" is covered in two layers.
+//
+// The real binary CAN reach an accept after `exp`: `approval.rs` arms a
+// relative timer of the token's remaining lifetime in whole seconds
+// (`exp - now`, both truncated to seconds), so rounding, the time the prompt
+// takes to reach the client and re-taking the lock after the reply leave
+// slack at the boundary. That boundary is not controllable from outside the
+// process, so the native stdio tests below cover what is observable in real
+// time: the timeout (`approval_pending`), a late reply that is dropped, and
+// the same token refused as `expired` on retry.
+//
+// The accept-then-expired path itself (accept -> ADR-002 §4.4 re-verify
+// under the exclusive lock -> `E_PLAN_STALE`/`expired`) runs in process with
+// a controllable clock: `nasone-mcp/tests/l204_high_risk.rs`.
 // ===========================================================================
 
 use acc::ident::{effective, entries, perm};
