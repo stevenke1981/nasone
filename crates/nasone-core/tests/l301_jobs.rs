@@ -1286,6 +1286,39 @@ fn step_0_errors_come_before_a_denying_policy() {
     }
     assert_eq!(w.files(), before);
 
+    // A bound profile that `config.toml` no longer defines: the lock's
+    // re-resolution would be E_CONFIG, but the older state comes first.
+    let dir = ConfigDir::new("order-gone");
+    ConfigDir::write(&dir.0, "write", "");
+    let ops = LocalInvoker::new(
+        Arc::new(registry()),
+        w.backend.clone(),
+        ResolvedProfile {
+            profile: Profile {
+                name: "ops".to_owned(),
+                max_risk: Risk::Write,
+                ..Profile::builtin_default()
+            },
+            config_error: None,
+        },
+    )
+    .with_max_risk(Risk::Write)
+    .with_clock(w.clock.clone())
+    .with_os_user("alex")
+    .with_config_dir(&dir.0);
+    for dry_run in [false, true] {
+        let mut start_in = json!({ "disk": "disk1" });
+        let mut id_in = json!({ "id": 1 });
+        if dry_run {
+            start_in["dry_run"] = json!(true);
+            id_in["dry_run"] = json!(true);
+        }
+        assert_older(&call(&ops, "storage.fixture.test", start_in));
+        assert_older(&call(&ops, "job.settle", id_in.clone()));
+        assert_older(&call(&ops, "job.cancel", id_in));
+    }
+    assert_eq!(w.files(), before);
+
     // Broken chain: a commit reports audit_chain_broken, not the deny.
     let w = World::new(3);
     let dir = ConfigDir::new("order-broken");

@@ -1213,10 +1213,11 @@ impl LocalInvoker {
                 // A Job start, settle or cancel makes its first policy
                 // decision inside the lock, after step 0 (ADR-003 §6.3): an
                 // older state or a broken chain is reported before a deny.
+                // Not even `config.toml` is read before the lock: the bound
+                // profile names the call until the lock re-resolves it.
                 let profile = if is_job_op(cap) {
-                    let resolved = self.current_profile()?;
-                    observed.profile = Some(resolved.profile.name.clone());
-                    resolved.profile
+                    observed.profile = Some(self.profile.name.clone());
+                    self.profile.clone()
                 } else {
                     self.resolve_and_check(cap, observed)?
                 };
