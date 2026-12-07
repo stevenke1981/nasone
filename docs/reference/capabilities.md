@@ -4,7 +4,7 @@
 
 API version: `nasone/v2-draft`. Backend: `mock` (simulated: true).
 
-Every capability is available as a `nas` CLI command and as an MCP tool with the same input and the same output envelope. Write capabilities accept `--dry-run` on the CLI and `"dry_run": true` in MCP arguments.
+Every capability is available as a `nas` CLI command and as an MCP tool with the same input and the same output envelope, except capabilities with secret input, which are CLI-only and not available over MCP. Write capabilities accept `--dry-run` on the CLI and `"dry_run": true` in MCP arguments.
 
 | Capability | CLI | MCP tool | Risk |
 |---|---|---|---|
@@ -29,7 +29,7 @@ Every capability is available as a `nas` CLI command and as an MCP tool with the
 | [`user.delete`](#userdelete) | `nas user delete` | `nas_user_delete` | destructive |
 | [`user.get`](#userget) | `nas user get` | `nas_user_get` | read |
 | [`user.list`](#userlist) | `nas user list` | `nas_user_list` | read |
-| [`user.password.set`](#userpasswordset) | `nas user password set` | `nas_user_password_set` | admin |
+| [`user.password.set`](#userpasswordset) | `nas user password set` | — (not available over MCP) | admin |
 
 ## audit.verify
 
@@ -688,8 +688,8 @@ Set simulated password metadata
 
 Records that the simulated password was set and when it changed.
 
-- CLI: `nas user password set <NAME> --password-stdin <string>`
-- MCP tool: `nas_user_password_set`
+- CLI: `nas user password set <NAME> (--password-stdin | --password-file <path>)`
+- MCP tool: not available over MCP (secret input is CLI-only)
 - Risk: admin
 - Idempotent: no
 - Dry-run: supported
@@ -698,7 +698,7 @@ Records that the simulated password was set and when it changed.
 | Field | CLI flag | Type | Required | Description |
 |---|---|---|---|---|
 | `name` | `--name` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
-| `password` | `--password-stdin`, `--password-file` | string | yes |  |
+| `password` | `--password-stdin`, `--password-file <path>` | string | yes |  |
 
 Example: Preview a password metadata change
 
@@ -706,10 +706,4 @@ Supply the password through the CLI's secret input.
 
 ```sh
 nas user password set alice --dry-run
-```
-
-MCP `nas_user_password_set` arguments:
-
-```json
-{"dry_run":true,"name":"alice"}
 ```
