@@ -11,6 +11,8 @@ mod view;
 #[cfg(all(test, windows))]
 mod job_tests;
 #[cfg(all(test, windows))]
+mod storage_txn_tests;
+#[cfg(all(test, windows))]
 mod transaction_tests;
 
 use std::path::{Path, PathBuf};
