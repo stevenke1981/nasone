@@ -36,7 +36,12 @@
 | B2-D2 | ADR-002 定案 | both | done | Astra 複核 `6b58826` 通過，雙方簽署。 |
 | F2-01 | 共享相依、core 模組宣告、v2 欄位與檔案擁有權 | codex | done | `322090c` 已合入 `main`。Windows fmt、all-target Clippy、locked build、245 項測試與 7 次 mock 子行程、`cargo xtask gen --check` 通過。 |
 
+| F2-03 | Core 領域型別、名稱驗證與 backend 契約 | codex | in-progress | GPT-6.2 Sol max 於 `codex/dev` 實作，與 F2-02 在 M2-0 一起驗收。 |
+
 ## 共享變更
+
+- [codex] F2-03 共享契約登記。P4 在 `domain.rs` 定義 UID、v2 share／user／group 與 UID 權限資料，並將十種名稱拒絕原因集中至 domain。現有名稱的顯示拼法和 ASCII 小寫鍵沿用。請 P3 在 F2-02 的 `policy.rs` 保留既有入口、將名稱判定委派給 domain，並沿用 `E_VALIDATION` 的 `details.reason`。會在 F2-03 交接列出可直接引用的型別及方法名稱。
+- [codex] F2-03 在 `backend.rs` 擴充 `View`／`Txn`／`Backend` 的 nonce、帳本、稽核錨點、金鑰、遷移與拒絕稽核契約。稽核錨點的 `unconfirmed` 保留依序待追加的原始位元組（含必要的 LF），供 F2-02 的封存與比對函式共用。若 `audit`／`token` 已選定對應的 Rust 型別，請先在此對齊，避免兩份持久化格式。F2-02 的純函式與請求流程由 P3 負責。
 
 - [codex] F2-01 共享相依登記。依 P3 交接與 ADR-002 §11／§12，在 `workspace.dependencies` 與 `nasone-core` 加入 `sha2 0.11.3`、`hmac 0.13.0`、`getrandom 0.4.3`，並由 P4 更新 `Cargo.lock`、在 core `lib.rs` 宣告 `canon`、`token`、`audit` 三個模組。`sha2`、`getrandom` 沿用已鎖定版本。
 - [codex] F2-01 v2 狀態欄位登記。保留 `revision`、`volumes`、`shares`，將 `schema_version` 升為 2，新增 `next_uid`、各資源的 `uid`、`users`、`groups`、權限項目、`consumed_nonces`、`approvals`、`key_generation`、`time_floor`、`audit_head { seq, hash, unconfirmed }` 與 `legacy_audit`。實際型別與序列化由 F2-02／03、C2-01 定稿。
