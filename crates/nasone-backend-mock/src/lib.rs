@@ -49,6 +49,22 @@ struct MaintenanceRequest {
 }
 
 impl MockBackend {
+    /// Capability metadata used by the backend and the frontends.
+    pub const INFO: BackendInfo = BackendInfo {
+        kind: "mock",
+        simulated: true,
+        supported: &[
+            "system.info",
+            "share.list",
+            "share.create",
+            "share.get",
+            "share.update",
+            "share.delete",
+            "doctor.run",
+            "audit.verify",
+        ],
+    };
+
     /// Selects a profile without creating files or directories.
     /// A relative root is resolved against the current directory at this call.
     pub fn new(state_dir: impl AsRef<Path>, profile: &str) -> Result<Self, NasError> {
@@ -162,17 +178,7 @@ impl Backend for MockBackend {
     }
 
     fn info(&self) -> BackendInfo {
-        BackendInfo {
-            kind: "mock",
-            simulated: true,
-            supported: &[
-                "system.info",
-                "share.list",
-                "share.create",
-                "doctor.run",
-                "audit.verify",
-            ],
-        }
+        Self::INFO
     }
 
     fn probe(&self) -> StateProbe {
