@@ -11,6 +11,8 @@ mod view;
 #[cfg(all(test, windows))]
 mod job_tests;
 #[cfg(all(test, windows))]
+mod storage_txn_tests;
+#[cfg(all(test, windows))]
 mod transaction_tests;
 
 use std::path::{Path, PathBuf};
@@ -86,10 +88,15 @@ impl MockBackend {
             "job.settle",
             "storage.disk.get",
             "storage.disk.list",
+            "storage.pool.create",
+            "storage.pool.delete",
             "storage.pool.get",
             "storage.pool.list",
+            "storage.pool.repair",
             "storage.smart.get",
             "storage.smart.test",
+            "storage.volume.create",
+            "storage.volume.delete",
             "storage.volume.get",
             "storage.volume.list",
         ],

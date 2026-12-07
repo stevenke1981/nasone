@@ -4,17 +4,23 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use nasone_core::backend::{
-    AuditTailStatus, Backend, BackendInfo, StateProbe, V3WriteAttempt, V3WriteDecision,
-    V3WriteOutcome, WriteAttempt, WriteError, WriteOutcome,
+    ApprovalRecord, AuditTailStatus, Backend, BackendInfo, ConsumedNonce, RefusalOutcome,
+    StateProbe, V3WriteAttempt, V3WriteDecision, V3WriteOutcome, WriteAttempt, WriteError,
+    WriteOutcome,
 };
-use nasone_core::domain::{Revision, Share, SmartAttributes};
+use nasone_core::domain::{
+    AclEntry, Pool, Revision, Share, ShareV2, SmartAttributes, User, Volume,
+};
 use nasone_core::envelope::Envelope;
 use nasone_core::invoke::{
     Actor, ActorKind, Clock, FixedClock, InvokeRequest, Invoker, LocalInvoker, Via,
 };
 use nasone_core::policy::{Profile, ResolvedProfile};
+use nasone_core::token::TokenKey;
 
 use super::*;
+
+mod repair;
 
 const START: u64 = 100;
 const DISK_UID: Uid = 8;
@@ -58,7 +64,14 @@ fn context<'a>(clock: &'a dyn Clock, profile: &'a Profile) -> Ctx<'a> {
 #[derive(Clone)]
 struct TestTxn {
     disks: Vec<Disk>,
+    pools: Vec<Pool>,
+    volumes: Vec<Volume>,
+    shares_v2: Vec<ShareV2>,
+    users: Vec<User>,
+    acl: Vec<AclEntry>,
     jobs: Vec<Job>,
+    approvals: Vec<ApprovalRecord>,
+    consumed_nonces: Vec<ConsumedNonce>,
     revision: Revision,
     floor: u64,
     duration: u64,
@@ -69,13 +82,21 @@ struct TestTxn {
     settlement_calls: usize,
     disk_updates: usize,
     job_updates: usize,
+    reject_pool_update: bool,
 }
 
 impl Default for TestTxn {
     fn default() -> Self {
         Self {
             disks: vec![disk(DISK_UID), disk(DISK_UID + 1)],
+            pools: Vec::new(),
+            volumes: Vec::new(),
+            shares_v2: Vec::new(),
+            users: Vec::new(),
+            acl: Vec::new(),
             jobs: Vec::new(),
+            approvals: Vec::new(),
+            consumed_nonces: Vec::new(),
             revision: REVISION,
             floor: START,
             duration: 5,
@@ -86,6 +107,7 @@ impl Default for TestTxn {
             settlement_calls: 0,
             disk_updates: 0,
             job_updates: 0,
+            reject_pool_update: false,
         }
     }
 }
@@ -111,6 +133,26 @@ impl View for TestTxn {
         Ok(&self.disks)
     }
 
+    fn pools(&self) -> Result<&[Pool], NasError> {
+        Ok(&self.pools)
+    }
+
+    fn volumes(&self) -> Result<&[Volume], NasError> {
+        Ok(&self.volumes)
+    }
+
+    fn shares_v2(&self) -> Result<&[ShareV2], NasError> {
+        Ok(&self.shares_v2)
+    }
+
+    fn users(&self) -> Result<&[User], NasError> {
+        Ok(&self.users)
+    }
+
+    fn share_acl(&self, _: Uid) -> Result<&[AclEntry], NasError> {
+        Ok(&self.acl)
+    }
+
     fn jobs(&self) -> Result<&[Job], NasError> {
         Ok(&self.jobs)
     }
@@ -127,6 +169,25 @@ impl View for TestTxn {
 
     fn audit_tail_status(&self) -> Result<AuditTailStatus, NasError> {
         Ok(AuditTailStatus::Valid)
+    }
+
+    fn key_generation(&self) -> Result<u64, NasError> {
+        Ok(test_key().generation())
+    }
+
+    fn token_key(&self) -> Result<TokenKey, NasError> {
+        Ok(test_key())
+    }
+
+    fn consumed_nonce(&self, nonce: &str) -> Result<Option<&ConsumedNonce>, NasError> {
+        Ok(self
+            .consumed_nonces
+            .iter()
+            .find(|entry| entry.nonce == nonce))
+    }
+
+    fn approval(&self, nonce: &str) -> Result<Option<&ApprovalRecord>, NasError> {
+        Ok(self.approvals.iter().find(|entry| entry.nonce == nonce))
     }
 }
 
@@ -145,6 +206,22 @@ impl Txn for TestTxn {
         let target = self.disks.iter_mut().find(|d| d.uid == disk.uid).unwrap();
         *target = disk;
         self.disk_updates += 1;
+        Ok(())
+    }
+
+    fn update_pool(&mut self, pool: Pool) -> Result<(), NasError> {
+        if self.reject_pool_update {
+            return Err(NasError::internal("Injected pool update failure."));
+        }
+        let target = self.pools.iter_mut().find(|p| p.uid == pool.uid).unwrap();
+        *target = pool;
+        Ok(())
+    }
+
+    fn consume_nonce(&mut self, consumed: ConsumedNonce) -> Result<(), NasError> {
+        assert!(self.consumed_nonce(&consumed.nonce)?.is_none());
+        self.approvals.retain(|entry| entry.nonce != consumed.nonce);
+        self.consumed_nonces.push(consumed);
         Ok(())
     }
 
@@ -182,6 +259,10 @@ impl Txn for TestTxn {
         self.job_updates += 1;
         Ok(job.clone())
     }
+}
+
+fn test_key() -> TokenKey {
+    TokenKey::new(1, [9; 32])
 }
 
 fn disk(uid: Uid) -> Disk {
@@ -633,7 +714,12 @@ impl Backend for InvokerBackend {
         BackendInfo {
             kind: "test",
             simulated: true,
-            supported: &["storage.smart.test", "job.settle", "job.cancel"],
+            supported: &[
+                "storage.smart.test",
+                "job.settle",
+                "job.cancel",
+                pool_repair::CAPABILITY,
+            ],
         }
     }
 
@@ -672,7 +758,14 @@ impl Backend for InvokerBackend {
                         Ok(V3WriteOutcome::Committed(state.revision()))
                     }
                     V3WriteDecision::Unchanged => Ok(V3WriteOutcome::Unchanged(state.revision())),
-                    V3WriteDecision::Refuse(_) => panic!("write-level Jobs never audit refusals"),
+                    V3WriteDecision::Refuse(refusal) => {
+                        let (error, audit) = refusal.into_parts();
+                        self.audit.lock().unwrap().push(audit);
+                        Ok(V3WriteOutcome::Refused {
+                            error,
+                            audit: RefusalOutcome::Recorded,
+                        })
+                    }
                 }
             }
         }
