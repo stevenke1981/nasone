@@ -153,7 +153,7 @@ pub fn write_human(env: &Envelope, out: &mut dyn Write, err: &mut dyn Write) -> 
             writeln!(out, "  approve:     {}", c.approve_command)?;
             writeln!(
                 out,
-                "a person runs the approve command at a terminal; then run this command                  with --confirm-token <token>"
+                "a person runs the approve command at a terminal; then run this command with --confirm-token <token>"
             )?;
         }
         return Ok(());

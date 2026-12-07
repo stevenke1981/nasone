@@ -47,7 +47,7 @@ Every capability is available as a `nas` CLI command and as an MCP tool with the
 
 Verify the audit hash chain line by line against the state's anchor.
 
-Reads state and audit.jsonl in one shared-lock snapshot and checks every             line: seq continuity, prev hashes, kinds, torn lines and the anchored tail. `status`             is `complete`, `pending_tail` (committed bytes still to be completed; run `nas audit             repair`) or `broken` (`first_break` names the line and seq). Bytes before the chain             start are only hashed and reported as not verified. It cannot detect someone who             rewrites state.json and recomputes the whole chain, refusal lines cut off after the             anchor, or state and audit restored together to an older snapshot. Needs a v2 profile             (`nas migrate`). Never writes.
+Reads state and audit.jsonl in one shared-lock snapshot and checks every line: seq continuity, prev hashes, kinds, torn lines and the anchored tail. `status` is `complete`, `pending_tail` (committed bytes still to be completed; run `nas audit repair`) or `broken` (`first_break` names the line and seq). Bytes before the chain start are only hashed and reported as not verified. It cannot detect someone who rewrites state.json and recomputes the whole chain, refusal lines cut off after the anchor, or state and audit restored together to an older snapshot. Needs a v2 profile (`nas migrate`). Never writes.
 
 - CLI: `nas audit verify`
 - MCP tool: `nas_audit_verify`

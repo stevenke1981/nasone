@@ -120,7 +120,7 @@ pub(crate) fn init(s: &mut Session<'_, '_>, seed: &str, err: &mut dyn Write) -> 
             serde_json::to_value(&source).unwrap_or(Json::Null),
         )
         .with_hint(
-            "do not run `nas init` again; if the key is missing run `nas key rotate` at a              terminal (see `nas doctor`)",
+            "do not run `nas init` again; if the key is missing run `nas key rotate` at a terminal (see `nas doctor`)",
         )),
         Ok(revision) => Ok(revision),
     };

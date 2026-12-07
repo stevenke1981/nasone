@@ -265,7 +265,7 @@ pub fn capability_command(name: &str, cap: &RegisteredCapability) -> Command {
                 .num_args(1)
                 .action(ArgAction::Set)
                 .help(
-                    "Plan token from `--dry-run` (plan.confirmation.token); runs the plan once                      a human approved it",
+                    "Plan token from `--dry-run` (plan.confirmation.token); runs the plan once a human approved it",
                 ),
         );
     }

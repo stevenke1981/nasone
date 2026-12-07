@@ -540,7 +540,7 @@ fn migration_partial(
 ) -> NasError {
     let mut e = NasError::partial(
         format!(
-            "the profile is at schema v{schema_version} (revision {revision}); a follow-up step              failed: {}",
+            "the profile is at schema v{schema_version} (revision {revision}); a follow-up step failed: {}",
             source.message
         ),
         revision,
@@ -553,15 +553,15 @@ fn migration_partial(
     );
     e = if source.reason() == Some(reason::KEY_MISSING) {
         e.with_reason(reason::KEY_MISSING).with_hint(
-            "the state is migrated but the key is missing: a person runs `nas key rotate` at a              terminal; `nas migrate` never creates a key from v2 on",
+            "the state is migrated but the key is missing: a person runs `nas key rotate` at a terminal; `nas migrate` never creates a key from v2 on",
         )
     } else if schema_version < 3 {
         e.with_hint(
-            "the committed steps stay; run `nas migrate` again to complete the audit tail and              continue to v3",
+            "the committed steps stay; run `nas migrate` again to complete the audit tail and continue to v3",
         )
     } else {
         e.with_hint(
-            "the profile is v3; run `nas migrate` again (or `nas audit repair`) to complete the              audit tail",
+            "the profile is v3; run `nas migrate` again (or `nas audit repair`) to complete the audit tail",
         )
     };
     e
@@ -583,7 +583,7 @@ pub(crate) fn migrate(s: &mut Session<'_, '_>, err: &mut dyn Write) -> Output {
                     write_error(
                         e,
                         &request_id,
-                        "the profile is v2 now; run `nas migrate` again to complete the audit                          tail, and `nas key rotate` at a terminal if the key is missing",
+                        "the profile is v2 now; run `nas migrate` again to complete the audit tail, and `nas key rotate` at a terminal if the key is missing",
                     )
                 })?;
                 (revision, 2)
