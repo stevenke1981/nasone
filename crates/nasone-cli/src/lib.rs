@@ -19,6 +19,7 @@ mod builtin;
 mod confirm;
 mod help;
 pub mod input;
+mod job;
 mod maint;
 
 use std::ffi::OsString;
@@ -369,6 +370,20 @@ impl<'r, 'a> Session<'r, 'a> {
                 maint::approve(self, &token, err)
             }
             (tree::CMD_MIGRATE, _) => maint::migrate(self, err),
+            (tree::CMD_JOB, _) if path.get(1).map(String::as_str) == Some(tree::CMD_WAIT) => {
+                let id = leaf
+                    .try_get_one::<u64>(tree::ARG_JOB_ID)
+                    .ok()
+                    .flatten()
+                    .copied()
+                    .unwrap_or_default();
+                let timeout = leaf
+                    .try_get_one::<u64>(tree::ARG_TIMEOUT)
+                    .ok()
+                    .flatten()
+                    .copied();
+                job::wait(self, id, timeout, err)
+            }
             (tree::CMD_KEY, _) if path.get(1).map(String::as_str) == Some(tree::CMD_ROTATE) => {
                 maint::rotate_key(self, err)
             }

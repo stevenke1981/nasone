@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nasone_backend_mock::MockBackend;
-use nasone_core::backend::{Backend, BackendInfo, WriteError};
+use nasone_core::backend::{
+    AuditReanchorPreview, Backend, BackendInfo, MigrationError, WriteError,
+};
 use nasone_core::domain::Revision;
 use nasone_core::error::NasError;
 use nasone_core::invoke::Actor;
@@ -126,14 +128,44 @@ pub use nasone_core::backend::AuditReanchor as ReanchorOutcome;
 pub trait Maintenance {
     /// v2 `nas init`: revision 0, `chain_start`, then the key (ADR-002 §7).
     fn init_v2(&self, seed: &str) -> Result<Revision, WriteError>;
-    /// `nas migrate` (ADR-002 §7).
+    /// v3 `nas init` (ADR-003 §4.4). The default is unsupported, which makes
+    /// `nas init` fall back to [`Maintenance::init_v2`] for a backend that
+    /// has no v3 contract yet.
+    fn init_v3(&self, _seed: &str) -> Result<Revision, WriteError> {
+        Err(WriteError::Uncommitted(NasError::unsupported(
+            "this backend does not implement init_v3",
+        )))
+    }
+    /// `nas migrate` for a v1 profile on a backend without the v3 contract
+    /// (ADR-002 §7). With a v3 backend [`Maintenance::migrate_v3`] is used.
     fn migrate(&self) -> Result<Revision, WriteError>;
+    /// `nas migrate` to v3 (ADR-003 §5.2): every schema step has its own
+    /// commit point; [`MigrationError::Committed`] names the version it
+    /// stopped at. The default is unsupported, which makes `nas migrate`
+    /// fall back to [`Maintenance::migrate`].
+    fn migrate_v3(&self) -> Result<Revision, MigrationError> {
+        Err(MigrationError::Uncommitted(NasError::unsupported(
+            "this backend does not implement migrate_v3",
+        )))
+    }
     /// `nas key rotate` (ADR-002 §5).
     fn rotate_key(&self) -> Result<Revision, WriteError>;
     /// `nas audit repair` (ADR-002 §6.2(b)).
     fn repair_audit(&self) -> Result<RepairOutcome, WriteError>;
     /// `nas audit reanchor` (ADR-002 §6.2).
     fn reanchor_audit(&self) -> Result<ReanchorOutcome, WriteError>;
+    /// `nas audit reanchor` that revalidates the snapshot the person
+    /// confirmed under the exclusive lock (ADR-003 §5.1); also repairs a
+    /// broken v2 chain without migrating. The default is unsupported, which
+    /// makes the command fall back to [`Maintenance::reanchor_audit`].
+    fn reanchor_audit_checked(
+        &self,
+        _preview: &AuditReanchorPreview,
+    ) -> Result<ReanchorOutcome, WriteError> {
+        Err(WriteError::Uncommitted(NasError::unsupported(
+            "this backend does not implement reanchor_audit_checked",
+        )))
+    }
 }
 
 /// [`Maintenance`] over a `dyn Backend`.
@@ -144,8 +176,16 @@ impl Maintenance for BackendMaintenance {
         self.0.init_v2(seed)
     }
 
+    fn init_v3(&self, seed: &str) -> Result<Revision, WriteError> {
+        self.0.init_v3(seed)
+    }
+
     fn migrate(&self) -> Result<Revision, WriteError> {
         self.0.migrate()
+    }
+
+    fn migrate_v3(&self) -> Result<Revision, MigrationError> {
+        self.0.migrate_v3()
     }
 
     fn rotate_key(&self) -> Result<Revision, WriteError> {
@@ -158,6 +198,13 @@ impl Maintenance for BackendMaintenance {
 
     fn reanchor_audit(&self) -> Result<ReanchorOutcome, WriteError> {
         self.0.reanchor_audit()
+    }
+
+    fn reanchor_audit_checked(
+        &self,
+        preview: &AuditReanchorPreview,
+    ) -> Result<ReanchorOutcome, WriteError> {
+        self.0.reanchor_audit_checked(preview)
     }
 }
 

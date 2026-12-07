@@ -49,7 +49,7 @@ pub(crate) fn init(s: &mut Session<'_, '_>, seed: &str, err: &mut dyn Write) -> 
             CAP_INIT,
             NasError::usage("`nas init` does not accept --input")
                 .with_detail("field", "--input")
-                .with_hint("use `nas init --seed <empty|home-4bay>`"),
+                .with_hint("use `nas init --seed <empty|bare-4bay|home-4bay|home-4bay-degraded>`"),
         );
     }
     if s.globals.dry_run {
@@ -97,8 +97,15 @@ pub(crate) fn init(s: &mut Session<'_, '_>, seed: &str, err: &mut dyn Write) -> 
         Ok(m) => m,
         Err(e) => return s.failure(CAP_INIT, e),
     };
-    // v2 init: state, `chain_start`, then the key (ADR-002 §7).
-    let result = match maintenance.init_v2(seed) {
+    // v3 init: state at revision 0, `chain_start`, then the key (ADR-003
+    // §4.4, ADR-002 §7). A backend without the v3 contract creates v2.
+    let created = match maintenance.init_v3(seed) {
+        Err(WriteError::Uncommitted(e)) if e.code == nasone_core::error::ErrorCode::Unsupported => {
+            maintenance.init_v2(seed)
+        }
+        other => other,
+    };
+    let result = match created {
         Err(WriteError::Uncommitted(e)) => Err(e),
         Err(WriteError::Committed { revision, source }) => Err(NasError::partial(
             format!(

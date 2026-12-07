@@ -13,9 +13,10 @@ use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nasone_core::backend::{Backend, Refusal, RefusalContext, RefusalOutcome};
+use nasone_core::canon::Fact;
 use nasone_core::envelope::{Envelope, EnvelopePlan, Warning, warning};
 use nasone_core::error::{ErrorCode, NasError, reason};
-use nasone_core::invoke::{Approval, InvokeRequest, Invoker, LocalInvoker};
+use nasone_core::invoke::{Approval, ApprovalVerdict, InvokeRequest, Invoker, LocalInvoker};
 use nasone_core::registry::{RegisteredCapability, strip_transport_fields};
 use nasone_core::token::{Caller, TokenSummary};
 
@@ -87,12 +88,46 @@ pub(crate) fn describe_summary(t: &mut String, summary: &TokenSummary) {
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_default()
     );
+    describe_facts(t, &summary.facts);
+}
+
+/// One line of terminal text from a fact value: control characters
+/// (including ESC and line breaks) are shown escaped, so a stored model or
+/// serial string cannot rewrite what the person sees. Everything else is
+/// shown as it is, never shortened.
+fn plain(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// The ordered `summary.facts` of the verified token (ADR-003 §7.2): every
+/// fact, in order, never truncated. A key may repeat (a list); the
+/// numbering says how many there are, so a short list cannot pass for a
+/// long one.
+pub(crate) fn describe_facts(t: &mut String, facts: &[Fact]) {
+    if facts.is_empty() {
+        return;
+    }
+    let _ = writeln!(t, "  details ({} facts, in the order signed):", facts.len());
+    let width = facts.len().to_string().len();
+    for (i, f) in facts.iter().enumerate() {
+        let _ = writeln!(t, "    {:>width$}. {}: {}", i + 1, plain(&f.k), plain(&f.v));
+    }
 }
 
 fn prompt_text(
     cap: &RegisteredCapability,
     profile: &str,
     plan: &EnvelopePlan,
+    summary: &TokenSummary,
     expires_at: &str,
     expected: &str,
 ) -> String {
@@ -115,7 +150,7 @@ fn prompt_text(
             s.description
         );
     }
-    describe_summary(&mut t, &nasone_core::invoke::plan_summary(plan));
+    describe_summary(&mut t, summary);
     let _ = writeln!(t, "  reversible:    {}", plan.reversible);
     let _ = writeln!(t, "  token expires: {expires_at}");
     let _ = write!(
@@ -215,12 +250,32 @@ pub(crate) fn confirm_and_run(
     ) else {
         return s.failure(id, NasError::internal("the dry-run returned no plan token"));
     };
-    let expected = expected_name(id, &plan.affected).to_owned();
     let token = given.unwrap_or(confirmation.token);
+    // What the person is shown is the summary of the token that will be
+    // redeemed, taken from the read-only verdict, which verifies the MAC,
+    // binding, expiry, replay and fingerprint first (ADR-003 §7.2). For the
+    // token this process just signed it is the same summary the `nas
+    // approve` and MCP elicitation paths show. Never `plan` fields, never
+    // facts from anywhere else.
+    let verdict_req =
+        InvokeRequest::new(id, plan_input.clone(), actor.clone()).with_confirm_token(token.clone());
+    let summary = match c.invoker.approval_verdict(&verdict_req) {
+        Ok(ApprovalVerdict::Missing(pending)) => pending.summary,
+        // Everything holds and a person already approved this token
+        // (`nas approve`): the ledger is the approval, nothing to ask.
+        // Any refusal is answered by the invoker itself, which audits it,
+        // with no human asked.
+        Ok(ApprovalVerdict::Approved) | Err(_) => {
+            let req = InvokeRequest::new(id, plan_input, actor).with_confirm_token(token);
+            return Output::Envelope(Box::new(c.invoker.invoke(req)));
+        }
+    };
+    let expected = expected_name(id, &summary.affected).to_owned();
     let shown = term.show(&prompt_text(
         c.cap,
         &profile,
         &plan,
+        &summary,
         &confirmation.expires_at,
         &expected,
     ));
