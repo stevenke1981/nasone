@@ -2363,3 +2363,35 @@ mod elicitation {
         assert_complete(&root, "J15 repair");
     }
 }
+
+// ===========================================================================
+// accept registration
+// ===========================================================================
+
+/// X3-01b: `cargo xtask accept` runs this file and the ConPTY test, and the
+/// MCP staged-list tests.
+#[test]
+fn xtask_accept_registers_the_x301b_tests() {
+    let text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../xtask/src/accept.rs"),
+    )
+    .expect("xtask/src/accept.rs");
+    for needle in [
+        "&[\"x301b\", \"l302_pty\"]",
+        "&[\"l303_tools\", \"l303_real\", \"l303_jobs\"]",
+        "&[\"acceptance\"]",
+    ] {
+        assert!(text.contains(needle), "accept does not run {needle}");
+    }
+    // No test of this file may be ignored: accept would not run it.
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/x301b.rs"),
+    )
+    .expect("x301b.rs");
+    let attr = format!("#[{}", "ignore");
+    let ignored = src
+        .lines()
+        .filter(|l| l.trim_start().starts_with(&attr))
+        .count();
+    assert_eq!(ignored, 0, "an X3-01b test is ignored: accept skips it");
+}

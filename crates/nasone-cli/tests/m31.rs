@@ -600,10 +600,6 @@ fn j11b_the_m3_2_commands_and_tools_exist_and_their_dry_runs_write_nothing() {
     assert!(root.snapshot() == snap);
 }
 
-fn envelope_code(v: &Value) -> Value {
-    v["result"]["structuredContent"]["error"]["code"].clone()
-}
-
 // ===========================================================================
 // J14 (no repair needed): doctor's six rows on the real binary
 // ===========================================================================
