@@ -17,18 +17,8 @@ use nasone_core::invoke::Actor;
 use nasone_core::registry::Registry;
 
 /// Static description of the mock backend, for envelopes produced before
-/// (or without) opening it. Kept equal to `MockBackend::info()` by a test.
-pub const BACKEND_INFO: BackendInfo = BackendInfo {
-    kind: "mock",
-    simulated: true,
-    supported: &[
-        "system.info",
-        "share.list",
-        "share.create",
-        "doctor.run",
-        "audit.verify",
-    ],
-};
+/// (or without) opening it. Aliases `MockBackend::INFO` so the two cannot drift.
+pub const BACKEND_INFO: BackendInfo = MockBackend::INFO;
 
 /// Runtime context for building the invoker's registry.
 #[derive(Debug, Clone, Default)]
@@ -277,7 +267,14 @@ mod tests {
     fn registry_has_the_ops_and_doctor() {
         let r = build_registry(None).expect("registry");
         assert!(r.get("doctor.run").is_some_and(|c| c.is_executable()));
-        for id in ["system.info", "share.list", "share.create"] {
+        for id in [
+            "system.info",
+            "share.list",
+            "share.get",
+            "share.create",
+            "share.update",
+            "share.delete",
+        ] {
             assert!(r.get(id).is_some_and(|c| c.is_executable()), "{id}");
             assert!(BACKEND_INFO.supported.contains(&id));
         }
