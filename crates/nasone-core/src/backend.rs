@@ -127,6 +127,14 @@ pub trait View {
         Err(v2_unavailable(self.schema_version()))
     }
 
+    /// Whether this existing UID identifies a built-in user or group.
+    ///
+    /// Backends with protected seed principals override this for their snapshot.
+    /// Names alone do not identify a built-in principal.
+    fn principal_is_builtin(&self, _principal: Principal) -> bool {
+        false
+    }
+
     /// Entries for an existing share. A missing UID returns `E_NOT_FOUND`.
     fn share_acl(&self, _share: Uid) -> Result<&[AclEntry], NasError> {
         Err(v2_unavailable(self.schema_version()))
@@ -490,6 +498,13 @@ pub trait Backend: Send + Sync {
     /// key creation and post-commit failures as `WriteError::Committed`.
     fn init(&self, seed: &str) -> Result<Revision, NasError>;
 
+    /// Initializes a v2 profile at revision zero with a chain start and a
+    /// protected key. After the state replacement, report a follow-up failure
+    /// as [`WriteError::Committed`]. An existing state is never replaced.
+    fn init_v2(&self, _seed: &str) -> Result<Revision, WriteError> {
+        Err(WriteError::Uncommitted(v2_unsupported()))
+    }
+
     /// Calls `f` once with a loaded view and leaves persistent state unchanged.
     fn read(&self, f: &mut dyn FnMut(&dyn View) -> Result<(), NasError>) -> Result<(), NasError>;
 
@@ -544,6 +559,14 @@ pub trait Backend: Send + Sync {
     /// of the original refusal.
     fn append_refusal(&self, _refusal: &Refusal) -> RefusalOutcome {
         RefusalOutcome::NotRecorded(v2_unsupported())
+    }
+
+    /// Rotates a v2 profile key under the existing exclusive state lock after
+    /// approval by the CLI. Stages the protected next key before committing the
+    /// new generation and clearing approvals and consumed nonces. A retry
+    /// completes an already committed generation without advancing it again.
+    fn rotate_key(&self) -> Result<Revision, WriteError> {
+        Err(WriteError::Uncommitted(v2_unsupported()))
     }
 
     /// Upgrades a v1 profile under its existing exclusive lock, preserving
