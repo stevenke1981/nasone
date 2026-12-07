@@ -62,8 +62,15 @@ fn pump(r: impl std::io::Read + Send + 'static) -> Receiver<Chunk> {
 
 impl McpProc {
     pub fn spawn(exe: &str, args: &[&str]) -> Self {
+        Self::spawn_env(exe, args, &[])
+    }
+
+    /// Like [`spawn`](Self::spawn) with extra environment variables for this
+    /// child only (e.g. `NASONE_MOCK_FAULT`).
+    pub fn spawn_env(exe: &str, args: &[&str], env: &[(&str, &str)]) -> Self {
         let mut child = Command::new(exe)
             .args(args)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

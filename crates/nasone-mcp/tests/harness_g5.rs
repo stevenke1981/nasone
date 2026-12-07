@@ -30,10 +30,7 @@ fn panic_text(r: std::thread::Result<std::process::ExitStatus>) -> String {
 
 #[test]
 fn clean_eof_with_complete_lines_passes() {
-    let mut p = child(
-        "[Console]::Out.Write('{'+'}'+[char]10)",
-        "printf '{}\n'",
-    );
+    let mut p = child("[Console]::Out.Write('{'+'}'+[char]10)", "printf '{}\n'");
     let st = p.close_and_wait_exit();
     assert!(st.success());
     assert_eq!(p.seen.len(), 1);
