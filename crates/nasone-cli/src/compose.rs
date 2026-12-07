@@ -118,32 +118,21 @@ pub struct MaintenanceRequest {
     pub actor: Actor,
 }
 
-/// Result of `nas audit repair` (ADR-002 §6.2(b)).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RepairOutcome {
-    /// The tail was `valid`: nothing was written.
-    Unchanged,
-    /// The tail was `pending`: the missing committed bytes were appended.
-    Repaired {
-        /// Number of bytes appended.
-        bytes: u64,
-    },
-}
+/// Result of `nas audit repair` (ADR-002 §6.2(b)): `Unchanged` when the tail
+/// was `valid`, `Repaired { bytes }` when the missing committed bytes of a
+/// `pending` tail were appended.
+pub use nasone_core::backend::AuditRepair as RepairOutcome;
 
-/// Result of `nas audit reanchor` (ADR-002 §6.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReanchorOutcome {
-    /// `seq` of the appended `reanchor` line (the new anchor).
-    pub seq: u64,
-}
+/// Result of `nas audit reanchor` (ADR-002 §6.2): `seq` of the appended
+/// `reanchor` line (the new anchor).
+pub use nasone_core::backend::AuditReanchor as ReanchorOutcome;
 
 /// Backend maintenance entry points used by the built-in commands. Each runs
 /// under the backend's exclusive state lock and reports a failure after the
 /// state replacement as [`WriteError::Committed`] (→ `E_PARTIAL`).
 ///
 /// This is the composer seam of L2-02: [`BackendMaintenance`] forwards to the
-/// `Backend` methods that exist today and answers `E_UNSUPPORTED` (with
-/// `details.pending`) for the entry points C2-01/C2-02 have not delivered.
+/// `Backend` maintenance methods; tests inject their own.
 pub trait Maintenance {
     /// v2 `nas init`: revision 0, `chain_start`, then the key (ADR-002 §7).
     fn init_v2(&self, seed: &str) -> Result<Revision, WriteError>;
@@ -160,17 +149,6 @@ pub trait Maintenance {
 /// [`Maintenance`] over a `dyn Backend`.
 pub struct BackendMaintenance(pub Arc<dyn Backend>);
 
-/// `E_UNSUPPORTED` for an entry point the backend task has not delivered.
-fn pending(entry: &str, task: &str) -> WriteError {
-    WriteError::Uncommitted(
-        NasError::unsupported(format!(
-            "this backend does not provide `{entry}` yet ({task})"
-        ))
-        .with_detail("entry", entry)
-        .with_detail("pending", task),
-    )
-}
-
 impl Maintenance for BackendMaintenance {
     fn init_v2(&self, seed: &str) -> Result<Revision, WriteError> {
         self.0.init_v2(seed)
@@ -185,29 +163,27 @@ impl Maintenance for BackendMaintenance {
     }
 
     fn repair_audit(&self) -> Result<RepairOutcome, WriteError> {
-        Err(pending("Backend::repair_audit", "C2-02"))
+        self.0.repair_audit()
     }
 
     fn reanchor_audit(&self) -> Result<ReanchorOutcome, WriteError> {
-        Err(pending("Backend::reanchor_audit", "C2-02"))
+        self.0.reanchor_audit()
     }
 }
 
 /// The mock's maintenance entry points, except that `nas init` keeps
-/// creating a v1 profile for now: on a v2 profile the mock cannot run any
-/// write yet (`share.create` answers `E_STATE_VERSION` newer until the
-/// C2-02 commit path and the C2-03 v2 handlers are wired), so a v2 `init`
-/// would leave the profile unwritable. `init_v2` answers `E_UNSUPPORTED`
+/// creating a v1 profile for now: until the C2-03 v2 share handlers are
+/// registered, `share.create` on a v2 profile answers `E_STATE_VERSION`
+/// newer, so a v2 `init` would leave the profile unwritable. `init_v2` answers `E_UNSUPPORTED`
 /// and `nas init` falls back to the first-batch initializer; `nas migrate`
 /// upgrades the profile. Remove this wrapper when v2 writes work.
 struct MockMaintenance(BackendMaintenance);
 
 impl Maintenance for MockMaintenance {
     fn init_v2(&self, _seed: &str) -> Result<Revision, WriteError> {
-        Err(pending(
-            "v2 init through `nas init`",
-            "C2-02 write_v2 and C2-03 v2 share writes on the mock",
-        ))
+        Err(WriteError::Uncommitted(NasError::unsupported(
+            "v2 init through `nas init` waits for the C2-03 v2 share handlers",
+        )))
     }
     fn migrate(&self) -> Result<Revision, WriteError> {
         self.0.migrate()
@@ -230,17 +206,10 @@ pub struct Production {
     fault_active: std::sync::atomic::AtomicBool,
 }
 
-/// Seam for `Backend::fault_injection_active` (C2-02): the method is not on
-/// `main` yet, so this reports `false`. When C2-02 lands it becomes
-/// `backend.fault_injection_active()`.
-fn backend_reports_fault(_backend: &dyn Backend) -> bool {
-    false
-}
-
 impl Production {
     /// Records that a successfully opened backend injects faults.
     fn note_backend(&self, backend: &dyn Backend) {
-        if backend_reports_fault(backend) {
+        if backend.fault_injection_active() {
             self.fault_active
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }

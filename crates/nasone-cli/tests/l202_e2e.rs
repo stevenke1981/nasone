@@ -194,10 +194,12 @@ fn maintenance_commands_on_a_v2_profile() {
     assert_eq!(snapshot(&s), before);
     let r = nas(&s, &["migrate", "--dry-run"]);
     assert_eq!(code(&r), "E_VALIDATION");
-    // `nas audit repair` waits for C2-02: E_UNSUPPORTED, nothing touched.
+    // `nas audit repair` on a valid tail: nothing to append, nothing touched.
     let r = nas(&s, &["audit", "repair"]);
     assert_eq!(r.env["capability"], "cli.audit.repair");
-    assert_eq!(code(&r), "E_UNSUPPORTED", "{}", r.env);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(r.env["data"]["repaired"], false);
+    assert_eq!(r.env["data"]["appended_bytes"], 0);
     assert_eq!(snapshot(&s), before);
 }
 
