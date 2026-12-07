@@ -1210,7 +1210,17 @@ impl LocalInvoker {
                 }
             }
             Handler::Write(h) => {
-                let profile = self.resolve_and_check(cap, observed)?;
+                // A Job start, settle or cancel makes its first policy
+                // decision inside the lock, after step 0 (ADR-003 §6.3): an
+                // older state or a broken chain is reported before a deny.
+                // Not even `config.toml` is read before the lock: the bound
+                // profile names the call until the lock re-resolves it.
+                let profile = if is_job_op(cap) {
+                    observed.profile = Some(self.profile.name.clone());
+                    self.profile.clone()
+                } else {
+                    self.resolve_and_check(cap, observed)?
+                };
                 if transport.is_dry_run() {
                     self.plan_write(cap, h, &input, &profile, req, request_id, observed)
                 } else {
@@ -1260,6 +1270,9 @@ impl LocalInvoker {
             Ok(V2WriteOutcome::Planned(r)) => observed.revision = Some(r),
             Ok(_) => return Err(NasError::internal("backend wrote during a dry-run")),
             Err(e) if is_v2_unsupported(&e, invoked.get()) => {
+                if is_job_op(cap) {
+                    return Err(self.legacy_high_risk(cap, observed, e));
+                }
                 return self.legacy_plan(h, input, profile, req, request_id, observed);
             }
             Err(e) => return Err(self.write_error(e, request_id, observed)),
@@ -1334,6 +1347,9 @@ impl LocalInvoker {
             }
             Ok(_) => return Err(NasError::internal("backend did not commit the write")),
             Err(e) if is_v2_unsupported(&e, invoked.get()) => {
+                if is_job_op(cap) {
+                    return Err(self.legacy_high_risk(cap, observed, e));
+                }
                 return self.legacy_commit(cap, h, input, profile, req, request_id, observed);
             }
             Err(e) => return Err(self.write_error(e, request_id, observed)),
@@ -2099,6 +2115,12 @@ pub fn plan_with_basis(
     })?;
     plan.fingerprint = sealed.fingerprint;
     Ok((plan, sealed.facts))
+}
+
+/// A write-level capability whose policy is judged inside the lock: a Job
+/// start, `job.settle` or `job.cancel` (ADR-003 §6.3).
+fn is_job_op(cap: &RegisteredCapability) -> bool {
+    cap.starts_job() || cap.job_transition().is_some()
 }
 
 /// The origin check of `job.cancel` (ADR-003 K25, §6.3 cancel step 2):
