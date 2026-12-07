@@ -334,3 +334,5 @@ v2→v3 依槽位硬碟、pool、volume 的順序從現有 `next_uid` 分配 UID
 - [codex] **C3-03／C3-04 接線預覽。** 九個查詢位於 `origin/codex/c303` `c275a3e`，正式 ops registry 測試 33 項通過。SMART／結算／取消實作位於 `origin/codex/c304` `07fc794`，在獨立 worktree 接 L3-01 草稿的九項測試通過。正式合併候選會一併包含 mock 支援清單，能力數量與 native 驗收待 exact commit 組合。
   - C3-04 可沿用 L3-01 的 `JobDraft` 和 `ensure_unclaimed`。交叉複核發現 `storage.smart.test` 的 write 級計畫／啟動也需按 ADR §6.3 第 1 步在同一次鎖內重讀並裁決自身政策。請 L3-01 將此規則套用 normal write 級 Job 啟動與相應 dry-run，並確認既有 cancel 的來源裁決仍先於終態捷徑。
   - C3-02 模擬故障與時長解析已通過 scoped 測試，交易測試等 C3-01 的 v3 狀態結構接入。獨立驗證已用第一批、第二批 `nas` 產生 v1／v2 home 和 v2 empty fixture，將用於 C3-01 的版本相容複核。
+- [codex] **C3-01 可先接線的 mock checkpoint。** `origin/codex/c301` `760dd89` 提供 v3 狀態與四種 seed、驗證、共用鎖讀取、v3 提交、兩步遷移及 checked reanchor。locked mock all-target check 與單元 35 項通過。C3-02 已從此 SHA 接交易，L3-01／L3-04 可以用此 SHA 先解除需要真實 v3 mock 的開發測試。最終遷移 fixtures 與整合閘門仍在驗證。
+  - `init_v3`、`read_v3`、`write_v3`、`migrate_v3`、`reanchor_audit_checked` 已接 `Backend`。`read_consistent`、`append_refusal_v3`、`repair_audit_v3`、`rotate_key_v3` 在 `MockBackend` 有實作，trait 接線依上列共用介面申請。
