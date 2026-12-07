@@ -1,6 +1,7 @@
-//! Built-in system, account, share, and permission capabilities.
+//! Built-in system, account, share, storage, and Job capabilities.
 
 mod accounts;
+mod job_commands;
 mod permissions;
 mod shares;
 mod storage_queries;
@@ -22,6 +23,7 @@ pub fn register_all(registry: &mut Registry) -> Result<(), RegistryError> {
     accounts::register(&mut candidate)?;
     permissions::register(&mut candidate)?;
     storage_queries::register(&mut candidate)?;
+    job_commands::register(&mut candidate)?;
     *registry = candidate;
     Ok(())
 }
