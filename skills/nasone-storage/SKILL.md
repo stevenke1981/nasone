@@ -51,7 +51,7 @@ The `home-4bay-degraded` seed has four disks, `pool1` (RAID 5, `degraded`) and `
 
 | Object | Fields to read |
 |---|---|
-| Disk | `id`, `slot`, `model`, `serial`, `size_bytes`, `status` (`unused`, `in_pool`, `rebuilding`, `failed`), `health` (`healthy`, `warning`, `failing`), `pool` (pool `uid`, present only when in a pool) |
+| Disk | `id`, `slot`, `model`, `serial`, `size_bytes`, `status` (`unused`, `in_pool`, `rebuilding`, `failed`), `health` (`healthy`, `warning`, `failing`), `pool` (pool `uid`; absent when the disk belongs to no pool. A `failed` member still shows its pool until a repair replaces it) |
 | SMART (`smart get`) | `smart` (temperature, power-on hours, reallocated and pending sectors), `last_test` (`kind`, `result`: `passed`, `failed` or `aborted`, `finished_at`) once a test has settled |
 | Pool | `name`, `raid`, `disks` (member `uid`s in slot order), `size_bytes`, `allocated_bytes`, `status` (`healthy`, `degraded`, `repairing`, `failed`), `job_id` while repairing |
 | Volume | `name`, `pool` (pool `uid`), `fs` (`btrfs` or `ext4`), `size_bytes`, `used_bytes`, `status` (`healthy`, `degraded`, `crashed`), `share_count` |
@@ -78,7 +78,7 @@ nas storage smart get disk1 --json
 
 ## Pools and volumes: create and delete
 
-Pool and volume deletes need the profile to allow `destructive`. The default profile has `max_risk = "write"`, so the person has to set this in `<state-dir>/config.toml` (only the user edits that file):
+`pool create`, `pool delete`, `pool repair` and `volume delete` are destructive, so the profile has to allow `destructive`. The default profile has `max_risk = "write"`, so the person has to set this in `<state-dir>/config.toml` (only the user edits that file):
 
 ```toml
 # <state-dir>/config.toml
@@ -90,6 +90,7 @@ Create a pool from unused disks, then a volume on it. The disk order is the RAID
 
 ```sh
 nas storage pool create scratch --raid basic --disks disk4 --dry-run --json
+# the person approves the token (`plan.confirmation.approve_command`); you never do
 nas storage pool create scratch --raid basic --disks disk4 --confirm-token <token> --json
 nas storage volume create scratch1 --pool scratch --size-bytes 1073741824 --json
 ```
@@ -97,7 +98,7 @@ nas storage volume create scratch1 --pool scratch --size-bytes 1073741824 --json
 - `pool create` is destructive: its plan has `data_loss: "certain"`. It needs the approval flow. Members must be `unused` and not `failing`. `--raid` is `basic`, `raid1`, `raid5`, `raid6` or `raid10`, and the disk count must fit the level (`raid_disk_count` otherwise).
 - `volume create` is a write with no token and completes at once. The volume is empty (`used_bytes: 0`), has no shares and no permissions. `--fs` is `btrfs` (default) or `ext4`. `--size-bytes` is a positive integer up to 2^53−1 (`E_VALIDATION` otherwise). A size above the pool's unallocated bytes gives `E_PRECONDITION`, `details.reason = "insufficient_capacity"`, with `available_bytes` and `requested_bytes`.
 
-Delete in this order: shares, then volume, then pool. Each delete is destructive and needs its own approval.
+Delete in this order: shares, then volume, then pool. Each delete is destructive and needs its own approval by the person, the same plan, approve, redeem flow as `share.delete`.
 
 ```sh
 nas storage pool delete scratch --dry-run --json
@@ -121,7 +122,7 @@ nas storage pool repair pool1 --disk disk4 --confirm-token <token> --json
 nas storage pool get pool1 --json
 nas job get 13 --json
 nas storage smart test disk1 --kind short --json
-nas job wait 13 --json
+nas job wait 13 --timeout 150 --json
 nas storage pool get pool1 --json
 ```
 
@@ -129,8 +130,8 @@ nas storage pool get pool1 --json
 2. Dry-run. `plan.data_loss` is `certain`: the replacement disk's existing contents are erased. Give the person the plan and `plan.confirmation.approve_command`. Do not approve it yourself.
 3. Redeem after approval. The pool becomes `repairing` with `job_id` set, and the replacement disk becomes `rebuilding`. The response is the Job, `phase: "running"`.
 4. While the repair runs, `storage smart test disk1` is refused with `E_CONFLICT` and `details.reason = "resource_busy"` and `details.job_id: 13`. Pool members, the replacement and the pool's volumes are all claimed.
-5. `nas job wait 13` settles the repair. Three outcomes:
-   - `succeeded`: the pool is `healthy`; the replacement sits in the failed member's slot and is `in_pool`. The failed disk stays `failed`, so `storage.disk.health` in doctor keeps reporting it until a person deals with the hardware.
+5. On the mock a repair takes 120 s and `job wait` gives up after 60 s by default, so pass `--timeout 150` (an `E_TIMEOUT` changes nothing; wait again). `nas job wait 13` then settles the repair. Three outcomes:
+   - `succeeded`: the pool is `healthy`; the replacement sits in the failed member's RAID slot (its position in the pool's `disks`) and is `in_pool`. The failed disk stays `failed`, so `storage.disk.health` in doctor keeps reporting it until a person deals with the hardware.
    - `failed`: the pool is `degraded` again, the original member is back in its slot, and the replacement is `unused` with its contents erased.
    - `cancelled` (`nas job cancel`, only before the Job is due): the same state as `failed`.
 
@@ -138,7 +139,7 @@ In every outcome the pool's size, its volumes and their shares are unchanged. A 
 
 The repair duration is read at the dry-run and again at redeem. If it changed in between, the redeem returns `E_PLAN_STALE`, `details.reason = "state_changed"`, and the token is not used. Dry-run again.
 
-If the start reply is lost, the same token can be redeemed once more within its expiry. `replayed` means the first redeem committed; check `nas job list --state all --json` either way.
+If the start reply is lost, the same token can be redeemed once more within its expiry. `E_PLAN_INVALID` with `details.reason = "replayed"` means the first redeem committed; check `nas job list --state all --json` either way.
 
 ## Conflicts: `resource_busy`
 
@@ -146,12 +147,12 @@ A running Job claims resources until it is settled. Other work on a claimed reso
 
 | Claimed by | Refused while the Job runs |
 |---|---|
-| SMART test | another test on the same disk |
-| Pool repair | `pool create` or `pool delete` for the pool, a SMART test on any member or the replacement, `volume create` or `volume delete` on the pool, and a repair of the pool |
+| SMART test on a disk | another test on that disk; `pool create` with that disk; `pool repair` with that disk as the replacement; `pool repair` or `pool delete` when that disk is a member of the pool |
+| Pool repair | `pool delete`, `volume create`, `volume delete` and another repair on the pool; a SMART test on any member or the replacement; `pool create` with the replacement disk |
 
 - The refusal is `E_CONFLICT` (exit 4), `details.reason = "resource_busy"`, `details.job_id`. It is not retryable. Wait for that Job (`nas job wait <job_id>`) and then try again, or ask the person.
 - `details.job_id` is the lowest ID when several Jobs claim the resource.
-- Shares and users are not blocked. A `degraded` or `repairing` volume keeps its share and permission operations.
+- Tests on two different members of one pool can run together. A test on a member does not block `volume create` or `volume delete`. Shares and users are never blocked. A `degraded` or `repairing` volume keeps its share and permission operations.
 - A busy resource is checked before the other reasons, so `pool_in_use` does not show up while a repair is running.
 
 ## Jobs: the storage specifics
@@ -190,17 +191,17 @@ nas storage volume list --json
 | Row | Warns or fails when |
 |---|---|
 | `storage.disk.health` | a disk's `health` is `warning` (warn) or `failing`/`failed` (fail), and names the disk |
-| `storage.pool.health` | a pool is `repairing` (warn, with the Job ID), or `degraded` or `failed` (fail); names the replacement candidates |
+| `storage.pool.health` | a pool is `repairing` (warn, with the Job ID), or `degraded` or `failed` (fail); `evidence` lists `replacement_candidates`, and `suggestion.commands` has the repair dry-run only when one qualifies |
 | `storage.volume.usage` | used space is 80% or more (warn) or 90% or more (fail) |
-| `share.volume` | a share's volume is `crashed` (fail), and the shares that cannot be used are listed |
-| `job.unsettled` | a `running` Job is past its due time (warn); the suggestion is `nas job settle <id>` |
+| `share.volume` | a share's volume is `crashed` (fail); `evidence.unusable` lists those shares |
+| `job.unsettled` | a `running` Job is past its due time (warn); `suggestion.commands` has `nas job settle <id>` |
 | `audit.size` | the audit file is 64 MiB or more, or has 100,000 lines or more (warn) |
 
 On a profile that is not v3, all six rows are `skip` and say to run `nas migrate`. Doctor exits 20 for warnings and 21 for failures; read `data.summary` for the counts.
 
 ## MCP
 
-The storage read tools are `nas_storage_disk_list`, `nas_storage_disk_get`, `nas_storage_smart_get`, `nas_storage_pool_list`, `nas_storage_pool_get`, `nas_storage_volume_list`, `nas_storage_volume_get`, `nas_job_list` and `nas_job_get`. The write tools are `nas_storage_smart_test`, `nas_storage_volume_create`, `nas_job_settle` and `nas_job_cancel`. The destructive tools are `nas_storage_pool_create`, `nas_storage_pool_delete`, `nas_storage_pool_repair` and `nas_storage_volume_delete`; they are listed only under `--max-risk destructive` (see `nasone-basics`).
+The storage read tools are `nas_storage_disk_list`, `nas_storage_disk_get`, `nas_storage_smart_get`, `nas_storage_pool_list`, `nas_storage_pool_get`, `nas_storage_volume_list`, `nas_storage_volume_get`, `nas_job_list` and `nas_job_get`. The write tools are `nas_storage_smart_test`, `nas_storage_volume_create`, `nas_job_settle` and `nas_job_cancel`. The destructive tools are `nas_storage_pool_create`, `nas_storage_pool_delete`, `nas_storage_pool_repair` and `nas_storage_volume_delete`; they are listed only under `--max-risk destructive` or `admin`, and the human approval flow in `nasone-basics` applies to them (`dry_run`, then `confirm_token`).
 
 There is no MCP wait tool. Over MCP, call `nas_job_get` until `observed.due` is true, then `nas_job_settle`.
 
@@ -212,7 +213,7 @@ There is no MCP wait tool. Over MCP, call `nas_job_get` until `observed.due` is 
 | `E_PRECONDITION` (7) | `job_running` | Settle before the due time. Use `nas job wait`. |
 | `E_PRECONDITION` (7) | `job_finished` | Cancel after due or finished. Settle it instead. |
 | `E_PRECONDITION` (7) | `pool_in_use`, `volume_in_use` | Delete the volumes, or the shares, first. |
-| `E_PRECONDITION` (7) | `volume_unavailable` | The volume's pool has failed. Wait or tell the person (share create, see `nasone-shares`). |
+| `E_PRECONDITION` (7) | `volume_unavailable` | `share create` on a `crashed` volume (its pool has `failed`). Nothing you can run fixes a failed pool. Stop and tell the person (see `nasone-shares`). |
 | `E_PRECONDITION` (7) | `pool_not_degraded`, `pool_failed` | Repair needs a `degraded` pool; a failed pool needs a person. |
 | `E_PRECONDITION` (7) | `disk_not_unused`, `disk_unhealthy`, `disk_failed`, `disk_too_small` | Pick another disk. `disk_failed` also refuses a SMART test. |
 | `E_PRECONDITION` (7) | `raid_disk_count`, `insufficient_capacity` | Fix the disk count for the RAID level or the volume size. |

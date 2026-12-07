@@ -1891,7 +1891,7 @@ fn storage(doc: &mut Doc) {
         "{}",
         busy.env
     );
-    let w = doc.take("nas job wait 13 --json").run(&st);
+    let w = doc.take("nas job wait 13 --timeout 150 --json").run(&st);
     assert_eq!(w.code, 0, "{}", w.env);
     assert_eq!(w.env["data"]["job"]["phase"], json!("succeeded"));
     assert_eq!(

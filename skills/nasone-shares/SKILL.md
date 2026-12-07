@@ -81,7 +81,7 @@ nas share create CON --volume volume1 --dry-run --json
 
 A share lives on one volume, and a volume belongs to one storage pool (`nasone-storage` covers pools and volumes). Three rules follow from that:
 
-- `share.create` checks the volume's `status`. A `degraded` volume (its pool is degraded or being repaired) still takes shares. A `crashed` volume (its pool has failed) refuses the create with `E_PRECONDITION`, `details.reason = "volume_unavailable"` (exit 7). Input and output do not change; wait for the pool to be repaired, or tell the user.
+- `share.create` checks the volume's `status`. A `degraded` volume (its pool is degraded or being repaired) still takes shares. A `crashed` volume (its pool has failed) refuses the create with `E_PRECONDITION`, `details.reason = "volume_unavailable"` (exit 7). Input and output do not change. Nothing you can run repairs a failed pool: stop and tell the user.
 - The volume name is matched case-insensitively and stored as the spelling of the volume, as with `share.create` above.
 - A volume that still holds shares cannot be deleted (`volume_in_use`). Delete the shares first (the delete flow below), then the volume. Check `share_count` with `nas storage volume get <NAME> --json`.
 
@@ -206,7 +206,8 @@ Elicitation is only used when the person started the server with `--approval eli
 | `E_CONFIRMATION_REQUIRED` | 6 | Delete without token (`token_missing`) or before approval (`approval_pending`) |
 | `E_PLAN_STALE` | 6 | `expired`, `state_changed`, `policy_changed`; dry-run again |
 | `E_PLAN_INVALID` | 6 | `replayed`, `input`, `caller`, `capability`, `signature`, `malformed`; dry-run again |
-| `E_PRECONDITION` | 7 | `volume_unavailable` on create (the volume's pool failed; wait or tell the user); `key_missing` or `audit_chain_broken` (a person must repair the state) || `E_STATE_VERSION` | 8 | Profile is still v1: run `nas migrate` (see `nasone-basics`) |
+| `E_PRECONDITION` | 7 | `volume_unavailable` on create (the volume's pool failed; stop and tell the user); `key_missing` or `audit_chain_broken` (a person must repair the state) |
+| `E_STATE_VERSION` | 8 | Profile is still v1: run `nas migrate` (see `nasone-basics`) |
 | `E_NOT_INITIALIZED` | 8 | No state yet: `nas init` |
 
 Discover the full detail for any of these with `nas help share.delete --json` or `nas help errors E_PLAN_STALE --json`.
