@@ -16,6 +16,10 @@ use super::{
     read_audit_bytes, read_token_key,
 };
 
+#[cfg(all(test, windows))]
+#[path = "v3_tests.rs"]
+mod tests;
+
 pub(crate) fn init_v3(
     profile_dir: &Path,
     seed: &str,
