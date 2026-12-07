@@ -3,7 +3,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::sync::Barrier;
 use std::thread;
 
-use nasone_core::backend::{ApprovalRecord, ConsumedNonce, Txn};
+use nasone_core::backend::{ApprovalRecord, ConsumedNonce, RevisionRange, Txn};
 use nasone_core::canon::sha256_hex;
 use nasone_core::domain::{Name, Share};
 use nasone_core::error::ErrorCode;
@@ -14,7 +14,7 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE}
 use super::*;
 use crate::files::{read_token_key, test_support::Fixture};
 use crate::state::LoadError;
-use crate::state::{State, v2::RevisionRange};
+use crate::state::State;
 
 const PARTIAL_LEGACY: &[u8] =
     "{\"revision\":1,\"name\":\"舊檔\"}\n{\"revision\":3,\"name\":\"原紀錄\"}".as_bytes();

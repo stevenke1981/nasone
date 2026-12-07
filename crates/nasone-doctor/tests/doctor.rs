@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use nasone_core::audit::{self, Anchor, LineKind};
 use nasone_core::backend::{
-    AuditHead, Backend, BackendInfo, StateProbe, View, WriteAttempt, WriteError, WriteOutcome,
+    AuditHead, Backend, BackendInfo, LegacyAuditRecord, RevisionRange, StateProbe, View,
+    WriteAttempt, WriteError, WriteOutcome,
 };
 use nasone_core::domain::{Revision, Share};
 use nasone_core::error::{ErrorCode, NasError, reason};
@@ -44,6 +45,8 @@ struct V2Fixture {
     time_floor: u64,
     state_generation: u64,
     key: KeySpec,
+    /// The migration record (`View::legacy_audit`).
+    legacy: Option<LegacyAuditRecord>,
 }
 
 /// Secret bytes of the fake key; must never show up in a report.
@@ -83,6 +86,9 @@ impl View for FakeView {
                 NasError::backend(e.to_string())
             }
         })
+    }
+    fn legacy_audit(&self) -> Result<Option<LegacyAuditRecord>, NasError> {
+        Ok(self.v2.as_ref().ok_or_else(v2_missing)?.legacy.clone())
     }
     fn time_floor(&self) -> Result<u64, NasError> {
         self.v2
@@ -526,6 +532,7 @@ fn fixture_for(dir: &Path, head: &Anchor, revision: u64) -> V2Fixture {
         time_floor: 1_000,
         state_generation: 1,
         key: KeySpec::Ok(1),
+        legacy: None,
     }
 }
 
@@ -1204,10 +1211,13 @@ fn audit_chain_reports_pre_migration_gaps_without_endorsing_them() {
     file.extend_from_slice(&g.append);
     fs::write(dir.join("audit.jsonl"), &file).unwrap();
     let backend = FakeBackend::new(StateProbe::Healthy { revision: 3 }, false)
-        .with_v2(fixture_for(&dir, &g.head, 3));
+        .with_v2(migrated_fixture(&dir, &g.head, 3, &legacy, &[(2, 2)]));
     let r = run_all(&backend, tmp.path(), None, None);
     let c = find(&r, "audit.chain");
     assert_eq!(c.status, CheckStatus::Ok, "{c:#?}");
+    assert_eq!(c.evidence["pre_chain_gaps"]["source"], "migration_record");
+    assert_eq!(c.evidence["pre_chain_gaps"]["through_revision"], 3);
+    assert_eq!(c.evidence["pre_chain_gaps"]["current"]["hash"], "match");
     assert_eq!(c.evidence["legacy"]["hash_ok"], true);
     assert_eq!(c.evidence["legacy"]["bytes"], legacy.len());
     assert_eq!(
@@ -1238,6 +1248,129 @@ fn audit_chain_reports_pre_migration_gaps_without_endorsing_them() {
         find(&r, "audit.chain").evidence["first_break"]["code"],
         "legacy_hash_mismatch"
     );
+}
+
+/// A fixture for a profile migrated from v1 with `legacy` bytes, recording
+/// `gaps` as the migration did.
+fn migrated_fixture(
+    dir: &Path,
+    head: &Anchor,
+    revision: u64,
+    legacy: &[u8],
+    gaps: &[(u64, u64)],
+) -> V2Fixture {
+    let mut f = fixture_for(dir, head, revision);
+    f.legacy = Some(LegacyAuditRecord {
+        bytes: legacy.len() as u64,
+        hash: nasone_core::canon::sha256_hex(legacy),
+        lines: legacy.split_inclusive(|b| *b == b'\n').count() as u64,
+        missing_lf: !legacy.ends_with(b"\n"),
+        missing_revisions: gaps
+            .iter()
+            .map(|&(from, to)| RevisionRange { from, to })
+            .collect(),
+    });
+    f
+}
+
+/// Legacy lines for revisions 1 and 3 (2 missing), migrated at revision 3;
+/// returns the temp dir, profile dir, backend, legacy bytes and file bytes.
+fn migrated_env() -> (TempDir, PathBuf, FakeBackend, Vec<u8>, Vec<u8>) {
+    let tmp = TempDir::new();
+    let dir = init_dirs(tmp.path());
+    let legacy = audit_lines(&[1, 3]).into_bytes();
+    let g = audit::genesis(&legacy, record(3)).unwrap();
+    let mut file = legacy.clone();
+    file.extend_from_slice(&g.append);
+    fs::write(dir.join("audit.jsonl"), &file).unwrap();
+    let backend = FakeBackend::new(StateProbe::Healthy { revision: 3 }, false)
+        .with_v2(migrated_fixture(&dir, &g.head, 3, &legacy, &[(2, 2)]));
+    (tmp, dir, backend, legacy, file)
+}
+
+#[test]
+fn recorded_migration_gaps_survive_an_altered_legacy_line() {
+    let (tmp, dir, backend, legacy, file) = migrated_env();
+    // Rewrite legacy line 1 as revision 2: recomputing would now report
+    // revision 1 missing instead of 2.
+    let mut t = file.clone();
+    let at = legacy
+        .windows(12)
+        .position(|w| w == b"\"revision\":1")
+        .unwrap();
+    t[at + 11] = b'2';
+    fs::write(dir.join("audit.jsonl"), &t).unwrap();
+
+    let c = find(&run_all(&backend, tmp.path(), None, None), "audit.chain").clone();
+    let gaps = &c.evidence["pre_chain_gaps"];
+    assert_eq!(
+        gaps["missing_revisions"],
+        json!([{"from": 2, "to": 2}]),
+        "{c:#?}"
+    );
+    assert_eq!(gaps["legacy_bytes"], legacy.len());
+    assert_eq!(gaps["legacy_lines"], 2);
+    assert_eq!(gaps["current"]["hash"], "mismatch");
+    assert_eq!(
+        gaps["current"]["recorded_hash"],
+        nasone_core::canon::sha256_hex(&legacy)
+    );
+    assert_eq!(
+        gaps["current"]["current_hash"],
+        nasone_core::canon::sha256_hex(&t[..legacy.len()])
+    );
+    assert_eq!(gaps["current"]["note"], "computed from the current bytes");
+
+    // audit.verify reads the same record.
+    let inv = verify_invoker(tmp.path(), backend);
+    let d = verify(&inv).data.unwrap();
+    assert_eq!(
+        d["pre_chain_gaps"]["missing_revisions"],
+        json!([{"from": 2, "to": 2}])
+    );
+    assert_eq!(d["pre_chain_gaps"]["current"]["hash"], "mismatch");
+    assert_eq!(d["status"], "broken");
+}
+
+#[test]
+fn recorded_migration_gaps_survive_a_lost_chain_start() {
+    let tmp = TempDir::new();
+    let dir = init_dirs(tmp.path());
+    let legacy = audit_lines(&[1, 3]).into_bytes();
+    let g = audit::genesis(&legacy, record(3)).unwrap();
+    let mut chained = legacy.clone();
+    chained.extend_from_slice(&g.append);
+    let c4 = audit::commit_append(&chained, &g.head, LineKind::Commit, record(4)).unwrap();
+    let backend = FakeBackend::new(StateProbe::Healthy { revision: 4 }, false)
+        .with_v2(migrated_fixture(&dir, &c4.head, 4, &legacy, &[(2, 2)]));
+    // The chain_start line is gone; the legacy bytes and the commit remain.
+    let mut file = legacy.clone();
+    file.extend_from_slice(&c4.append);
+    fs::write(dir.join("audit.jsonl"), &file).unwrap();
+    let c = find(&run_all(&backend, tmp.path(), None, None), "audit.chain").clone();
+    assert_eq!(c.status, CheckStatus::Fail, "{c:#?}");
+    assert_eq!(c.evidence["legacy"], Value::Null, "no chain_start: {c:#?}");
+    let gaps = &c.evidence["pre_chain_gaps"];
+    assert_eq!(
+        gaps["missing_revisions"],
+        json!([{"from": 2, "to": 2}]),
+        "{c:#?}"
+    );
+    assert_eq!(gaps["through_revision"], Value::Null);
+    // The legacy bytes themselves are intact.
+    assert_eq!(gaps["current"]["hash"], "match");
+    assert_eq!(gaps["current"]["invalid_lines"], json!([]));
+
+    // Also when the legacy bytes are cut short: still reported, mismatch.
+    fs::write(dir.join("audit.jsonl"), &legacy[..legacy.len() - 4]).unwrap();
+    let inv = verify_invoker(tmp.path(), backend);
+    let d = verify(&inv).data.unwrap();
+    let gaps = &d["pre_chain_gaps"];
+    assert_eq!(gaps["missing_revisions"], json!([{"from": 2, "to": 2}]));
+    assert_eq!(gaps["current"]["hash"], "mismatch");
+    assert_eq!(gaps["current"]["current_hash"], Value::Null);
+    assert_eq!(gaps["current"]["available_bytes"], legacy.len() - 4);
+    assert_eq!(gaps["current"]["invalid_lines"][0]["line"], 2);
 }
 
 #[test]

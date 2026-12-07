@@ -39,6 +39,30 @@ pub struct AuditHead {
     pub unconfirmed: String,
 }
 
+/// Audit history recorded when a profile was migrated from v1.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyAuditRecord {
+    /// Length of the original v1 prefix in bytes, before any separator LF.
+    pub bytes: u64,
+    /// Lowercase hex SHA-256 of the original v1 prefix.
+    pub hash: String,
+    /// Number of legacy lines, including an unterminated final line.
+    pub lines: u64,
+    /// Whether the nonempty v1 prefix lacked a terminating LF.
+    pub missing_lf: bool,
+    /// Inclusive ranges of revisions absent at migration time.
+    pub missing_revisions: Vec<RevisionRange>,
+}
+
+/// An inclusive range of state revisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevisionRange {
+    pub from: Revision,
+    pub to: Revision,
+}
+
 /// Read-only classification of the audit tail in the selected snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuditTailStatus {
@@ -164,6 +188,13 @@ pub trait View {
     /// The exact audit bytes from the locked snapshot used for verification.
     /// Missing or unreadable history is an error.
     fn audit_bytes(&self) -> Result<Vec<u8>, NasError> {
+        Err(v2_unavailable(self.schema_version()))
+    }
+
+    /// Returns the migration record from this snapshot. A profile initialized
+    /// directly as v2 has no migration record. Current audit bytes are checked
+    /// separately.
+    fn legacy_audit(&self) -> Result<Option<LegacyAuditRecord>, NasError> {
         Err(v2_unavailable(self.schema_version()))
     }
 

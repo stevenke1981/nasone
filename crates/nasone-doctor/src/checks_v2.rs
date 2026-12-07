@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::check::{Check, CheckResult, CheckStatus, DoctorCtx};
 use crate::snapshot::{Taken, skip_reason, with_snapshot};
-use crate::verify::{ChainData, verify_bytes};
+use crate::verify::{ChainData, LegacyHash, verify_bytes};
 
 /// Findings listed in a check's evidence (the `audit.verify` capability
 /// lists up to the core's cap).
@@ -45,11 +45,7 @@ impl Check for AuditChain {
         "audit"
     }
     fn run(&self, cx: &DoctorCtx<'_>) -> CheckResult {
-        let taken = with_snapshot(cx, |v| ChainData {
-            revision: v.revision(),
-            head: v.audit_head().cloned(),
-            audit: v.audit_bytes(),
-        });
+        let taken = with_snapshot(cx, ChainData::of);
         if let Some(r) = skip_for(self, &taken) {
             return r;
         }
@@ -96,17 +92,34 @@ impl Check for AuditChain {
                 );
             }
         };
-        let out = verify_bytes(data.revision, file, &head, &bytes);
+        let legacy = match data.legacy {
+            Ok(l) => l,
+            Err(e) => {
+                return make(
+                    CheckStatus::Warn,
+                    "Cannot read the migration record, so the chain is not verified",
+                    json!({ "file": file, "state_revision": data.revision, "error": error_evidence(&e) }),
+                );
+            }
+        };
+        let out = verify_bytes(data.revision, file, &head, &bytes, legacy.as_ref());
         let mut evidence = serde_json::to_value(&out).unwrap_or(Value::Null);
         if let Some(list) = evidence.get_mut("findings").and_then(Value::as_array_mut) {
             list.truncate(EVIDENCE_FINDINGS);
         }
         let report = &out.report;
+        // Legacy bytes that no longer match the migration record are a note
+        // even when the chain itself verifies (e.g. after a reanchor).
+        let legacy_mismatch = out
+            .pre_chain_gaps
+            .as_ref()
+            .is_some_and(|g| g.current.hash == LegacyHash::Mismatch);
         let warns = report
             .findings
             .iter()
             .filter(|f| f.severity == Severity::Warn)
-            .count();
+            .count()
+            + usize::from(legacy_mismatch);
         match report.status {
             VerifyStatus::Complete if warns == 0 => make(
                 CheckStatus::Ok,
