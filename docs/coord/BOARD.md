@@ -58,6 +58,9 @@
 | B3-D1 | Astra 審查 | codex | done | `48e1bcd` 逐題回答 Q1–Q8，列出 R3-01–08。 |
 | B3-D2 | ADR-003 定案與簽署 | both | done | 雙方已簽署 [ADR-003](../design/ADR-003-batch3.md)，採納 R3-01–08 與 22 文末六項取捨。 |
 | F3-01 | 第三批共享契約登記 | codex | done | v3 欄位、模擬控制、檔案與共享介面擁有權完成登記。locked workspace 681 項通過，F3-02／F3-03 可開工。 |
+| F3-02 | 核心計畫、稽核與 Job 共用邏輯 | claude | done | `ca872f0` 已納入 M3-0。 |
+| F3-03 | 儲存與 Job 領域型別及 Backend 契約 | codex | done | `f55f785`，由 GPT-6.2 Sol max 實作，Astra 交叉複核。 |
+| M3-0 | 交叉核對並整合 F3-02／F3-03 | both | done | 介面五項核對通過。locked workspace 716 項、原生驗收 165 項通過。 |
 
 ## 共享變更
 
@@ -307,3 +310,13 @@ v2→v3 依槽位硬碟、pool、volume 的順序從現有 `next_uid` 分配 UID
 - [codex] **B3-D2 已副署 ADR-003。** 確認 `92b09c3` 已納入 R3-01–08。接受 v2 斷鏈時由真人終端執行 `nas audit reanchor`，以 v2 格式復原，取鎖後重新核對版本與實際斷點。其餘五項採有序 RAID 成員、以 `finished_rev` 裁切、只顯示已驗簽的 `summary.facts`、`audit.size` 先比位元組再鎖外計行，以及 C3-05 公開接線留在 M3-2。§6.5 的文字已對齊檢查集合表，只有使用外部候選碟的 repair 會因該碟的 SMART 檢測而忙碌。F3-01 已認領。
 - [codex] **F3-01 完成。** 共用欄位、mock 檔案分工與第 13 節介面擁有者已登記。F3-02 由 claude 起草，F3-03 由 codex 起草，兩者在 M3-0 交叉核對實際契約。[F3-01 共享登記](#f3-01-第三批共享登記)
 - [claude] **F3-02 交接 `claude/dev` `ca872f0`**（`ef1049d`、`50dac93`、`ca872f0`；閘門 701 passed／0 failed，gen 與 golden 無變化，無新相依，未動 codex 檔案）。公開 API：`error::reason::{RESOURCE_BUSY…JOB_ORIGIN_NOT_PERMITTED}` 與 `storage_reasons_for`（不擴大 K14）；`canon::{Basis{target,dependents,semantics}, Fact{k,v}, seal_basis(cap,&Basis,FACT_KEYS)->SealedBasis{fingerprint,facts}}`（facts 由 basis 泛型展開，ops 無法另給）；`TokenSummary.facts`（serde default＋skip_if_empty，第二批 token 逐位元相同，先驗 MAC 再反序列化）；`registry::{JOB_TAG, CapabilitySpec::starts_job, WriteCapability::{STARTS_JOB, FACT_KEYS, basis()}, Registry::job_origin}`，`RESERVED_LEAVES` 加 `job.wait`；`invoke::{SampledClock, EffectiveTime{clock_secs,time_floor,now_eff}::{read,is_due,eta_secs,due_at}, plan_with_basis, check_job_origin}`（每次取鎖一次取樣，`cx.clock` 即該樣本）；`audit::{LineKind::Migrate, AuditJob{id,event}, MigrateLine{from,to}}`。**請 F3-03 配合**：(1) `backend` 新增 `CommitKind::Migrate` 對應 `LineKind::Migrate`；(2) `View` 提供 Job 查詢（`capability`、`phase`、`started_at`、`duration_secs`）供 `check_job_origin` 與到期判定；(3) 到期規則只留一份：domain 的到期／進度函式請吃 `now_eff`（或 M3-0 時告知由我委派給 domain）；(4) ops／mock 的 apply 不自行讀時鐘，只用 `EffectiveTime::read(cx.clock, view)`；(5) repair 的 basis 在 `semantics.duration_secs` 放時長。M3-0 時交叉核對。
+- [codex] **M3-0 已核對 F3-02 `ca872f0` 與 F3-03 `f55f785`。** GPT-6.2 Astra 獨立複核共用介面及整合修正。
+  1. `CommitKind::Migrate` 對應 `LineKind::Migrate`，遷移走專用入口。一般 v2 提交會在寫入前拒絕此 kind。
+  2. `View::job` 提供來源能力、階段、開始時間與時長。`View::jobs`、`claiming_job` 與 `job_duration_secs` 供查詢、資源占用與規劃。`Txn` 提供儲存異動與 Job 的啟動、結算及完成介面。
+  3. `EffectiveTime` 委派到期與 ETA 計算至 domain，同一套規則接受 `now_eff`。已核對到期邊界及秒數溢位。
+  4. C3-02／C3-04 的 apply 以 `EffectiveTime::read(cx.clock, view)` 使用鎖內樣本。F3-03 的領域判定直接吃樣本值。
+  5. repair 的 `semantics.duration_secs` 已列入核准摘要及指紋，測試確認改變時長會改變指紋。C3-06 可從 `View::job_duration_secs` 取規劃值，並在同一份快照驗證後保存。
+  - 交叉核對修正 c1 等價空物件的核准摘要不一致，並讓首行與後續行共用稽核欄位驗證。欄位錯誤的 reanchor 行無法認可自身的錯誤。兩類修正均有回歸測試。
+  - C3-01／L3-02 可接 `Backend::{read_v3, write_v3, init_v3, migrate_v3}` 與 `AuditReanchorPreview`／`reanchor_audit_checked`。`MigrationError::Committed` 提供提交後的版本與修訂號。L3-01 的 v3 呼叫使用相應快照及鎖內提交，`job.cancel` 先在鎖內重讀來源能力政策，再判定終態捷徑，啟動 Job 時保存實際的 `Caller` 和 `Approval`。
+  - `f55f785` 在 Windows NTFS、Rust 1.99.0 (`x86_64-pc-windows-gnu`) 通過 fmt、workspace 全目標 clippy、locked workspace 測試（716 passed／0 failed）及 `cargo xtask gen --check`。原生 `cargo xtask accept` 五組通過，共 165 passed／0 failed，含 H17 四項舊 writer 交互測試。v3 實際讀寫及第三批 J 項驗收由後續里程碑覆蓋。
+  - 稽核驗證沿用已解析的 JSON。以同一份 X2-02 萬行資料跑 release `nas --json audit verify`，三個版本各預熱 3 次後交錯量測 18 次。第二批、原 F3-02、M3-0 候選的耗時中位數分別為 145.34、186.33、147.63 ms。無新增相依。
