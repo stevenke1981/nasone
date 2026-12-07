@@ -246,7 +246,7 @@ v2 在 v1 之上新增：`next_uid`、各資源的 `uid`、`users`、`groups`、
 
 ## 9. 契約相容與第一批遺留
 
-- `api_version = "nasone/v2-draft"`。相對 v1-draft 的差異只有：該字串、`plan.confirmation`（恆存在，可為 null）、`Share` 等輸出新增 `uid`。envelope 的十個鍵與 `dry_run: bool` 不變。
+- `api_version = "nasone/v2-draft"`。H24 所允許的 envelope 差異限於版本字串、`plan.confirmation`（恆存在，可為 null）、`Share` 等 v2 輸出新增 `uid`，以及 `share.create` 的 `plan.fingerprint`（依 §4.3，以 c1 內容雜湊取代第一批含 `revision` 的字串）。envelope 的十個鍵與 `dry_run: bool` 不變。
 - 行為差異（H24 的第一批測試需相應更新，僅此兩項）：`nas init` 現在會建立只含 `chain_start` 的 `audit.jsonl`（第一批不建立）；稽核行多出 `seq`、`kind`、`prev`。
 - `InvokeRequest`：`dry_run: Option<bool>`；新增 `approval: Option<Approval>`；移除反序列化能力。所有原本無條件填 `false` 的呼叫點改為 `None`。read／probe 收到 `Some(_)` → `E_VALIDATION`。未指定、`false`、`true`、`null` 四種輸入在兩入口各有測試。
 - 名稱驗證：`domain` 為唯一實作，保留十種拒絕原因、顯示拼法與小寫唯一鍵；`policy` 只留把原因轉成 `NasError` 的包裝。
