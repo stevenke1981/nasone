@@ -506,7 +506,7 @@ fn exit_within(child: &mut std::process::Child, who: &str, limit: std::time::Dur
 
 #[test]
 #[ignore = "needs the batch-1 nas (c653f3e): run by `cargo xtask accept`"]
-fn h17_both_versions_wait_on_the_held_state_lock_until_e_busy_and_change_nothing() {
+fn h17_batch1_writer_and_migrate_wait_on_the_held_lock_until_e_busy_unchanged() {
     // Positive evidence for "one OS lock": while the test holds the real
     // state.lock, the first-batch writer and the candidate's migrate each
     // wait their ~1 s and answer the retryable E_BUSY. A version using a
