@@ -815,10 +815,67 @@ fn adr_limits() -> Vec<String> {
         .collect()
 }
 
+/// ADR-002 §1 block exactly as written: from after the heading's blank line
+/// to the end of the user-approval paragraph, LF line endings.
+fn adr_limits_block() -> String {
+    let adr = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/design/ADR-002-batch2.md"
+    ))
+    .expect("ADR-002")
+    .replace(
+        "
+", "
+",
+    );
+    let start = adr.find("## 1.").expect("§1");
+    let body = &adr[start..];
+    let body = &body[body
+        .find(
+            "
+
+",
+        )
+        .unwrap()
+        + 2..];
+    let end = body
+        .find(
+            "
+## 2.",
+        )
+        .expect("end of §1");
+    body[..end].trim_end().to_owned()
+}
+
+#[test]
+fn limits_constant_is_the_adr_block_byte_for_byte() {
+    let block = adr_limits_block();
+    assert!(block.ends_with("明載。"), "{block}");
+    let mut h = Harness::v2("limits-block");
+    for topic in [&["help"][..], &["help", "agent"]] {
+        let o = h.run(topic);
+        let limits = o.json()["data"]["limits"].as_str().unwrap().to_owned();
+        assert_eq!(limits.trim_end(), block, "{topic:?}");
+    }
+    for skill in ["nasone-basics", "nasone-shares"] {
+        let path = format!(
+            "{}/../../skills/{skill}/SKILL.md",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(path).unwrap().replace(
+            "
+", "
+",
+        );
+        assert!(text.contains(&block), "{skill} lacks the ADR §1 block");
+    }
+}
+
 #[test]
 fn limits_appear_verbatim_in_help() {
     let lines = adr_limits();
     assert_eq!(lines.len(), 6, "{lines:?}");
+    let approval = "使用者已核定（2026-12-07）：在上述限制下於第二批公開 `share.delete`，並在 ADR、`nas help`、skill 明載。";
     let mut h = Harness::v2("help");
     h.tty = true;
     for topic in [&["help"][..], &["help", "agent"], &["help", "share.delete"]] {
@@ -827,6 +884,7 @@ fn limits_appear_verbatim_in_help() {
         for l in &lines {
             assert!(o.stdout.contains(l.as_str()), "{topic:?} lacks {l}");
         }
+        assert!(o.stdout.contains(approval), "{topic:?} lacks approval note");
     }
     h.tty = false;
     let o = h.run(&["help"]);
@@ -834,6 +892,7 @@ fn limits_appear_verbatim_in_help() {
     for l in &lines {
         assert!(limits.contains(l.as_str()));
     }
+    assert!(limits.contains(approval));
     let o = h.run(&["help", "agent"]);
     assert_eq!(o.json()["data"]["view"], "agent");
     assert_eq!(

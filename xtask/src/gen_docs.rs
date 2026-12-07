@@ -284,13 +284,20 @@ pub fn render_errors(catalog: &Catalog) -> String {
     t
 }
 
+/// Skills whose name does not equal their registry tag.
+const SKILL_TAGS: &[(&str, &str)] = &[("nasone-shares", "share")];
+
 /// Capabilities relevant to a skill: `nasone-basics` gets all of them,
-/// `nasone-<tag>` those tagged `<tag>`.
+/// `nasone-<tag>` those tagged `<tag>` (or the tag given in `SKILL_TAGS`).
 fn skill_capabilities<'a>(catalog: &'a Catalog, skill: &str) -> Vec<&'a CatalogCapability> {
     if skill == "nasone-basics" {
         return catalog.capabilities.iter().collect();
     }
-    let tag = skill.strip_prefix("nasone-").unwrap_or(skill);
+    let tag = SKILL_TAGS
+        .iter()
+        .find(|(name, _)| *name == skill)
+        .map(|(_, tag)| *tag)
+        .unwrap_or_else(|| skill.strip_prefix("nasone-").unwrap_or(skill));
     catalog
         .capabilities
         .iter()
@@ -437,6 +444,16 @@ mod tests {
         assert!(a.contains("nas share create media --volume volume1 --dry-run"));
         assert!(a.contains("\"dry_run\":true"));
         assert!(render_errors(&c).contains("| `E_PARTIAL` | 10 | no |"));
+    }
+
+    #[test]
+    fn shares_skill_block_lists_the_share_capabilities() {
+        let c = build_catalog().expect("catalog");
+        let block = render_skill_block(&c, "nasone-shares");
+        assert!(block.contains("`nas share delete <NAME>`"), "{block}");
+        assert!(block.contains("`nas share create <NAME>"), "{block}");
+        assert!(!block.contains("system info"), "{block}");
+        assert!(!block.contains("No capabilities"), "{block}");
     }
 
     #[test]

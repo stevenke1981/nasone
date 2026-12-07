@@ -49,6 +49,8 @@ pub const LIMITS: &str = "\
 - actor 名稱只用於綁定與稽核。終端與 MCP client 自報的名稱都不能鑑別真人。
 - 稽核雜湊鏈能檢出第 6.3 節列出的情形，不是防竄改。
 - 本批的 backend 是 mock：`share.delete` 只移除模擬的 share metadata 與權限項目。
+
+使用者已核定（2026-12-07）：在上述限制下於第二批公開 `share.delete`，並在 ADR、`nas help`、skill 明載。
 ";
 
 /// How a destructive/admin capability runs (ADR-002 §4.1, §4.5).
