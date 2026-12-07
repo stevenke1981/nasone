@@ -10,9 +10,9 @@
 //! permission" -> "`none` then `rw`; no references left; the re-created user
 //! has no permissions; `E_PRECONDITION`; `E_PERMISSION_DENIED`".
 //!
-//! Group membership is changed over MCP in most tests below: `nas group
-//! member add|remove` panics in clap's debug assertions (see the ignored
-//! `h19_cli_group_member_*` tests); the MCP tools are the same capabilities.
+//! Group membership is changed over MCP in most tests below (one long-lived
+//! `nas-mcp` is cheaper than a process per step); `nas group member
+//! add|remove` is covered over the CLI by `h19_cli_group_member_add_and_remove`.
 
 mod acc;
 
@@ -825,11 +825,10 @@ mod console {
 }
 
 // ---------------------------------------------------------------------------
-// H19 over the CLI: membership. These FAIL today (product bug).
+// H19 over the CLI: membership.
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "bug: `nas group member add|remove` exits 101: clap debug assertion (debug_asserts.rs:584) \"Positional argument `[USER]...` *must* have `required(true)` or `last(true)` set because a prior positional argument (`[GROUP]...`) has `num_args(1..)`\" in nasone-cli src/tree.rs; fix on claude/m22-fixes"]
 fn h19_cli_group_member_add_and_remove() {
     let root = Root::people("h19l");
     let st = s(&root);
@@ -1227,17 +1226,50 @@ fn h6_the_fingerprint_does_not_depend_on_the_order_entries_or_members_were_added
 }
 
 #[test]
-#[ignore = "bug: a no-change redeem (plan affected = []) does not consume the nonce, so the same token redeems twice; fix on claude/m22-fixes"]
 fn h19_a_no_change_redeem_still_consumes_the_token() {
-    // ADR 4.4 step 8: the nonce is recorded as consumed by the commit; a
-    // token whose plan changes nothing is still spent (H2: replayed).
+    // ADR 4.4 step 8: the redeeming commit records the nonce as consumed,
+    // with no exception for an empty plan. A no-change redeem therefore
+    // commits (revision + 1, one `commit` audit line) and a second redeem
+    // of the same token is refused at step 5 (4.2): E_PLAN_INVALID/replayed.
     let root = Root::people("h19m");
     let st = s(&root);
     perm_set(&st, "media", "user", "alice", "rw");
+    let entries = get_data(&st, &["share", "permission", "get", "media"]);
     let c = perm("media", "user", "alice", "rw");
+    let dry = c.dry(&st);
+    assert_eq!(dry.code, 0, "{}", dry.env);
+    assert_eq!(dry.env["plan"]["affected"], json!([]), "{}", dry.env);
     let tok = c.ready(&st);
+    let rev = root.revision();
+    let lines_before = root.audit_lines().len();
+
     let first = c.redeem(&st, &tok);
     assert_eq!(first.code, 0, "{}", first.env);
-    c.redeem(&st, &tok)
-        .assert_refused("E_PLAN_INVALID", "replayed");
+    assert_eq!(first.env["meta"]["revision"], json!(rev + 1), "{}", first.env);
+    assert_eq!(root.revision(), rev + 1, "a no-change redeem commits");
+    let lines = root.audit_lines();
+    assert_eq!(lines.len(), lines_before + 1, "one audit line: {lines:?}");
+    let line = &lines[lines.len() - 1];
+    assert_eq!(line["kind"], json!("commit"), "{line}");
+    assert_eq!(line["capability"], json!("share.permission.set"), "{line}");
+    assert_eq!(line["revision"], json!(rev + 1), "{line}");
+    assert_eq!(line["result"], json!({"ok": true}), "{line}");
+    assert_eq!(
+        get_data(&st, &["share", "permission", "get", "media"]),
+        entries,
+        "no resource change"
+    );
+
+    let before = root.files();
+    let again = c.redeem(&st, &tok);
+    again.assert_refused("E_PLAN_INVALID", "replayed");
+    assert_eq!(root.revision(), rev + 1, "a replay commits nothing");
+    assert_one_refusal(
+        &before,
+        &root.files(),
+        "share.permission.set",
+        "E_PLAN_INVALID",
+        "replayed",
+        &tok,
+    );
 }
