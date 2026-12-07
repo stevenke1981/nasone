@@ -146,6 +146,16 @@ pub fn write_human(env: &Envelope, out: &mut dyn Write, err: &mut dyn Write) -> 
             "data_loss: {:?}  reversible: {}",
             p.data_loss, p.reversible
         )?;
+        if let Some(c) = &p.confirmation {
+            writeln!(out, "confirmation (plan.confirmation):")?;
+            writeln!(out, "  token:       {}", c.token)?;
+            writeln!(out, "  expires_at:  {}", c.expires_at)?;
+            writeln!(out, "  approve:     {}", c.approve_command)?;
+            writeln!(
+                out,
+                "a person runs the approve command at a terminal; then run this command                  with --confirm-token <token>"
+            )?;
+        }
         return Ok(());
     }
     if let Some(d) = &env.data {

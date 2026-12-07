@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nasone_backend_mock::MockBackend;
-use nasone_core::backend::{Backend, BackendInfo};
+use nasone_core::backend::{Backend, BackendInfo, WriteError};
+use nasone_core::domain::Revision;
 use nasone_core::error::NasError;
+use nasone_core::invoke::Actor;
 use nasone_core::registry::Registry;
 
 /// Static description of the mock backend, for envelopes produced before
@@ -74,6 +76,109 @@ pub trait Compose {
     fn registry_shared(&self, _registry: &Arc<Registry>) {}
     /// Opens (never creates) the backend for `profile`.
     fn backend(&self, state_dir: &Path, profile: &str) -> Result<Arc<dyn Backend>, NasError>;
+
+    /// The backend-side maintenance entry points for `profile`, built for
+    /// one CLI command whose request ID and actor go into the audit line
+    /// the backend writes (`nas init`, `nas migrate`, `nas key rotate`,
+    /// `nas audit repair`, `nas audit reanchor`).
+    fn maintenance(
+        &self,
+        state_dir: &Path,
+        profile: &str,
+        request: &MaintenanceRequest,
+    ) -> Result<Box<dyn Maintenance>, NasError> {
+        let _ = request;
+        Ok(Box::new(BackendMaintenance(
+            self.backend(state_dir, profile)?,
+        )))
+    }
+}
+
+/// Identity of one maintenance command, recorded by the backend in the
+/// audit line it writes (the envelope's request ID and the CLI actor).
+#[derive(Debug, Clone)]
+pub struct MaintenanceRequest {
+    /// The envelope's `request_id`.
+    pub request_id: String,
+    /// The CLI actor.
+    pub actor: Actor,
+}
+
+/// Result of `nas audit repair` (ADR-002 §6.2(b)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairOutcome {
+    /// The tail was `valid`: nothing was written.
+    Unchanged,
+    /// The tail was `pending`: the missing committed bytes were appended.
+    Repaired {
+        /// Number of bytes appended.
+        bytes: u64,
+    },
+}
+
+/// Result of `nas audit reanchor` (ADR-002 §6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReanchorOutcome {
+    /// `seq` of the appended `reanchor` line (the new anchor).
+    pub seq: u64,
+}
+
+/// Backend maintenance entry points used by the built-in commands. Each runs
+/// under the backend's exclusive state lock and reports a failure after the
+/// state replacement as [`WriteError::Committed`] (→ `E_PARTIAL`).
+///
+/// This is the composer seam of L2-02: [`BackendMaintenance`] forwards to the
+/// `Backend` methods that exist today and answers `E_UNSUPPORTED` (with
+/// `details.pending`) for the entry points C2-01/C2-02 have not delivered.
+pub trait Maintenance {
+    /// v2 `nas init`: revision 0, `chain_start`, then the key (ADR-002 §7).
+    fn init_v2(&self, seed: &str) -> Result<Revision, WriteError>;
+    /// `nas migrate` (ADR-002 §7).
+    fn migrate(&self) -> Result<Revision, WriteError>;
+    /// `nas key rotate` (ADR-002 §5).
+    fn rotate_key(&self) -> Result<Revision, WriteError>;
+    /// `nas audit repair` (ADR-002 §6.2(b)).
+    fn repair_audit(&self) -> Result<RepairOutcome, WriteError>;
+    /// `nas audit reanchor` (ADR-002 §6.2).
+    fn reanchor_audit(&self) -> Result<ReanchorOutcome, WriteError>;
+}
+
+/// [`Maintenance`] over a `dyn Backend`.
+pub struct BackendMaintenance(pub Arc<dyn Backend>);
+
+/// `E_UNSUPPORTED` for an entry point the backend task has not delivered.
+fn pending(entry: &str, task: &str) -> WriteError {
+    WriteError::Uncommitted(
+        NasError::unsupported(format!(
+            "this backend does not provide `{entry}` yet ({task})"
+        ))
+        .with_detail("entry", entry)
+        .with_detail("pending", task),
+    )
+}
+
+impl Maintenance for BackendMaintenance {
+    fn init_v2(&self, _seed: &str) -> Result<Revision, WriteError> {
+        // Becomes `self.0.init_v2(seed)` when C2-01 lands on main.
+        Err(pending("Backend::init_v2", "C2-01"))
+    }
+
+    fn migrate(&self) -> Result<Revision, WriteError> {
+        self.0.migrate()
+    }
+
+    fn rotate_key(&self) -> Result<Revision, WriteError> {
+        // Becomes `self.0.rotate_key()` when C2-01 lands on main.
+        Err(pending("Backend::rotate_key", "C2-01"))
+    }
+
+    fn repair_audit(&self) -> Result<RepairOutcome, WriteError> {
+        Err(pending("Backend::repair_audit", "C2-02"))
+    }
+
+    fn reanchor_audit(&self) -> Result<ReanchorOutcome, WriteError> {
+        Err(pending("Backend::reanchor_audit", "C2-02"))
+    }
 }
 
 /// The composition used by the `nas` binary.

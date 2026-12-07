@@ -13,13 +13,13 @@ use nasone_core::registry::{Catalog, CatalogCapability, FieldKind, InputField, R
 
 use crate::json::{Json, insert, obj};
 use crate::output::render_value;
-use crate::{Output, Session};
+use crate::{Output, Session, tree};
 
 /// Envelope capability of every help page.
 pub const CAP_HELP: &str = "cli.help";
 
 /// Built-in commands: (name, usage, summary).
-const BUILTINS: [(&str, &str, &str); 3] = [
+const BUILTINS: [(&str, &str, &str); 8] = [
     (
         "init",
         "nas init --seed <empty|home-4bay>",
@@ -28,9 +28,43 @@ const BUILTINS: [(&str, &str, &str); 3] = [
     ("version", "nas version", "Show the version"),
     (
         "help",
-        "nas help [capability | group | schema <capability> | errors [CODE]]",
+        "nas help [capability | group | agent | schema <capability> | errors [CODE]]",
         "Show help for commands and capabilities",
     ),
+    ("approve", "nas approve <TOKEN>", tree::APPROVE_ABOUT),
+    ("migrate", "nas migrate", tree::MIGRATE_ABOUT),
+    ("key rotate", "nas key rotate", tree::ROTATE_ABOUT),
+    ("audit repair", "nas audit repair", tree::REPAIR_ABOUT),
+    ("audit reanchor", "nas audit reanchor", tree::REANCHOR_ABOUT),
+];
+
+/// ADR-002 §1, verbatim: what the plan token and human approval do and do
+/// not protect. Must appear unchanged in `nas help`, `nas help agent` and
+/// the skills.
+pub const LIMITS: &str = "\
+第二批沒有 daemon。`nas` 與 `nas-mcp` 以同一個 OS 帳號直接讀寫 `state_dir`。
+
+- **保證範圍**：受控的 `nas`／`nas-mcp` 入口上的計畫、權限與核准檢查。token 與人類核准只約束經這兩個入口操作的 agent。
+- **不在保護範圍**：同一 OS 帳號下能直接操作檔案或終端的程式。它可以讀取金鑰、改寫狀態檔、或代替人回答終端提示。真正的隔離要等 `nasd`（以另一身分執行）。
+- actor 名稱只用於綁定與稽核。終端與 MCP client 自報的名稱都不能鑑別真人。
+- 稽核雜湊鏈能檢出第 6.3 節列出的情形，不是防竄改。
+- 本批的 backend 是 mock：`share.delete` 只移除模擬的 share metadata 與權限項目。
+";
+
+/// How a destructive/admin capability runs (ADR-002 §4.1, §4.5).
+const HIGH_RISK: [&str; 6] = [
+    "Destructive and admin commands need a plan token AND a human approval.",
+    "1. `nas <command> ... --dry-run` returns the plan with plan.confirmation \
+     (token, expires_at, approve_command); nothing is written.",
+    "2. A person approves it: at a terminal, run the command without --dry-run and type the \
+     target name when asked, or run plan.confirmation.approve_command \
+     (`nas approve <token>`) at a terminal.",
+    "3. `nas <command> ... --confirm-token <token>` runs the plan once it is approved.",
+    "--yes and NASONE_YES never approve anything; answers piped into stdin are never read as \
+     an approval (only the controlling terminal is).",
+    "A terminal prompt needs: the controlling console (CONIN$/CONOUT$ or /dev/tty), stderr a \
+     terminal, stdout a terminal and no --json. Otherwise the command answers \
+     E_CONFIRMATION_REQUIRED (token_missing or approval_pending).",
 ];
 
 const GETTING_STARTED: [(&str, &str); 3] = [
@@ -65,6 +99,7 @@ pub(crate) fn help(
     };
     let page = match words {
         [] | ["help"] => Ok(overview(&catalog)),
+        ["agent"] => Ok(agent(&catalog)),
         ["schema", rest @ ..] => schema(registry, &catalog, rest),
         ["errors", rest @ ..] => errors(rest),
         _ => lookup(cmd, &catalog, words),
@@ -115,6 +150,8 @@ fn overview(catalog: &Catalog) -> Page {
                 .collect(),
         ),
     );
+    insert(&mut data, "high_risk", Json::from(HIGH_RISK.to_vec()));
+    insert(&mut data, "limits", Json::from(LIMITS));
     insert(
         &mut data,
         "getting_started",
@@ -155,8 +192,9 @@ fn overview(catalog: &Catalog) -> Page {
     }
     let _ = writeln!(t, "\nBuilt-in:");
     for (name, _, summary) in BUILTINS {
-        let _ = writeln!(t, "  {name:<10}{summary}");
+        let _ = writeln!(t, "  {name:<16}{summary}");
     }
+    write_high_risk(&mut t);
     let _ = writeln!(t, "\nGlobal flags:");
     for f in &catalog.global_flags {
         let flag = match f.value {
@@ -171,9 +209,70 @@ fn overview(catalog: &Catalog) -> Page {
     }
     let _ = writeln!(
         t,
-        "\nMore: `nas help schema <capability>`, `nas help errors [CODE]`"
+        "\nMore: `nas help agent`, `nas help schema <capability>`, `nas help errors [CODE]`"
     );
     Page { data, text: t }
+}
+
+fn write_high_risk(t: &mut String) {
+    let _ = writeln!(t, "\nHigh-risk operations (destructive, admin):");
+    for line in HIGH_RISK {
+        let _ = writeln!(t, "  {line}");
+    }
+    let _ = writeln!(t, "\nLimits (ADR-002 §1):");
+    for line in LIMITS.lines() {
+        let _ = writeln!(t, "  {line}");
+    }
+}
+
+/// `nas help agent`: how an agent drives `nas`, high-risk flow and limits.
+fn agent(catalog: &Catalog) -> Page {
+    let high: Vec<Json> = catalog
+        .capabilities
+        .iter()
+        .filter(|c| c.risk.is_high())
+        .map(|c| {
+            obj([
+                ("id", Json::from(c.id.as_str())),
+                ("cli", Json::from(c.cli.as_str())),
+                ("risk", Json::from(c.risk.as_str())),
+            ])
+        })
+        .collect();
+    let rules = [
+        "Use --json (the default when stdout is not a terminal): stdout carries exactly one \
+         envelope; branch on `ok`, `error.code` and `error.details.reason`, not on messages.",
+        "Plan every write with --dry-run first and show the plan to the person you work for.",
+        "Never try to approve a plan yourself: give the person plan.confirmation.approve_command \
+         to run at their terminal, then run the command with --confirm-token.",
+        "E_CONFIRMATION_REQUIRED (exit 6): token_missing → run --dry-run; approval_pending → \
+         wait for the person's `nas approve`.",
+        "E_PLAN_INVALID / E_PLAN_STALE: the token is unusable; dry-run again. Do not resend a \
+         token after E_PARTIAL: check state and `nas audit verify` instead.",
+    ];
+    let mut t = String::from("nas help agent - driving `nas` from an agent\n\n");
+    for r in rules {
+        let _ = writeln!(t, "- {r}");
+    }
+    write_high_risk(&mut t);
+    if !high.is_empty() {
+        let _ = writeln!(t, "\nHigh-risk capabilities:");
+        for c in &catalog.capabilities {
+            if c.risk.is_high() {
+                let _ = writeln!(t, "  {:<28}[{}]", c.cli, c.risk.as_str());
+            }
+        }
+    }
+    Page {
+        data: obj([
+            ("view", Json::from("agent")),
+            ("rules", Json::from(rules.to_vec())),
+            ("high_risk", Json::from(HIGH_RISK.to_vec())),
+            ("limits", Json::from(LIMITS)),
+            ("high_risk_capabilities", Json::Array(high)),
+        ]),
+        text: t,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -190,24 +289,31 @@ fn lookup(cmd: &Command, catalog: &Catalog, words: &[&str]) -> Result<Page, NasE
         .iter()
         .filter(|c| c.cli.starts_with(&prefix))
         .collect();
-    if !members.is_empty() {
-        return Ok(group(&words.join(" "), &members, catalog));
-    }
-    if let [name] = words
-        && let Some((n, usage, summary)) = BUILTINS.iter().find(|(n, _, _)| n == name)
-    {
+    let joined = words.join(" ");
+    if let Some((n, usage, summary)) = BUILTINS.iter().find(|(n, _, _)| *n == joined) {
         let data = obj([
             ("view", Json::from("builtin")),
-            ("id", Json::from(format!("cli.{n}"))),
+            ("id", Json::from(format!("cli.{}", n.replace(' ', ".")))),
             ("cli", Json::from(format!("nas {n}"))),
             ("usage", Json::from(*usage)),
             ("summary", Json::from(*summary)),
         ]);
-        let text = match cmd.find_subcommand(n) {
+        let mut sub = Some(cmd);
+        for w in words {
+            sub = sub.and_then(|c| c.find_subcommand(w));
+        }
+        let text = match sub {
             Some(sub) => sub.clone().render_long_help().to_string(),
             None => format!("{usage}\n\n{summary}\n"),
         };
         return Ok(Page { data, text });
+    }
+    let builtin_members: Vec<&(&str, &str, &str)> = BUILTINS
+        .iter()
+        .filter(|(n, _, _)| n.starts_with(&format!("{joined} ")))
+        .collect();
+    if !members.is_empty() || !builtin_members.is_empty() {
+        return Ok(group(&joined, &members, &builtin_members, catalog));
     }
     let asked = words.join(" ");
     let known: Vec<String> = catalog
@@ -235,7 +341,12 @@ fn find_cap<'c>(catalog: &'c Catalog, words: &[&str]) -> Option<&'c CatalogCapab
     })
 }
 
-fn group(name: &str, members: &[&CatalogCapability], catalog: &Catalog) -> Page {
+fn group(
+    name: &str,
+    members: &[&CatalogCapability],
+    builtins: &[&(&str, &str, &str)],
+    catalog: &Catalog,
+) -> Page {
     let rows: Vec<Json> = members
         .iter()
         .map(|c| {
@@ -247,10 +358,21 @@ fn group(name: &str, members: &[&CatalogCapability], catalog: &Catalog) -> Page 
                 ("available", Json::from(availability(c, catalog))),
             ])
         })
+        .chain(builtins.iter().map(|(n, usage, summary)| {
+            obj([
+                ("id", Json::from(format!("cli.{}", n.replace(' ', ".")))),
+                ("cli", Json::from(*usage)),
+                ("summary", Json::from(*summary)),
+                ("builtin", Json::from(true)),
+            ])
+        }))
         .collect();
     let mut t = format!("nas {name}\n\n");
     for c in members {
         let _ = writeln!(t, "  {:<24}{}", c.cli, c.summary);
+    }
+    for (_, usage, summary) in builtins {
+        let _ = writeln!(t, "  {usage:<24}{summary} (built-in)");
     }
     let _ = writeln!(t, "\nDetails: `nas help <capability>`");
     Page {
@@ -483,6 +605,25 @@ fn capability(cap: &CatalogCapability, catalog: &Catalog) -> Page {
                 "  {left}\n      {}{tags}",
                 f.description.as_deref().unwrap_or("")
             );
+        }
+    }
+    if cap.risk.is_high() {
+        let _ = writeln!(
+            t,
+            "  --confirm-token <TOKEN>\n      Plan token from --dry-run (plan.confirmation.token); \
+             runs the plan once a human approved it"
+        );
+        let _ = writeln!(t, "\nHigh risk:");
+        for line in HIGH_RISK {
+            let _ = writeln!(t, "  {line}");
+        }
+        let _ = writeln!(
+            t,
+            "
+Limits (ADR-002 §1):"
+        );
+        for line in LIMITS.lines() {
+            let _ = writeln!(t, "  {line}");
         }
     }
     if !cap.errors.is_empty() {

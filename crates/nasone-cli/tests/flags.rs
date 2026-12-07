@@ -202,7 +202,10 @@ fn tree_from_registry() {
     top.sort_unstable();
     assert_eq!(
         top,
-        ["doctor", "help", "init", "share", "system", "version"]
+        [
+            "approve", "audit", "doctor", "help", "init", "key", "migrate", "share", "system",
+            "version"
+        ]
     );
     let share = cmd.find_subcommand("share").expect("share");
     let mut leaves: Vec<&str> = share.get_subcommands().map(|c| c.get_name()).collect();
@@ -227,5 +230,14 @@ fn empty_registry_still_has_builtins() {
     let cmd = build_command(&Registry::new());
     let mut top: Vec<&str> = cmd.get_subcommands().map(|c| c.get_name()).collect();
     top.sort_unstable();
-    assert_eq!(top, ["doctor", "help", "init", "version"]);
+    assert_eq!(
+        top,
+        [
+            "approve", "audit", "doctor", "help", "init", "key", "migrate", "version"
+        ]
+    );
+    let audit = cmd.find_subcommand("audit").expect("audit");
+    let mut leaves: Vec<&str> = audit.get_subcommands().map(|c| c.get_name()).collect();
+    leaves.sort_unstable();
+    assert_eq!(leaves, ["reanchor", "repair"]);
 }
