@@ -87,7 +87,7 @@ Real outputs on a seeded state (shortened):
 {"ok":true,"capability":"share.permission.effective","data":{"access":"none","basis":[],"name":"media","reason":"no_matching_entry","share_uid":6,"user":"alice","user_uid":4},...}
 ```
 
-Unknown names return `E_NOT_FOUND` (exit 3): `User ghost does not exist.`, `Group nosuch does not exist.`, `Share nosuch does not exist.`
+Unknown names return `E_NOT_FOUND` (exit 3): ``User ghost does not exist.``, ``Group nosuch does not exist.``, ``Share `nosuch` does not exist.`` (the message quotes the name in backticks for shares and for the `--user` of the effective and permission calls).
 
 ### Effective access
 
@@ -158,7 +158,7 @@ Delete is destructive or admin, so it always takes the three steps. Example: use
 
    Wait for the person. Do not loop on it.
 
-3. **The person approves** at their own terminal with `nas approve <token>`, which shows the capability, the target, the removals and the requester, and asks them to type the name. Agents cannot do this step.
+3. **The person approves** at their own terminal with `nas approve <token>`, which shows the capability, the target, the removals and the requester, and asks them to type the name. Agents cannot do this step. (`cargo xtask approve-for-test` is a maintainers' test tool for throwaway mock roots in the NASone source repository; it is not an agent step and you must never use it to approve something you planned.)
 
 4. **Redeem** with the same arguments and the token:
 
@@ -181,8 +181,8 @@ nas group delete editors --dry-run --json
 ```
 
 ```text
-plan.affected = [{"id":"editors","kind":"group"}]   data_loss = "certain"
-steps[0] = "Delete group editors and its memberships and permissions. Removing a deny entry can grant access to former members."
+plan.affected = [{"id":"editors","kind":"group"}, plus one "membership" and one "permission" entry per dependent]   data_loss = "certain"
+steps[0] = "Delete group editors and its memberships and permissions. Removing a deny entry can grant access to former members."   (this warning is always the first step; later steps list each removal)
 ```
 
 Refusals on built-in objects come from the plan step, so no token is issued:
@@ -226,6 +226,8 @@ Idempotency: setting the same access again is a no-change plan (above). `share.p
 
 ## Group membership
 
+<!-- TODO(L2-08): once the CLI `nas group member add/remove` crash (exit 101) is fixed on claude/m22-fixes, document the CLI commands here and in "Known defects", and drop the MCP-only wording. -->
+
 Membership changes are admin, with the same plan, approve, redeem flow. Use the MCP tools `nas_group_member_add` and `nas_group_member_remove` with arguments `{"group":"editors","user":"alice"}` (see "Known defects" for why the CLI form is not usable in this build).
 
 ```json
@@ -245,7 +247,7 @@ A user's effective access changes as soon as membership changes; check `share pe
   E_PERMISSION_DENIED   details.reason = "secret_input_not_allowed_via_mcp"
   ```
 
-- **Ask the person to run it themselves.** The flow is the same as any admin change, but every step touches the secret, so the person runs all of it at their own terminal: a dry-run with `--password-stdin` (or `--password-file <path>` pointing to a file they control), the approval, and the redeem with the same password input (ADR-002 §4.2: the token is bound to the input, so the redeem must supply the same value). Tell them the command shape and the target name; do not supply the value.
+- **Ask the person to run it themselves.** The flow is the same as any admin change, but every step touches the secret, so the person runs all of it at their own terminal: a dry-run with `--password-stdin` (or `--password-file <path>` pointing to a file they control), the approval, and the redeem with the same password input (ADR-002 §4.2: the token is bound to the input, so the redeem must supply the same value). Tell them the command shape and the target name; do not supply the value, and do not ask them to paste or type it to you, into a chat, a command you run, or an `--input` payload. Approval is theirs too (`nas approve <token>` at their terminal); do not approve it yourself.
 - After the person has run it, check only the metadata:
 
   ```sh
@@ -264,7 +266,7 @@ nas user password set alice --password-stdin --confirm-token <token> --json < <s
 Notes on the secret flags:
 
 - The flags take no value: `--password-stdin` reads the secret from stdin, `--password-file <path>` reads it from a file. Omitting both gives `E_VALIDATION` (`reason: missing_field`); a `--password <value>` flag does not exist (`E_VALIDATION`, `reason: unknown_field`); `--input` combined with field flags gives `input_with_flags`.
-- Errors for this capability hide the input (`details` is withheld), so a failed call tells you only the reason, not the value.
+- Errors for this capability never echo the input: `details` carries only the capability, a `reason` and, for flag mistakes, the flag name (for example `field: "--password"`, never a value).
 - Without `--dry-run` and without a token the command issues nothing and returns `token_missing` (exit 6). With a token that the person has not approved yet it returns `approval_pending` (exit 6).
 
 ## MCP
