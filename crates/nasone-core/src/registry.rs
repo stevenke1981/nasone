@@ -159,8 +159,14 @@ pub const SECRET_MARKER: &str = "x-nasone-secret";
 
 /// Top-level CLI commands built into the front end; no capability path may
 /// start with them. (`doctor` is not reserved: `nas doctor` is the alias of the
-/// `doctor.run` capability group.)
-pub const RESERVED_COMMANDS: [&str; 3] = ["help", "init", "version"];
+/// `doctor.run` capability group. `audit` is not reserved either: it is the
+/// `audit.verify` group, which the CLI extends with the built-in `repair` and
+/// `reanchor`; see [`RESERVED_LEAVES`].)
+pub const RESERVED_COMMANDS: [&str; 6] = ["approve", "help", "init", "key", "migrate", "version"];
+
+/// CLI paths of built-in commands inside a capability group (ADR-002 §6.2);
+/// no capability may use them.
+pub const RESERVED_LEAVES: [&str; 2] = ["audit.repair", "audit.reanchor"];
 
 /// Maximum MCP tool-name length.
 pub const MCP_TOOL_MAX_LEN: usize = 64;
@@ -1393,6 +1399,16 @@ impl Registry {
             return Err(RegistryError::CliPathCollision {
                 id: sid(),
                 other: format!("builtin:{first}"),
+                path: path_str,
+            });
+        }
+        if let Some(leaf) = RESERVED_LEAVES.iter().find(|l| {
+            path_str == l.replace('.', " ")
+                || path_str.starts_with(&format!("{} ", l.replace('.', " ")))
+        }) {
+            return Err(RegistryError::CliPathCollision {
+                id: sid(),
+                other: format!("builtin:{}", leaf.replace('.', " ")),
                 path: path_str,
             });
         }

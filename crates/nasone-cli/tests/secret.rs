@@ -420,8 +420,10 @@ fn child_entry() {
     let mut rt = nasone_cli::Runtime {
         env: &env,
         stdout_is_terminal: false,
+        stderr_is_terminal: false,
         stdin: &mut stdin,
         compose: &compose,
+        terminal: &nasone_cli::terminal::open_controlled,
     };
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();

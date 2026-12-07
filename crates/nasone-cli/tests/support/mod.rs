@@ -3,12 +3,15 @@
 
 #![allow(dead_code)]
 
+pub mod v2;
+
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use nasone_cli::{Compose, Json, Runtime, run};
+use nasone_cli::{Compose, Json, Runtime, Terminal, run};
 use nasone_core::backend::{
     Backend, BackendInfo, StateProbe, Txn, View, WriteAttempt, WriteError, WriteOutcome,
 };
@@ -398,6 +401,41 @@ pub struct Harness {
     pub registry_error: Option<NasError>,
     /// Also register the test-only secret capability `secret.set`.
     pub secret: bool,
+    /// Whether stderr is a terminal.
+    pub stderr_tty: bool,
+    /// The controlled terminal: `None` = cannot be opened; otherwise the
+    /// lines a person types there, in order (an exhausted script is end of
+    /// input).
+    pub terminal: Option<Arc<Mutex<VecDeque<String>>>>,
+    /// Everything shown on the controlled terminal.
+    pub transcript: Arc<Mutex<String>>,
+    /// How often the controlled terminal was opened.
+    pub opened: Arc<AtomicU64>,
+    /// v2 composition (MemV2 + fake maintenance) instead of the file backend.
+    pub v2: Option<v2::V2Compose>,
+}
+
+/// A scripted controlled terminal.
+pub struct Scripted {
+    answers: Arc<Mutex<VecDeque<String>>>,
+    transcript: Arc<Mutex<String>>,
+}
+
+impl Terminal for Scripted {
+    fn show(&mut self, text: &str) -> std::io::Result<()> {
+        self.transcript.lock().unwrap().push_str(text);
+        Ok(())
+    }
+    fn read_line(&mut self) -> std::io::Result<Option<String>> {
+        let line = self.answers.lock().unwrap().pop_front();
+        if let Some(l) = &line {
+            self.transcript.lock().unwrap().push_str(&format!(
+                "{l}
+"
+            ));
+        }
+        Ok(line)
+    }
 }
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -430,7 +468,53 @@ impl Harness {
             stdin: Vec::new(),
             registry_error: None,
             secret: false,
+            stderr_tty: false,
+            terminal: None,
+            transcript: Arc::new(Mutex::new(String::new())),
+            opened: Arc::new(AtomicU64::new(0)),
+            v2: None,
         }
+    }
+
+    /// v2 harness: a fresh MemV2 world with share `media`, a config that
+    /// allows admin, no terminal.
+    pub fn v2(tag: &str) -> Self {
+        let mut h = Self::new(tag);
+        let profile = h.state_dir.join("profiles").join("default");
+        std::fs::create_dir_all(&profile).expect("mkdir profile");
+        // `audit.verify` snapshots under the real shared state lock.
+        std::fs::write(profile.join("state.lock"), b"").expect("state.lock");
+        std::fs::write(h.state_dir.join("config.toml"), v2::ADMIN_CONFIG).expect("config");
+        h.v2 = Some(v2::world());
+        h
+    }
+
+    /// An interactive session: stdout and stderr are terminals and the
+    /// controlled terminal answers `answers`.
+    pub fn interactive(mut self, answers: &[&str]) -> Self {
+        self.tty = true;
+        self.stderr_tty = true;
+        self.answer(answers);
+        self
+    }
+
+    /// Replaces the scripted answers of the controlled terminal.
+    pub fn answer(&mut self, answers: &[&str]) {
+        self.terminal = Some(Arc::new(Mutex::new(
+            answers.iter().map(|a| (*a).to_owned()).collect(),
+        )));
+    }
+
+    pub fn transcript(&self) -> String {
+        self.transcript.lock().unwrap().clone()
+    }
+
+    pub fn mem(&self) -> &v2::mem_v2::MemV2 {
+        &self.v2.as_ref().expect("v2 harness").mem
+    }
+
+    pub fn maint(&self) -> &v2::FakeMaint {
+        &self.v2.as_ref().expect("v2 harness").maint
     }
 
     /// Harness with the secret capability registered.
@@ -451,16 +535,35 @@ impl Harness {
                 .find(|(n, _)| n == k)
                 .map(|(_, v)| OsString::from(v))
         };
-        let compose = TestCompose {
+        let file_compose = TestCompose {
             secret: self.secret,
             registry_error: self.registry_error.clone(),
         };
+        let compose: &dyn Compose = match &self.v2 {
+            Some(c) => c,
+            None => &file_compose,
+        };
         let mut stdin: &[u8] = &self.stdin;
+        let answers = self.terminal.clone();
+        let transcript = self.transcript.clone();
+        let opened = self.opened.clone();
+        let open = move || -> std::io::Result<Box<dyn Terminal>> {
+            opened.fetch_add(1, Ordering::SeqCst);
+            match &answers {
+                Some(a) => Ok(Box::new(Scripted {
+                    answers: a.clone(),
+                    transcript: transcript.clone(),
+                })),
+                None => Err(std::io::Error::other("no controlling console")),
+            }
+        };
         let mut rt = Runtime {
             env: &lookup,
             stdout_is_terminal: self.tty,
+            stderr_is_terminal: self.stderr_tty,
             stdin: &mut stdin,
-            compose: &compose,
+            compose,
+            terminal: &open,
         };
         let mut out = Vec::new();
         let mut err = Vec::new();
