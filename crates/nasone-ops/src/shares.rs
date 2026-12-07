@@ -1,10 +1,11 @@
 use nasone_core::backend::{Txn, View, v1_migration_required};
 use nasone_core::canon;
 use nasone_core::domain::{
-    AclAccess, Principal, Share, ShareInput, ShareName, ShareV2, Uid, names_equal,
+    AclAccess, Name, Principal, Share, ShareInput, ShareName, ShareV2, Uid, VolumeStatus,
+    names_equal,
 };
 use nasone_core::envelope::{DataLoss, Plan, PlanStep, ResourceRef};
-use nasone_core::error::{ErrorCode, NasError};
+use nasone_core::error::{ErrorCode, NasError, reason};
 use nasone_core::invoke::Ctx;
 use nasone_core::registry::{
     CapabilitySpec, Example, NoInput, ReadCapability, Registry, RegistryError, Risk, Stability,
@@ -171,6 +172,7 @@ impl WriteCapability for CreateShare {
             ErrorCode::AlreadyExists,
             ErrorCode::NotFound,
             ErrorCode::StateVersion,
+            ErrorCode::Precondition,
         ],
         examples: &[
             Example {
@@ -189,31 +191,14 @@ impl WriteCapability for CreateShare {
     };
 
     fn plan(&self, _: &Ctx<'_>, view: &dyn View, input: &ShareInput) -> Result<Plan, NasError> {
-        if current_shares(view)?
-            .iter()
-            .any(|share| matches_name(&share.name, &input.name))
-        {
-            return Err(NasError::already_exists(format!(
-                "Share `{}` already exists.",
-                input.name
-            )));
-        }
-        if !view.volume_exists(&input.volume) {
-            return Err(NasError::not_found(format!(
-                "Volume `{}` does not exist.",
-                input.volume
-            )));
-        }
-
+        let volume =
+            share_creation_volume(view, input)?.map_or(input.volume.as_str(), Name::as_str);
         let target = ResourceRef::new("share", input.name.as_str());
         Ok(Plan {
             steps: vec![PlanStep {
                 action: "create".into(),
                 target: target.clone(),
-                description: format!(
-                    "Create share `{}` on volume `{}`.",
-                    input.name, input.volume
-                ),
+                description: format!("Create share `{}` on volume `{}`.", input.name, volume),
             }],
             affected: vec![target],
             data_loss: DataLoss::None,
@@ -226,11 +211,52 @@ impl WriteCapability for CreateShare {
         &self,
         _: &Ctx<'_>,
         txn: &mut dyn Txn,
-        input: ShareInput,
+        mut input: ShareInput,
     ) -> Result<ShareV2, NasError> {
-        require_v2(txn)?;
+        if let Some(volume) = share_creation_volume(txn, &input)? {
+            input.volume = volume.as_str().to_owned();
+        }
         txn.create_share_v2(input)
     }
+}
+
+fn share_creation_volume<'a>(
+    view: &'a dyn View,
+    input: &ShareInput,
+) -> Result<Option<&'a Name>, NasError> {
+    if current_shares(view)?
+        .iter()
+        .any(|share| matches_name(&share.name, &input.name))
+    {
+        return Err(NasError::already_exists(format!(
+            "Share `{}` already exists.",
+            input.name
+        )));
+    }
+    let missing_volume =
+        || NasError::not_found(format!("Volume `{}` does not exist.", input.volume));
+    if view.schema_version() < 3 {
+        return if view.volume_exists(&input.volume) {
+            Ok(None)
+        } else {
+            Err(missing_volume())
+        };
+    }
+    let volume = view.volume(&input.volume)?.ok_or_else(missing_volume)?;
+    let pool = view.pool_by_uid(volume.pool)?.ok_or_else(|| {
+        NasError::state_corrupt(format!(
+            "Volume `{}` references missing pool UID {}.",
+            volume.name, volume.pool
+        ))
+    })?;
+    if VolumeStatus::from(pool.status) == VolumeStatus::Crashed {
+        return Err(
+            NasError::precondition(format!("Volume `{}` is unavailable.", volume.name))
+                .with_reason(reason::VOLUME_UNAVAILABLE)
+                .with_detail("volume", volume.name.as_str()),
+        );
+    }
+    Ok(Some(&volume.name))
 }
 
 #[derive(Deserialize, JsonSchema)]
