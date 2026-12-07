@@ -4,14 +4,14 @@ use std::path::Path;
 use nasone_core::backend::V3_SCHEMA_VERSION;
 use nasone_core::domain::{
     Disk, DiskHealth, DiskStatus, Job, JobPhase, JobRepair, MAX_STORAGE_BYTES, Pool, PoolStatus,
-    Raid, SmartAttributes, Uid, Volume, VolumeFs, job_due_at, name_key,
+    Raid, SmartAttributes, Uid, Volume, VolumeFs, job_due_at, job_is_due, name_key,
 };
 use nasone_core::error::{NasError, reason};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::v2::{FIRST_ORDINARY_UID, seed_name};
-use super::{ChainedState, LoadError, StateV2};
+use super::{ChainedState, LoadError, MAX_TERMINAL_JOBS, StateV2};
 
 #[cfg(test)]
 #[path = "v3_tests.rs"]
@@ -216,6 +216,7 @@ impl StateV3 {
         let mut transitions = HashSet::new();
         let mut active_claims = HashSet::new();
         let mut active_repairs = HashMap::new();
+        let mut terminal_count = 0;
         let ordinary_uid = |uid| (FIRST_ORDINARY_UID..self.next_uid).contains(&uid);
         for job in &self.storage.jobs {
             if !ordinary_uid(job.id)
@@ -247,17 +248,23 @@ impl StateV3 {
             }
 
             if job.phase.is_terminal() {
-                let progress_valid = match job.phase {
-                    JobPhase::Succeeded => job.progress_pct == Some(100),
-                    _ => job.progress_pct.is_some_and(|progress| progress <= 99),
-                };
-                if !job
+                terminal_count += 1;
+                if terminal_count > MAX_TERMINAL_JOBS {
+                    return Err("has more than 256 terminal Jobs");
+                }
+                let finished_at = job
                     .finished_at
-                    .is_some_and(|at| (job.started_at..=self.time_floor).contains(&at))
+                    .filter(|at| (job.started_at..=self.time_floor).contains(at))
+                    .ok_or("has a terminal Job with an invalid completion time")?;
+                let expected_due = job.phase != JobPhase::Cancelled;
+                if !job_is_due(job.started_at, job.duration_secs, finished_at)
+                    .is_ok_and(|due| due == expected_due)
+                    || !job
+                        .terminal_progress(job.phase, finished_at)
+                        .is_ok_and(|expected| job.progress_pct == Some(expected))
                     || !job.finished_rev.is_some_and(|rev| {
                         rev > job.started_rev && rev <= self.revision && transitions.insert(rev)
                     })
-                    || !progress_valid
                 {
                     return Err("has a terminal Job with invalid completion metadata");
                 }
@@ -278,8 +285,8 @@ impl StateV3 {
             {
                 return Err("has a running SMART test without an exclusive disk claim");
             }
-            if let Some(repair) = job.repair {
-                if repair.pool != job.target
+            if let Some(repair) = job.repair
+                && (repair.pool != job.target
                     || !pools.contains_key(&repair.pool)
                     || active_repairs
                         .insert(
@@ -289,10 +296,9 @@ impl StateV3 {
                                 claims,
                             },
                         )
-                        .is_some()
-                {
-                    return Err("has a running repair with inconsistent resources");
-                }
+                        .is_some())
+            {
+                return Err("has a running repair with inconsistent resources");
             }
         }
         Ok(active_repairs)

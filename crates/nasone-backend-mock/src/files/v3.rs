@@ -16,6 +16,10 @@ use super::{
     read_audit_bytes, read_token_key,
 };
 
+#[cfg(all(test, windows))]
+#[path = "v3_tests.rs"]
+mod tests;
+
 pub(crate) fn init_v3(
     profile_dir: &Path,
     seed: &str,
@@ -92,9 +96,9 @@ fn prepare_v3(
 ) -> Result<(StateV3, Vec<u8>, bool), NasError> {
     let audit_bytes = read_audit_bytes(&profile_dir.join(AUDIT_FILE))?;
     let audit_missing = audit_bytes.is_none();
-    let mut audit_bytes = audit_bytes.unwrap_or_default();
+    let audit_bytes = audit_bytes.unwrap_or_default();
     let anchor = v2.audit_anchor();
-    verified_missing(&mut audit_bytes, &anchor)?;
+    verified_missing(&audit_bytes, &anchor)?;
 
     let mut state = StateV3::from_v2(v2)?;
     state.revision = next_counter(state.revision, "State revision")?;
@@ -122,7 +126,10 @@ fn finish_latest(
     let path = profile_dir.join(AUDIT_FILE);
     let audit_bytes = read_audit_bytes(&path)?;
     let create = audit_bytes.is_none();
-    let missing = verified_missing(&mut audit_bytes.unwrap_or_default(), &state.audit_anchor())?;
+    let missing = verified_missing(
+        audit_bytes.as_deref().unwrap_or_default(),
+        &state.audit_anchor(),
+    )?;
     if !missing.is_empty() {
         append_audit_bytes(&path, &missing, create, faults)?;
     }
@@ -130,14 +137,11 @@ fn finish_latest(
     Ok(state.revision)
 }
 
-fn verified_missing(bytes: &mut Vec<u8>, anchor: &Anchor) -> Result<Vec<u8>, NasError> {
+fn verified_missing(bytes: &[u8], anchor: &Anchor) -> Result<Vec<u8>, NasError> {
     let missing = audit::repair_bytes(bytes, anchor).map_err(|broken| broken.to_error())?;
-    let on_disk = bytes.len();
-    // Verify the history with the pending suffix in memory. It can contain
-    // an already committed reanchor that acknowledges an earlier break.
-    bytes.extend_from_slice(&missing);
+    // The verifier walks the known pending suffix as well. It can include
+    // a committed reanchor that acknowledges an earlier break.
     let report = audit::verify_chain(bytes, anchor);
-    bytes.truncate(on_disk);
     if let Some(error) = report.break_error() {
         return Err(error);
     }
