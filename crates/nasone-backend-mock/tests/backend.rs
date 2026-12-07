@@ -622,7 +622,7 @@ fn mock_child_process() {
 #[cfg(windows)]
 mod v2_maintenance {
     use super::*;
-    use nasone_core::backend::AuditTailStatus;
+    use nasone_core::backend::{AuditRepair, AuditTailStatus};
     use nasone_core::domain::Principal;
     use nasone_core::error::reason;
     use nasone_core::invoke::{Actor, ActorKind, Via};
@@ -677,11 +677,22 @@ mod v2_maintenance {
         backend
             .read_locked(&mut |view| {
                 assert_eq!(view.audit_bytes().unwrap_err().code, ErrorCode::NotFound);
-                assert_eq!(view.audit_tail_status()?, AuditTailStatus::Broken);
+                // The missing file contained only the exact genesis row that
+                // is still recoverable from the committed state.
+                assert_eq!(view.audit_tail_status()?, AuditTailStatus::Pending);
                 Ok(())
             })
             .unwrap();
         assert!(!temp.audit_path().exists());
+        assert_eq!(fs::read(temp.state_path()).unwrap(), state_before);
+        assert_eq!(
+            backend.repair_audit().unwrap(),
+            AuditRepair::Repaired {
+                bytes: audit_before.len() as u64,
+            }
+        );
+        assert_eq!(fs::read(temp.state_path()).unwrap(), state_before);
+        assert_eq!(fs::read(temp.audit_path()).unwrap(), audit_before);
     }
 
     #[test]
