@@ -293,14 +293,76 @@ fn flag_json(f: &InputField, cap: &CatalogCapability) -> Json {
     if let FieldKind::Enum(values) = &f.kind {
         insert(&mut v, "values", Json::from(values.clone()));
     }
+    if f.secret {
+        insert(&mut v, "secret", Json::from(true));
+    }
     v
 }
 
-fn example_command(cap: &CatalogCapability, args: &Json) -> String {
+/// Example arguments without secret fields: a secret has no place in any
+/// example, JSON or command line (ADR-002 §8).
+fn example_args(cap: &CatalogCapability, args: &Json) -> Json {
     match args {
-        Json::Object(m) if m.is_empty() => cap.cli.clone(),
-        other => format!("{} --input '{other}'", cap.cli),
+        Json::Object(m) => Json::Object(
+            m.iter()
+                .filter(|(k, _)| !cap.fields.iter().any(|f| f.secret && f.name == **k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
+        other => other.clone(),
     }
+}
+
+fn shell_word(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:@=,+".contains(c));
+    if plain {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
+
+/// Flags for one example value (`true` is a bare switch, arrays repeat).
+fn example_flags(name: &str, value: &Json) -> Vec<String> {
+    let flag = format!("--{}", name.replace('_', "-"));
+    match value {
+        Json::Bool(true) => vec![flag],
+        Json::Bool(false) => vec![format!("--no-{}", name.replace('_', "-"))],
+        Json::String(s) => vec![format!("{flag} {}", shell_word(s))],
+        Json::Number(n) => vec![format!("{flag} {n}")],
+        Json::Array(items) => items.iter().flat_map(|i| example_flags(name, i)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn example_command(cap: &CatalogCapability, args: &Json) -> String {
+    let secrets: Vec<&InputField> = cap.fields.iter().filter(|f| f.secret).collect();
+    if secrets.is_empty() {
+        return match args {
+            Json::Object(m) if m.is_empty() => cap.cli.clone(),
+            other => format!("{} --input '{other}'", cap.cli),
+        };
+    }
+    // Secret input never rides in `--input` JSON on a command line: show the
+    // other fields as flags and the secret as stdin (first) or a file.
+    let mut parts = vec![cap.cli.clone()];
+    if let Json::Object(m) = example_args(cap, args) {
+        for (k, v) in &m {
+            parts.extend(example_flags(k, v));
+        }
+    }
+    for (i, f) in secrets.iter().enumerate() {
+        let flags = f.flags();
+        parts.push(if i == 0 {
+            flags[0].clone()
+        } else {
+            format!("{} PATH", flags[1])
+        });
+    }
+    parts.join(" ")
 }
 
 fn usage(cap: &CatalogCapability) -> String {
@@ -353,7 +415,7 @@ fn capability(cap: &CatalogCapability, catalog: &Catalog) -> Page {
                 .map(|e| {
                     obj([
                         ("title", Json::from(e.title.as_str())),
-                        ("args", e.args.clone()),
+                        ("args", example_args(cap, &e.args)),
                         ("note", Json::from(e.note.as_str())),
                         ("cli", Json::from(example_command(cap, &e.args))),
                     ])
@@ -393,12 +455,17 @@ fn capability(cap: &CatalogCapability, catalog: &Catalog) -> Page {
         let _ = writeln!(t, "\nFlags:");
         for f in &cap.fields {
             let mut left = f.flags().join(" / ");
-            if f.kind != FieldKind::Boolean || f.array {
+            if f.secret {
+                left = format!("{} / {} <PATH>", f.flags()[0], f.flags()[1]);
+            } else if f.kind != FieldKind::Boolean || f.array {
                 let _ = write!(left, " <{}>", type_name(f));
             }
             let mut tags = Vec::new();
             if f.required {
                 tags.push("required");
+            }
+            if f.secret {
+                tags.push("secret: stdin or file only, never an argument");
             }
             if f.array {
                 tags.push("repeatable");
@@ -475,7 +542,7 @@ fn schema(registry: &Registry, catalog: &Catalog, words: &[&str]) -> Result<Page
         .map(|e| {
             obj([
                 ("title", Json::from(e.title.as_str())),
-                ("args", e.args.clone()),
+                ("args", example_args(cap, &e.args)),
                 ("note", Json::from(e.note.as_str())),
                 ("cli", Json::from(example_command(cap, &e.args))),
             ])
