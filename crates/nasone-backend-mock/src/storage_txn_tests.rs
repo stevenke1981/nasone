@@ -233,3 +233,47 @@ fn invalid_or_incomplete_storage_transaction_preserves_durable_bytes() {
         assert_eq!(state_and_audit(&backend), before);
     }
 }
+
+#[test]
+fn transaction_cannot_reuse_a_claimed_storage_uid_after_deletion() {
+    let root = Fixture::new("storage-uid");
+    let backend = backend(&root, "home-4bay");
+    let before = state_and_audit(&backend);
+
+    let pool = commit(&backend, |txn| {
+        let uid = txn.allocate_uid()?;
+        let mut disk = txn.disk("disk4")?.unwrap().clone();
+        let pool = Pool {
+            uid,
+            name: Name::new("NewPool").unwrap(),
+            raid: Raid::Basic,
+            disks: vec![disk.uid],
+            status: PoolStatus::Healthy,
+            size_bytes: disk.size_bytes,
+        };
+        txn.create_pool(pool.clone())?;
+        txn.delete_pool(uid)?;
+        txn.create_pool(pool)?;
+        disk.pool = Some(uid);
+        disk.status = DiskStatus::InPool;
+        txn.update_disk(disk)
+    });
+    assert!(matches!(pool, Err(WriteError::Uncommitted(e)) if e.code == ErrorCode::Precondition));
+    assert_eq!(state_and_audit(&backend), before);
+
+    let volume = commit(&backend, |txn| {
+        let volume = Volume {
+            uid: txn.allocate_uid()?,
+            name: Name::new("NewVolume").unwrap(),
+            pool: txn.pool("pool1")?.unwrap().uid,
+            fs: VolumeFs::Btrfs,
+            size_bytes: 4096,
+            used_bytes: 0,
+        };
+        txn.create_volume(volume.clone())?;
+        txn.delete_volume(volume.uid)?;
+        txn.create_volume(volume)
+    });
+    assert!(matches!(volume, Err(WriteError::Uncommitted(e)) if e.code == ErrorCode::Precondition));
+    assert_eq!(state_and_audit(&backend), before);
+}
