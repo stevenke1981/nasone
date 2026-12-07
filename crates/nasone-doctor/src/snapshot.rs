@@ -11,7 +11,9 @@ use std::fs::File;
 use std::io::ErrorKind;
 
 use nasone_core::backend::{StateProbe, View};
+use nasone_core::domain::{Disk, Job, Pool, ShareV2, Volume};
 use nasone_core::error::{ErrorCode, NasError};
+use nasone_core::invoke::EffectiveTime;
 use serde_json::{Value, json};
 
 use crate::check::DoctorCtx;
@@ -31,6 +33,8 @@ pub(crate) enum Taken<T> {
     NotHealthy(StateProbe),
     /// A healthy v1 profile: no audit chain, key or time floor yet.
     V1,
+    /// A healthy profile older than the checks need (v2 for the v3 rows).
+    Older(u32),
     /// The backend has no v2 snapshot (or the state is another schema).
     NoSnapshot(NasError),
     /// The backend failed to take the snapshot.
@@ -52,8 +56,15 @@ fn plain_schema(cx: &DoctorCtx<'_>) -> Option<u32> {
     schema
 }
 
-/// Runs `f` on a healthy v2 view inside a shared-lock snapshot.
-pub(crate) fn with_snapshot<T>(cx: &DoctorCtx<'_>, mut f: impl FnMut(&dyn View) -> T) -> Taken<T> {
+/// Runs `f` on a healthy v2-or-newer view inside a shared-lock snapshot.
+pub(crate) fn with_snapshot<T>(cx: &DoctorCtx<'_>, f: impl FnMut(&dyn View) -> T) -> Taken<T> {
+    snapshot_at(cx, 2, f)
+}
+
+/// Runs `f` on a healthy view of at least schema `min` inside a shared-lock
+/// snapshot. An older healthy state is [`Taken::V1`] (v1) or
+/// [`Taken::Older`].
+fn snapshot_at<T>(cx: &DoctorCtx<'_>, min: u32, mut f: impl FnMut(&dyn View) -> T) -> Taken<T> {
     let lock_path = cx.profile_dir().join("state.lock");
     let file_name = lock_path.display().to_string();
     let guard = match File::open(&lock_path) {
@@ -89,7 +100,7 @@ pub(crate) fn with_snapshot<T>(cx: &DoctorCtx<'_>, mut f: impl FnMut(&dyn View) 
     let mut other_schema = None;
     let result = cx.backend().read_locked(&mut |view| {
         let version = view.schema_version();
-        if version != 2 {
+        if version < min {
             other_schema = Some(version);
             return Ok(());
         }
@@ -99,22 +110,21 @@ pub(crate) fn with_snapshot<T>(cx: &DoctorCtx<'_>, mut f: impl FnMut(&dyn View) 
     drop(guard);
     match (result, other_schema, out) {
         (Ok(()), Some(1), _) => Taken::V1,
-        (Ok(()), Some(v), _) => Taken::NoSnapshot(NasError::unsupported(format!(
-            "state schema version {v} is not understood"
-        ))),
+        (Ok(()), Some(v), _) => Taken::Older(v),
         (Ok(()), None, Some(data)) => Taken::Data(data),
         (Ok(()), None, None) => Taken::Failed(NasError::internal(
             "the backend did not call the snapshot reader",
         )),
-        (Err(e), _, _) if is_older(&e) => Taken::V1,
+        (Err(e), _, _) if is_older(&e) => match plain_schema(cx) {
+            Some(v) if v >= 2 => Taken::Older(v),
+            _ => Taken::V1,
+        },
         // A backend without v2 snapshots: a plain read still tells v1 apart.
-        (Err(e), _, _) if e.code == ErrorCode::Unsupported => {
-            if plain_schema(cx) == Some(1) {
-                Taken::V1
-            } else {
-                Taken::NoSnapshot(e)
-            }
-        }
+        (Err(e), _, _) if e.code == ErrorCode::Unsupported => match plain_schema(cx) {
+            Some(1) => Taken::V1,
+            Some(v) if v >= 2 && v < min => Taken::Older(v),
+            _ => Taken::NoSnapshot(e),
+        },
         (Err(e), _, _) => Taken::Failed(e),
     }
 }
@@ -141,6 +151,10 @@ pub(crate) fn skip_reason<T>(taken: &Taken<T>) -> Option<(&'static str, Value)> 
             "State schema v1: not available before `nas migrate`",
             json!({ "reason": "state_v1", "schema_version": 1 }),
         ),
+        Taken::Older(v) => (
+            "State schema is older than v3: not available before `nas migrate`",
+            json!({ "reason": "state_older", "schema_version": v }),
+        ),
         Taken::NoSnapshot(e) => (
             "The backend cannot provide a v2 snapshot",
             json!({ "reason": "no v2 snapshot", "code": e.code.as_str(), "message": e.message }),
@@ -155,4 +169,53 @@ pub(crate) fn skip_reason<T>(taken: &Taken<T>) -> Option<(&'static str, Value)> 
             }),
         ),
     })
+}
+
+/// Length of `audit.jsonl` taken inside the snapshot (metadata only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AuditLen {
+    Missing,
+    Bytes(u64),
+    Error(String),
+}
+
+/// Everything the storage, share, job and audit-size rows need, copied out
+/// of one v3 `read_locked` snapshot (same revision for all of it).
+pub(crate) struct V3Data {
+    pub revision: u64,
+    /// Effective time observed once, inside the snapshot.
+    pub time: EffectiveTime,
+    pub disks: Vec<Disk>,
+    pub pools: Vec<Pool>,
+    pub volumes: Vec<Volume>,
+    pub shares: Vec<ShareV2>,
+    pub jobs: Vec<Job>,
+    pub audit_len: AuditLen,
+}
+
+fn collect_v3(cx: &DoctorCtx<'_>, view: &dyn View) -> Result<V3Data, NasError> {
+    let time = EffectiveTime::new(cx.unix_time(), view.time_floor()?);
+    let audit_len = match std::fs::metadata(cx.profile_dir().join(nasone_core::invoke::AUDIT_FILE))
+    {
+        Ok(m) => AuditLen::Bytes(m.len()),
+        Err(e) if e.kind() == ErrorKind::NotFound => AuditLen::Missing,
+        Err(e) => AuditLen::Error(e.to_string()),
+    };
+    Ok(V3Data {
+        revision: view.revision(),
+        time,
+        disks: view.disks()?.to_vec(),
+        pools: view.pools()?.to_vec(),
+        volumes: view.volumes()?.to_vec(),
+        shares: view.shares_v2()?.to_vec(),
+        jobs: view.jobs()?.to_vec(),
+        audit_len,
+    })
+}
+
+/// The one v3 snapshot shared by the six storage, share, job and audit-size
+/// rows; taken on first use and cached for the run.
+pub(crate) fn v3_snapshot<'c>(cx: &'c DoctorCtx<'_>) -> &'c Taken<Result<V3Data, NasError>> {
+    cx.v3_cell()
+        .get_or_init(|| snapshot_at(cx, 3, |view| collect_v3(cx, view)))
 }

@@ -206,7 +206,7 @@ fn unavailable(dcx: &DoctorCtx<'_>, taken: Taken<ChainData>) -> NasError {
         Taken::NotHealthy(StateProbe::Healthy { .. }) => {
             NasError::internal("unreachable: healthy state")
         }
-        Taken::V1 => v1_migration_required(),
+        Taken::V1 | Taken::Older(_) => v1_migration_required(),
         Taken::NoSnapshot(e) | Taken::Failed(e) => e,
     }
 }
