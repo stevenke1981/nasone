@@ -20,7 +20,7 @@ use nasone_core::error::NasError;
 use nasone_core::invoke::{Clock, Ctx, LocalInvoker};
 use nasone_core::policy::{Profile, ResolvedProfile};
 use nasone_core::registry::{
-    CapabilitySpec, Example, NoInput, Registry, Risk, Stability, WriteCapability,
+    CapabilitySpec, Example, NoInput, ReadCapability, Registry, Risk, Stability, WriteCapability,
 };
 use nasone_mcp::approval::ElicitationApproval;
 use nasone_mcp::{NasMcpServer, ServeError, ServeOptions, serve_server_lines};
@@ -253,7 +253,155 @@ impl WriteCapability for PasswordSet {
     }
 }
 
+/// Number of items in the `share.wipe` basis (more than the 20 of J10).
+pub const WIPE_ITEMS: usize = 25;
+/// Value of the last `share.wipe` fact (`semantics.note`).
+pub const WIPE_LAST_FACT: &str = "last-fact-marker";
+
+/// A destructive capability with a plan basis of 27 facts, so the approval
+/// prompt carries more than 20 of them (L3-03, ADR-003 section 7.2).
+pub struct ShareWipe;
+impl WriteCapability for ShareWipe {
+    type Input = NameInput;
+    type Output = ShareV2;
+    const SPEC: CapabilitySpec = spec("share.wipe", Risk::Destructive, false);
+    const FACT_KEYS: &'static [&'static str] = &["target.name", "target.items", "semantics.note"];
+    fn plan(&self, _: &Ctx<'_>, view: &dyn View, i: &NameInput) -> Result<Plan, NasError> {
+        let share = find(view, &i.name)?;
+        Ok(Plan {
+            steps: vec![step("wipe", "share", share.name.as_str())],
+            affected: vec![ResourceRef::new("share", share.name.as_str())],
+            data_loss: DataLoss::Certain,
+            reversible: false,
+            fingerprint: String::new(),
+        })
+    }
+    fn basis(&self, _: &Ctx<'_>, view: &dyn View, i: &NameInput) -> Result<canon::Basis, NasError> {
+        let share = find(view, &i.name)?;
+        let items: Vec<String> = (0..WIPE_ITEMS).map(|n| format!("item-{n:02}")).collect();
+        Ok(canon::Basis {
+            target: json!({"uid": share.uid, "name": share.name.as_str(), "items": items}),
+            dependents: serde_json::Map::new(),
+            semantics: json!({"note": WIPE_LAST_FACT}),
+        })
+    }
+    fn apply(&self, _: &Ctx<'_>, txn: &mut dyn Txn, i: NameInput) -> Result<ShareV2, NasError> {
+        let share = find(&*txn, &i.name)?;
+        txn.update_share(share.uid, Some("wiped".into()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Job fixtures (L3-03 J15): a Job-starting write and a read that blocks until
+// released, answered by `FixtureInvoker` (the v2 backend has no Job records).
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, JsonSchema)]
+#[serde(crate = "rmcp::serde")]
+#[schemars(crate = "rmcp::schemars")]
+pub struct JobOut {
+    pub job: Value,
+}
+
+/// Starts a (fake) Job; answered by [`FixtureInvoker`] without waiting.
+pub struct FixtureStart;
+impl WriteCapability for FixtureStart {
+    type Input = NameInput;
+    type Output = JobOut;
+    const SPEC: CapabilitySpec = CapabilitySpec {
+        tags: &["job"],
+        ..spec("storage.fixture.start", Risk::Write, false)
+    };
+    const STARTS_JOB: bool = true;
+    fn plan(&self, _: &Ctx<'_>, _: &dyn View, _: &NameInput) -> Result<Plan, NasError> {
+        unreachable!("answered by FixtureInvoker")
+    }
+    fn apply(&self, _: &Ctx<'_>, _: &mut dyn Txn, _: NameInput) -> Result<JobOut, NasError> {
+        unreachable!("answered by FixtureInvoker")
+    }
+}
+
+/// A read that blocks in the invoker until the gate opens.
+pub struct FixtureSlow;
+impl ReadCapability for FixtureSlow {
+    type Input = NameInput;
+    type Output = Deleted;
+    const SPEC: CapabilitySpec = spec("storage.fixture.slow", Risk::Read, true);
+    fn read(&self, _: &Ctx<'_>, _: &dyn View, _: NameInput) -> Result<Deleted, NasError> {
+        unreachable!("answered by FixtureInvoker")
+    }
+}
+
+/// Opens when released; `FixtureSlow` calls wait on it.
+#[derive(Default)]
+pub struct Gate {
+    open: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+impl Gate {
+    pub fn release(&self) {
+        *self.open.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.cv.notify_all();
+    }
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        while !*open {
+            open = self.cv.wait(open).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Answers the fixtures itself and delegates everything else.
+pub struct FixtureInvoker {
+    pub inner: LocalInvoker,
+    pub gate: Arc<Gate>,
+}
+
+impl FixtureInvoker {
+    fn answer(cap: &str, data: Value) -> nasone_core::envelope::Envelope {
+        nasone_core::envelope::Envelope::success(
+            cap,
+            "req-fixture",
+            data,
+            nasone_core::envelope::Meta {
+                profile: "default".into(),
+                backend: "mem".into(),
+                simulated: true,
+                revision: Some(1),
+                duration_ms: 0,
+            },
+        )
+    }
+}
+
+impl nasone_core::invoke::Invoker for FixtureInvoker {
+    fn invoke(&self, req: nasone_core::invoke::InvokeRequest) -> nasone_core::envelope::Envelope {
+        match req.capability.as_str() {
+            "storage.fixture.start" => Self::answer(
+                "storage.fixture.start",
+                json!({"job": {"id": 7, "capability": "storage.fixture.start",
+                               "phase": "running"}}),
+            ),
+            "storage.fixture.slow" => {
+                self.gate.wait();
+                Self::answer("storage.fixture.slow", json!({"deleted": "-", "uid": 0}))
+            }
+            _ => self.inner.invoke(req),
+        }
+    }
+    fn approval_verdict(
+        &self,
+        req: &nasone_core::invoke::InvokeRequest,
+    ) -> Result<nasone_core::invoke::ApprovalVerdict, NasError> {
+        self.inner.approval_verdict(req)
+    }
+}
+
 pub const SUPPORTED: &[&str] = &[
+    "storage.fixture.start",
+    "storage.fixture.slow",
+    "share.wipe",
     "share.create",
     "share.delete",
     "share.seal",
@@ -261,7 +409,19 @@ pub const SUPPORTED: &[&str] = &[
 ];
 
 pub fn registry() -> Arc<Registry> {
+    registry_with(false, false)
+}
+
+/// The test registry, with `share.wipe` (a basis of 27 facts) when `wipe`.
+pub fn registry_with(wipe: bool, jobs: bool) -> Arc<Registry> {
     let mut r = Registry::new();
+    if jobs {
+        r.register_write(FixtureStart).expect("fixture.start");
+        r.register_read(FixtureSlow).expect("fixture.slow");
+    }
+    if wipe {
+        r.register_write(ShareWipe).expect("share.wipe");
+    }
     r.register_write(ShareCreate).expect("share.create");
     r.register_write(ShareDelete).expect("share.delete");
     r.register_write(ShareSeal).expect("share.seal");
@@ -306,6 +466,11 @@ pub struct Setup {
     /// `capabilities` the client declares in `initialize`.
     pub client_caps: Value,
     pub max_wait: Option<Duration>,
+    /// Also register `share.wipe`.
+    pub wipe: bool,
+    /// Also register the Job fixtures and answer them with
+    /// [`FixtureInvoker`].
+    pub jobs: bool,
 }
 
 impl Setup {
@@ -315,6 +480,8 @@ impl Setup {
             elicitation: false,
             client_caps: json!({}),
             max_wait: None,
+            wipe: false,
+            jobs: false,
         }
     }
     pub fn elicitation() -> Self {
@@ -323,6 +490,8 @@ impl Setup {
             elicitation: true,
             client_caps: json!({ "elicitation": {} }),
             max_wait: None,
+            wipe: false,
+            jobs: false,
         }
     }
 }
@@ -342,6 +511,10 @@ pub struct Client {
     pub config: TempDir,
     pub media: ShareV2,
     pub max_risk: Risk,
+    pub wipe: bool,
+    pub jobs: bool,
+    /// Opens the `storage.fixture.slow` gate.
+    pub gate: Arc<Gate>,
 }
 
 /// A v2 backend with share `media` (two ACL entries), a config dir whose
@@ -365,7 +538,7 @@ pub async fn start(setup: Setup) -> Client {
     let clock = TestClock::at(T0);
     let config = TempDir::new("cfg");
     config.write_config(ADMIN_CONFIG);
-    let registry = registry();
+    let registry = registry_with(setup.wipe, setup.jobs);
     let invoker = LocalInvoker::new(
         Arc::clone(&registry),
         Arc::clone(&backend) as Arc<dyn Backend>,
@@ -378,9 +551,18 @@ pub async fn start(setup: Setup) -> Client {
     .with_clock(clock.clone())
     .with_os_user(OS_USER)
     .with_config_dir(&config.0);
+    let gate = Arc::new(Gate::default());
+    let shared: nasone_mcp::SharedInvoker = if setup.jobs {
+        Arc::new(FixtureInvoker {
+            inner: invoker,
+            gate: Arc::clone(&gate),
+        })
+    } else {
+        Arc::new(invoker)
+    };
     let mut server = NasMcpServer::new(
         registry,
-        Arc::new(invoker),
+        shared,
         ServeOptions {
             max_risk: setup.max_risk,
         },
@@ -409,6 +591,9 @@ pub async fn start(setup: Setup) -> Client {
         config,
         media,
         max_risk: setup.max_risk,
+        wipe: setup.wipe,
+        jobs: setup.jobs,
+        gate,
     };
     let init = c
         .request(
@@ -582,7 +767,7 @@ impl Client {
     /// clock, OS user and `--max-risk`).
     pub fn invoker(&self) -> LocalInvoker {
         LocalInvoker::new(
-            registry(),
+            registry_with(self.wipe, self.jobs),
             Arc::clone(&self.backend) as Arc<dyn Backend>,
             ResolvedProfile {
                 profile: Profile::builtin_default(),
