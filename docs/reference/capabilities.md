@@ -8,10 +8,36 @@ Every capability is available as a `nas` CLI command and as an MCP tool with the
 
 | Capability | CLI | MCP tool | Risk |
 |---|---|---|---|
+| [`audit.verify`](#auditverify) | `nas audit verify` | `nas_audit_verify` | read |
 | [`doctor.run`](#doctorrun) | `nas doctor run` | `nas_doctor_run` | read |
 | [`share.create`](#sharecreate) | `nas share create` | `nas_share_create` | write |
 | [`share.list`](#sharelist) | `nas share list` | `nas_share_list` | read |
 | [`system.info`](#systeminfo) | `nas system info` | `nas_system_info` | read |
+
+## audit.verify
+
+Verify the audit hash chain line by line against the state's anchor.
+
+Reads state and audit.jsonl in one shared-lock snapshot and checks every             line: seq continuity, prev hashes, kinds, torn lines and the anchored tail. `status`             is `complete`, `pending_tail` (committed bytes still to be completed; run `nas audit             repair`) or `broken` (`first_break` names the line and seq). Bytes before the chain             start are only hashed and reported as not verified. It cannot detect someone who             rewrites state.json and recomputes the whole chain, refusal lines cut off after the             anchor, or state and audit restored together to an older snapshot. Needs a v2 profile             (`nas migrate`). Never writes.
+
+- CLI: `nas audit verify`
+- MCP tool: `nas_audit_verify`
+- Risk: read
+- Idempotent: yes
+- Dry-run: not applicable (read-only)
+- Errors: `E_NOT_INITIALIZED`, `E_STATE_CORRUPT`, `E_STATE_VERSION`, `E_UNSUPPORTED`, `E_BACKEND`, `E_BUSY`
+
+Example: Verify the whole chain
+
+```sh
+nas audit verify
+```
+
+MCP `nas_audit_verify` arguments:
+
+```json
+{}
+```
 
 ## doctor.run
 
@@ -28,7 +54,7 @@ Checks platform, config, state directory, state file, lock, backend mode, regist
 
 | Field | CLI flag | Type | Required | Description |
 |---|---|---|---|---|
-| `category` | `--category` | string | no | Only run checks of this category (`env`, `config`, `state`, `backend`, `registry`, `audit`). |
+| `category` | `--category` | string | no | Only run checks of this category (`env`, `config`, `state`, `backend`, `registry`, `audit`, `token`, `clock`). |
 | `check` | `--check` | string | no | Only run this check id, e.g. `state.file`. |
 
 Example: Run every check

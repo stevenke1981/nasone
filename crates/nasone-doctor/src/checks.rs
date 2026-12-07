@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::audit::analyze;
 use crate::check::{Check, CheckResult, CheckStatus, DoctorCtx};
+use crate::checks_v2::{AuditChain, ClockRegression, TokenKey};
 
 /// The check registry: every check, in report order. Single owner: this crate.
 pub fn default_checks() -> Vec<Box<dyn Check>> {
@@ -21,6 +22,9 @@ pub fn default_checks() -> Vec<Box<dyn Check>> {
         Box::new(BackendMode),
         Box::new(RegistrySelfcheck),
         Box::new(AuditGap),
+        Box::new(AuditChain),
+        Box::new(TokenKey),
+        Box::new(ClockRegression),
     ]
 }
 
@@ -181,7 +185,35 @@ impl Check for StateFile {
         };
         match probe {
             StateProbe::Healthy { revision } => {
-                make(CheckStatus::Ok, &format!("State is healthy (revision {revision})"))
+                // The schema version comes from a plain read; any failure just
+                // leaves the first-batch answer.
+                let mut schema = None;
+                let _ = cx.backend().read(&mut |v| {
+                    schema = Some(v.schema_version());
+                    Ok(())
+                });
+                let mut evidence = evidence.clone();
+                if let Some(v) = schema {
+                    evidence["schema_version"] = json!(v);
+                }
+                if schema == Some(1) {
+                    evidence["upgrade_to"] = json!(2);
+                }
+                let r = |status, title: &str| {
+                    CheckResult::new(self.id(), self.category(), status, title)
+                        .evidence(evidence.clone())
+                };
+                if schema == Some(1) {
+                    return r(
+                        CheckStatus::Warn,
+                        &format!("State is schema v1 (revision {revision}); upgrade pending"),
+                    )
+                    .suggest(
+                        "Upgrade the profile; this only adds data (users, groups, permissions, audit chain, key) and keeps every byte of the audit log. Until then user, group, permission and audit.verify queries and all writes return E_STATE_VERSION.",
+                        &["nas migrate"],
+                    );
+                }
+                r(CheckStatus::Ok, &format!("State is healthy (revision {revision})"))
             }
             StateProbe::Missing => make(CheckStatus::Warn, "Not initialized: no state file")
                 .suggest("Create the initial state.", &["nas init --seed empty"]),

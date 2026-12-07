@@ -118,6 +118,7 @@ fn g5_protocol_and_tool_calls_over_stdio() {
     assert_eq!(
         names,
         [
+            "nas_audit_verify",
             "nas_doctor_run",
             "nas_share_create",
             "nas_share_list",

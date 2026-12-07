@@ -186,9 +186,19 @@ fn doctor_exit_codes_and_forms() {
         .unwrap()
         .iter()
         .filter(|c| c["status"] == "warn")
+        // A schema v1 profile (until the v2 mock, C2-01) also warns on
+        // `state.file` with the `nas migrate` hint (ADR-002 §7).
+        .filter(|c| !(c["id"] == "state.file" && c["evidence"]["schema_version"] == 1))
         .map(|c| c["id"].as_str().unwrap())
         .collect();
     assert_eq!(warns, ["backend.mode"]);
+    // Schema v1 (until the v2 mock) adds the `state.file` upgrade warning.
+    let v1 = r.env["data"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == "state.file" && c["evidence"]["schema_version"] == 1);
+    let state_code = if v1 { 20 } else { 0 };
     let again = nas(&s, &["doctor", "run"]);
     assert_eq!(again.code, 20);
     assert_eq!(again.env["data"]["summary"], r.env["data"]["summary"]);
@@ -199,7 +209,7 @@ fn doctor_exit_codes_and_forms() {
         &["doctor", "run", "--category", "state"],
     ] {
         let r = nas(&s, args);
-        assert_eq!(r.code, 0, "{args:?}: {}", r.env);
+        assert_eq!(r.code, state_code, "{args:?}: {}", r.env);
         let cats: Vec<&str> = r.env["data"]["checks"]
             .as_array()
             .unwrap()
@@ -218,7 +228,8 @@ fn doctor_exit_codes_and_forms() {
         &s,
         &["doctor", "--check", "state.file", "--category", "state"],
     );
-    assert_eq!((r.code, summary(&r)), (0, (1, 0, 0, 0)), "{}", r.env);
+    let expected = if v1 { (0, 1, 0, 0) } else { (1, 0, 0, 0) };
+    assert_eq!((r.code, summary(&r)), (state_code, expected), "{}", r.env);
 
     // a failed envelope keeps its normal exit code
     let r = nas(&s, &["doctor", "--check", "no.such"]);
