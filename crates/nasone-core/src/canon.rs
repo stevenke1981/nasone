@@ -234,6 +234,136 @@ fn write_string(out: &mut String, s: &str) {
     out.push('"');
 }
 
+// ---------------------------------------------------------------------------
+// Strict parsing: duplicate object keys are an error
+// ---------------------------------------------------------------------------
+
+/// Why [`parse_strict`] refused a document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StrictParseError {
+    /// An object has the same key twice. `depth` is 0 for a key of the root
+    /// object. The key is the caller's to show or withhold; no value is kept.
+    DuplicateKey {
+        /// The repeated key.
+        key: String,
+        /// Nesting depth of the object that repeats it.
+        depth: usize,
+    },
+    /// Not valid JSON. The message may quote input; callers handling secret
+    /// input must not show it.
+    Syntax(String),
+}
+
+impl fmt::Display for StrictParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StrictParseError::DuplicateKey { .. } => f.write_str("duplicate object key"),
+            StrictParseError::Syntax(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for StrictParseError {}
+
+/// Parses JSON text like `serde_json::from_str::<Value>`, except that an
+/// object with the same key twice is an error instead of "the last one
+/// wins". Used for input that must be unambiguous, such as the input of a
+/// capability that takes a secret (ADR-002 §8).
+pub fn parse_strict(text: &str) -> Result<Value, StrictParseError> {
+    use serde::de::DeserializeSeed;
+    let dup = std::cell::RefCell::new(None);
+    let mut de = serde_json::Deserializer::from_str(text);
+    let parsed = StrictSeed {
+        dup: &dup,
+        depth: 0,
+    }
+    .deserialize(&mut de)
+    .and_then(|v| de.end().map(|()| v));
+    match (parsed, dup.into_inner()) {
+        (_, Some((key, depth))) => Err(StrictParseError::DuplicateKey { key, depth }),
+        (Ok(v), None) => Ok(v),
+        (Err(e), None) => Err(StrictParseError::Syntax(e.to_string())),
+    }
+}
+
+type DupSlot<'a> = &'a std::cell::RefCell<Option<(String, usize)>>;
+
+#[derive(Clone, Copy)]
+struct StrictSeed<'a> {
+    dup: DupSlot<'a>,
+    depth: usize,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for StrictSeed<'_> {
+    type Value = Value;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StrictSeed<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        serde::de::DeserializeSeed::deserialize(self, d)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let inner = StrictSeed {
+            dup: self.dup,
+            depth: self.depth + 1,
+        };
+        let mut out = Vec::new();
+        while let Some(v) = seq.next_element_seed(inner)? {
+            out.push(v);
+        }
+        Ok(Value::Array(out))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let inner = StrictSeed {
+            dup: self.dup,
+            depth: self.depth + 1,
+        };
+        let mut out = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if out.contains_key(&key) {
+                *self.dup.borrow_mut() = Some((key, self.depth));
+                // A fixed message: the caller reads the slot, not this text.
+                return Err(serde::de::Error::custom("duplicate object key"));
+            }
+            let v = map.next_value_seed(inner)?;
+            out.insert(key, v);
+        }
+        Ok(Value::Object(out))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,5 +660,57 @@ mod tests {
             canonicalize(&S { b: 1, a: None }).ok(),
             Some(br#"{"b":1}"#.to_vec())
         );
+    }
+
+    #[test]
+    fn parse_strict_matches_serde_json_without_duplicates() {
+        for text in [
+            "{}",
+            "[]",
+            "null",
+            r#"{"a":1,"b":[1,-2,3.5,"x",null,true,{"c":{}}],"d":"é"}"#,
+            " { \"name\" : \"alice\" , \"password\" : \"p\" } ",
+            "18446744073709551615",
+        ] {
+            let want: Value = serde_json::from_str(text).expect(text);
+            assert_eq!(parse_strict(text), Ok(want), "{text}");
+        }
+    }
+
+    #[test]
+    fn parse_strict_refuses_a_repeated_key_at_any_depth() {
+        assert_eq!(
+            parse_strict(r#"{"name":"a","password":"one","password":"two"}"#),
+            Err(StrictParseError::DuplicateKey {
+                key: "password".to_owned(),
+                depth: 0
+            })
+        );
+        assert_eq!(
+            parse_strict(r#"{"x":[{"k":1,"k":1}]}"#),
+            Err(StrictParseError::DuplicateKey {
+                key: "k".to_owned(),
+                depth: 2
+            })
+        );
+        // Equal after unescaping is the same key.
+        assert!(matches!(
+            parse_strict(r#"{"a":1,"a":2}"#),
+            Err(StrictParseError::DuplicateKey { .. })
+        ));
+        // The error text never carries a value.
+        let e = parse_strict(r#"{"p":"SECRET-ONE","p":"SECRET-TWO"}"#).unwrap_err();
+        assert!(!e.to_string().contains("SECRET"), "{e}");
+        assert!(!format!("{e:?}").contains("SECRET"), "{e:?}");
+    }
+
+    #[test]
+    fn parse_strict_reports_syntax_errors_and_trailing_text() {
+        for text in ["", "{", r#"{"a":1} x"#, r#"{"a":1,}"#, "[1 2]"] {
+            assert!(
+                matches!(parse_strict(text), Err(StrictParseError::Syntax(_))),
+                "{text}"
+            );
+        }
     }
 }

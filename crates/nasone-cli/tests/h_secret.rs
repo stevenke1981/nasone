@@ -458,26 +458,140 @@ fn h16_crlf_is_one_line_ending_not_part_of_the_secret() {
     assert_eq!(reason(&over), "secret_too_long", "{}", over.env);
 }
 
+/// A duplicate key refusal: `E_VALIDATION`/`duplicate_key`, exit 2, no
+/// plan, no token, neither value anywhere in what the process printed.
+fn assert_duplicate_refused(r: &acc::Run, values: &[&str], what: &str) {
+    assert_eq!(
+        (r.code, r.err_code()),
+        (2, "E_VALIDATION"),
+        "{what}: {}",
+        r.env
+    );
+    assert_eq!(reason(r), "duplicate_key", "{what}: {}", r.env);
+    assert_eq!(
+        r.env["error"]["details"]["capability"],
+        json!(CAP),
+        "{what}"
+    );
+    assert_eq!(r.env["plan"], Value::Null, "{what}: {}", r.env);
+    assert_eq!(r.env["data"], Value::Null, "{what}: {}", r.env);
+    for v in values {
+        assert_run_clean(r, v, what);
+    }
+}
+
 #[test]
-fn h16_duplicate_json_keys_never_echo_either_value() {
-    // ADR section 8 lists "duplicate" among the input errors that must use
-    // fixed messages. It does not say a duplicate JSON key is itself an
-    // error (the product accepts it; the later key wins). Whichever way it
-    // goes, neither value may appear anywhere.
+fn h16_duplicate_json_keys_are_refused_and_never_echo_either_value() {
+    // ADR section 8 lists "duplicate" among the input errors of a secret
+    // capability: an ambiguous document is refused (not "the later key
+    // wins"), with a fixed message and details that carry no input.
     let root = root();
     let s = root.state();
+    let before = root.files();
     let other = format!("{MARKER}-SECOND");
     let body = format!(r#"{{"name":"alice","password":"{MARKER}","password":"{other}"}}"#);
+
+    // --input - (the stdin JSON channel).
     let r = json_in(&body).dry(&s);
-    assert_run_clean(&r, MARKER, "duplicate key");
-    assert_run_clean(&r, &other, "duplicate key");
-    if r.code == 0 {
-        assert_no_secret(r.env["plan"].to_string().as_bytes(), MARKER, "plan");
-    } else {
-        assert_eq!(r.err_code(), "E_VALIDATION", "{}", r.env);
-    }
+    assert_duplicate_refused(&r, &[MARKER, &other], "--input -");
+    assert_eq!(
+        r.env["error"]["details"]["key"],
+        json!("password"),
+        "{}",
+        r.env
+    );
+    assert_eq!(
+        r.env["error"]["details"]["source"],
+        json!("stdin"),
+        "{}",
+        r.env
+    );
+    // --input @file.
+    let file = write_file(&root, "dup.json", body.as_bytes());
+    let c = set(&["--input", &format!("@{file}")]);
+    assert_argv_clean(&c);
+    let r = c.dry(&s);
+    assert_duplicate_refused(&r, &[MARKER, &other], "--input @file");
+    assert_eq!(
+        r.env["error"]["details"]["key"],
+        json!("password"),
+        "{}",
+        r.env
+    );
+    // The redeem path refuses it the same way (no token is ever looked at).
+    let r = set(&["--input", &format!("@{file}"), "--confirm-token", "nt1.x.y"]).go(&s);
+    assert_duplicate_refused(&r, &[MARKER, &other], "--input @file redeem");
+    // The same value twice is still ambiguous input.
+    let same = format!(r#"{{"name":"alice","password":"{MARKER}","password":"{MARKER}"}}"#);
+    assert_duplicate_refused(&json_in(&same).dry(&s), &[MARKER], "same value twice");
+    // A repeated non-secret field of the secret capability, too.
+    let names = format!(r#"{{"name":"alice","name":"bob","password":"{MARKER}"}}"#);
+    let r = json_in(&names).dry(&s);
+    assert_duplicate_refused(&r, &[MARKER], "repeated name");
+    assert_eq!(r.env["error"]["details"]["key"], json!("name"), "{}", r.env);
+    // A key that is not a field of the capability is user text: it is not
+    // named (it could be a pasted secret).
+    let odd = format!(r#"{{"name":"alice","password":"x","{MARKER}":1,"{MARKER}":2}}"#);
+    let r = json_in(&odd).dry(&s);
+    assert_duplicate_refused(&r, &[MARKER], "unknown repeated key");
+    assert_eq!(r.env["error"]["details"].get("key"), None, "{}", r.env);
+    // A nested repeat: still a duplicate, still unnamed.
+    let nested = format!(r#"{{"name":"alice","password":{{"a":"{MARKER}","a":"{other}"}}}}"#);
+    let r = json_in(&nested).dry(&s);
+    assert_duplicate_refused(&r, &[MARKER, &other], "nested repeat");
+    assert_eq!(r.env["error"]["details"].get("key"), None, "{}", r.env);
+    // Inline JSON is refused too (the value is on the command line by the
+    // caller's choice; the refusal still does not repeat it).
+    let r = set(&["--input", &body]).dry(&s);
+    assert_eq!((r.code, r.err_code()), (2, "E_VALIDATION"), "{}", r.env);
+    assert!(
+        matches!(reason(&r), "duplicate_key" | "secret_inline_input"),
+        "{}",
+        r.env
+    );
+    assert_run_clean(&r, MARKER, "inline duplicate");
+    assert_run_clean(&r, &other, "inline duplicate");
+
+    // A dry-run that fails on input writes nothing at all.
+    assert!(root.files() == before, "a refused duplicate wrote");
     assert_root_clean(&root, MARKER, "duplicate key");
     assert_root_clean(&root, &other, "duplicate key");
+
+    // Control: one key each still works on both document channels.
+    let ok = format!(r#"{{"name":"alice","password":"{MARKER}"}}"#);
+    assert_eq!(json_in(&ok).dry(&s).code, 0);
+    let f = write_file(&root, "ok.json", ok.as_bytes());
+    assert_eq!(set(&["--input", &format!("@{f}")]).dry(&s).code, 0);
+}
+
+#[test]
+fn h16_duplicate_keys_over_mcp_are_refused_before_decoding() {
+    // MCP never decodes the input of a secret capability: a raw JSON-RPC
+    // frame whose arguments repeat `password` is refused with
+    // `secret_input_not_allowed_via_mcp` like any other, and nothing echoes.
+    let root = root();
+    root.config(ADMIN);
+    let before = root.snapshot();
+    let other = format!("{MARKER}-SECOND");
+    let mut p = root.mcp(&["--max-risk", "admin"]);
+    p.send_raw(&format!(
+        r#"{{"jsonrpc":"2.0","id":9001,"method":"tools/call","params":{{"name":"nas_user_password_set","arguments":{{"name":"alice","password":"{MARKER}","password":"{other}","dry_run":true}}}}}}"#
+    ));
+    let resp = p.wait_id(json!(9001));
+    let e = acc::envelope(&resp);
+    assert_eq!(e["error"]["code"], json!("E_PERMISSION_DENIED"), "{e}");
+    assert_eq!(
+        e["error"]["details"]["reason"],
+        json!("secret_input_not_allowed_via_mcp"),
+        "{e}"
+    );
+    let seen: Vec<u8> = p.seen.iter().flatten().copied().collect();
+    for v in [MARKER, other.as_str()] {
+        assert_no_secret(&seen, v, "MCP frames");
+        assert_no_secret(p.stderr_text().as_bytes(), v, "nas-mcp stderr");
+    }
+    mcp_finish(p);
+    assert!(root.snapshot() == before, "an MCP refusal wrote");
 }
 
 #[test]
