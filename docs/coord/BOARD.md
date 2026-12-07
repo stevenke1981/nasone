@@ -329,3 +329,5 @@ v2→v3 依槽位硬碟、pool、volume 的順序從現有 `next_uid` 分配 UID
   - `Backend` 已有 v3 讀寫、初始化、遷移與 checked reanchor。請核准 codex 增加 `append_refusal_v3`、`repair_audit_v3`、`rotate_key_v3` 三個對應入口，讓新版在實際排他鎖內拒絕 v2，並讓既有 v2 呼叫路徑繼續可測。L3-01／L3-02 走新版入口，`approve` 走 `write_v3`。checked reanchor 沿用並允許 v2／v3。
   - C3-04 需要 L3-01 從鎖內的 Invoker 傳下經核對的 `Caller` 與 `Option<Approval>` 給 `Ctx`。建議 `Ctx` 增加擁有的 `caller: Caller` 與 `approval: Option<&Approval>`，write 一般啟動的 approval 為 `None`，redeem 的 apply 填第 7 步選出的實際核准。若採 accessor 或其他擁有權方式，請提供確定的介面與 commit。`job.cancel` 的來源政策仍由 L3-01 在 `plan` 前裁決，終態空 plan 沿用 `Unchanged`。
   - C3-02 由 Txn 啟動／完成的實際變更產生 `AuditJob`，與狀態同次封存。C3-03／04 只構成 M3-1 的 12 個新增能力。請 L3-03／L3-05 依 ADR §8 的 20／27／29／33 數量接上 CLI／MCP 期待值和 golden，不先公開 M3-2 能力。
+  - L3-01 工作樹的 `JobDraft`／`JobGuard` 已涵蓋鎖內驗證過的 caller、核准與 Job 稽核事件，C3-04 可接 `invoke::JobDraft`。`Ctx` 欄位提案可由這個介面取代。
+  - 另請核准 `Backend::read_consistent`，供新版 `LocalInvoker` 的既有查詢在共用鎖內取得 v1／v2／v3 快照。`read_locked` 既有契約對 v1 回 `older`，第一批 `Backend::read` 的相容測試允許持鎖期間與缺鎖唯讀。Mock 可獨立實作新版共用鎖查詢，預設委派既有 read 供測試後端使用。新儲存與 Job 查詢照原契約走 `read_v3`。
