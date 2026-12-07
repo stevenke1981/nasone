@@ -622,7 +622,10 @@ fn mock_child_process() {
 #[cfg(windows)]
 mod v2_maintenance {
     use super::*;
-    use nasone_core::backend::{AuditRepair, AuditTailStatus};
+    use nasone_core::backend::{
+        AuditRepair, AuditTailStatus, LegacyAuditRecord, RevisionRange, View,
+    };
+    use nasone_core::canon::sha256_hex;
     use nasone_core::domain::Principal;
     use nasone_core::error::reason;
     use nasone_core::invoke::{Actor, ActorKind, Via};
@@ -660,6 +663,7 @@ mod v2_maintenance {
             .read_locked(&mut |view| {
                 assert_eq!(view.audit_tail_status()?, AuditTailStatus::Valid);
                 assert_eq!(view.audit_head()?.offset, 0);
+                assert!(view.legacy_audit()?.is_none());
                 assert_eq!(view.token_key()?.generation(), 1);
                 let admin = &view.users()?[0];
                 assert!(view.principal_is_builtin(Principal::User(admin.uid)));
@@ -693,6 +697,50 @@ mod v2_maintenance {
         );
         assert_eq!(fs::read(temp.state_path()).unwrap(), state_before);
         assert_eq!(fs::read(temp.audit_path()).unwrap(), audit_before);
+    }
+
+    #[test]
+    fn legacy_audit_reads_the_migration_record_after_current_history_changes() {
+        let temp = TempDir::new();
+        let backend = temp.initialized();
+        backend
+            .read(&mut |view| {
+                let error = view.legacy_audit().unwrap_err();
+                assert_eq!(error.code, ErrorCode::StateVersion);
+                assert_eq!(error.details["direction"], "older");
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            create(&backend, "Media").unwrap(),
+            WriteOutcome::Committed(1)
+        );
+        assert_eq!(
+            create(&backend, "Public").unwrap(),
+            WriteOutcome::Committed(2)
+        );
+        let original = "{\"revision\":1,\"note\":\"舊資料\"}".as_bytes();
+        fs::write(temp.audit_path(), original).unwrap();
+        assert_eq!(backend.migrate().unwrap(), 2);
+        let state = fs::read(temp.state_path()).unwrap();
+        let expected = LegacyAuditRecord {
+            bytes: original.len() as u64,
+            hash: sha256_hex(original),
+            lines: 1,
+            missing_lf: true,
+            missing_revisions: vec![RevisionRange { from: 2, to: 2 }],
+        };
+        let mut check_record = |view: &dyn View| {
+            assert_eq!(view.legacy_audit()?.as_ref(), Some(&expected));
+            Ok(())
+        };
+        backend.read_locked(&mut check_record).unwrap();
+        fs::write(temp.audit_path(), b"{\"revision\":2}\n").unwrap();
+        backend.read_locked(&mut check_record).unwrap();
+        fs::remove_file(temp.audit_path()).unwrap();
+        backend.read_locked(&mut check_record).unwrap();
+        assert_eq!(fs::read(temp.state_path()).unwrap(), state);
+        assert!(!temp.audit_path().exists());
     }
 
     #[test]
