@@ -3,7 +3,9 @@ use std::fs::File;
 use std::io::{BufReader, Seek};
 use std::path::Path;
 
-use nasone_core::backend::{StateProbe, Txn, View};
+use nasone_core::backend::{
+    StateProbe, Txn, V3_SCHEMA_VERSION, View, require_v3, v1_migration_required,
+};
 use nasone_core::domain::{Revision, Share};
 use nasone_core::error::NasError;
 use serde::de::DeserializeOwned;
@@ -12,10 +14,12 @@ use serde::{Deserialize, Serialize};
 use crate::files::{io_error, open_regular};
 
 pub(crate) mod v2;
-pub(crate) use v2::StateV2;
+mod v3;
+pub(crate) use v2::{ChainedState, LegacyStorage, StateV2};
+pub(crate) use v3::{StateV3, StorageV3};
 
 const V1_SCHEMA_VERSION: u32 = 1;
-const V2_SCHEMA_VERSION: u32 = 2;
+pub(crate) const V2_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,11 +38,49 @@ struct StateHeader {
 pub(crate) enum ProfileState {
     V1(State),
     V2(Box<StateV2>),
+    V3(Box<StateV3>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChainedSchema {
+    V2,
+    V3,
+    Either,
+}
+
+pub(crate) enum ChainedProfile {
+    V2(Box<StateV2>),
+    V3(Box<StateV3>),
+}
+
+impl ChainedSchema {
+    pub(crate) fn load(self, path: &Path) -> Result<ChainedProfile, NasError> {
+        let supported = match self {
+            Self::V2 => V2_SCHEMA_VERSION,
+            Self::V3 | Self::Either => V3_SCHEMA_VERSION,
+        };
+        let state = ProfileState::load_supported(path, supported).map_err(LoadError::into_error)?;
+        if self == Self::V3 {
+            require_v3(state.schema_version())?;
+        }
+        match state {
+            ProfileState::V1(_) => Err(v1_migration_required()),
+            ProfileState::V2(state) => Ok(ChainedProfile::V2(state)),
+            ProfileState::V3(state) => Ok(ChainedProfile::V3(state)),
+        }
+    }
 }
 
 impl ProfileState {
     pub(crate) fn load(path: &Path) -> Result<Self, LoadError> {
+        Self::load_supported(path, V3_SCHEMA_VERSION)
+    }
+
+    pub(crate) fn load_supported(path: &Path, supported: u32) -> Result<Self, LoadError> {
         let (version, reader) = read_header(path)?;
+        if version > supported {
+            return Err(unsupported_version(path, version, supported));
+        }
         match version {
             V1_SCHEMA_VERSION => {
                 let state: State = read_body(reader, path)?;
@@ -50,7 +92,20 @@ impl ProfileState {
                 state.validate(path)?;
                 Ok(Self::V2(Box::new(state)))
             }
-            found => Err(unsupported_version(path, found, V2_SCHEMA_VERSION)),
+            V3_SCHEMA_VERSION => {
+                let state: StateV3 = read_body(reader, path)?;
+                state.validate(path)?;
+                Ok(Self::V3(Box::new(state)))
+            }
+            found => Err(unsupported_version(path, found, supported)),
+        }
+    }
+
+    pub(crate) fn schema_version(&self) -> u32 {
+        match self {
+            Self::V1(_) => V1_SCHEMA_VERSION,
+            Self::V2(_) => V2_SCHEMA_VERSION,
+            Self::V3(_) => V3_SCHEMA_VERSION,
         }
     }
 
@@ -58,6 +113,7 @@ impl ProfileState {
         match self {
             Self::V1(state) => state.revision,
             Self::V2(state) => state.revision,
+            Self::V3(state) => state.revision,
         }
     }
 }
@@ -87,11 +143,18 @@ impl LoadError {
         match self {
             Self::Missing => NasError::not_initialized("Mock state has not been initialized."),
             Self::Corrupt(reason) => NasError::state_corrupt(reason),
-            Self::NewerVersion { found, supported } => NasError::state_version(format!(
-                "State schema version {found} is newer than supported version {supported}."
-            ))
-            .with_detail("found", found)
-            .with_detail("supported", supported),
+            Self::NewerVersion { found, supported } => {
+                let error = NasError::state_version(format!(
+                    "State schema version {found} is newer than supported version {supported}."
+                ))
+                .with_detail("found", found)
+                .with_detail("supported", supported);
+                if supported == V3_SCHEMA_VERSION {
+                    error.with_detail("direction", "newer")
+                } else {
+                    error
+                }
+            }
             Self::Backend(error) => error,
         }
     }

@@ -1,13 +1,13 @@
-use nasone_core::backend::{ApprovalRecord, ConsumedNonce, Txn, View};
+use nasone_core::backend::{ApprovalRecord, ConsumedNonce, Txn, View, require_v3};
 use nasone_core::domain::{
     AclAccess, AclEntry, Group, Name, Principal, Share, ShareInput, ShareV2, Uid, User, names_equal,
 };
 use nasone_core::error::{ErrorCode, NasError, reason};
 
-use crate::state::{StateV2, v2::MAX_CANONICAL_COUNTER};
-use crate::view::V2View;
+use crate::state::{ChainedState, v2::MAX_CANONICAL_COUNTER};
+use crate::view::{ChainedView, StorageLayout};
 
-impl Txn for V2View<'_, &mut StateV2> {
+impl<L: StorageLayout> Txn for ChainedView<'_, &mut ChainedState<L>> {
     fn create_share(&mut self, share: Share) -> Result<(), NasError> {
         self.create_share_v2(share).map(|_| ())
     }
@@ -21,16 +21,18 @@ impl Txn for V2View<'_, &mut StateV2> {
         {
             return Err(already_exists("Share", &input.name));
         }
-        if !self.volume_exists(&input.volume) {
-            return Err(NasError::not_found(format!(
-                "Volume `{}` does not exist.",
-                input.volume
-            )));
-        }
+        let volume = self
+            .state
+            .storage
+            .volume_name(&input.volume)
+            .ok_or_else(|| {
+                NasError::not_found(format!("Volume `{}` does not exist.", input.volume))
+            })?
+            .to_owned();
         let share = ShareV2 {
             uid: self.state.allocate_uid()?,
             name: input.name,
-            volume: input.volume,
+            volume,
             description: input.description,
         };
         self.state.shares.push(share.clone());
@@ -263,9 +265,14 @@ impl Txn for V2View<'_, &mut StateV2> {
         self.state.approvals.retain(|entry| entry.exp > effective);
         Ok(())
     }
+
+    fn allocate_uid(&mut self) -> Result<Uid, NasError> {
+        require_v3(self.schema_version())?;
+        self.state.allocate_uid()
+    }
 }
 
-impl V2View<'_, &mut StateV2> {
+impl<L: StorageLayout> ChainedView<'_, &mut ChainedState<L>> {
     fn check_new_nonce(&self, nonce: &str, exp: u64) -> Result<(), NasError> {
         if self.consumed_nonce(nonce)?.is_some() {
             return Err(NasError::new(
@@ -308,7 +315,7 @@ fn missing(kind: &str, uid: Uid) -> NasError {
 fn check_time(value: u64) -> Result<(), NasError> {
     if value > MAX_CANONICAL_COUNTER {
         return Err(NasError::precondition(
-            "The timestamp exceeds the v2 state range.",
+            "The timestamp exceeds the canonical state range.",
         ));
     }
     Ok(())
