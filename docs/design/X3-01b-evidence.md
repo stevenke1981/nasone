@@ -128,3 +128,7 @@ M3-2 的跨行程驗收（ADR-003 §12：J2、J3b、J6、J7b、J8b、J9、J10、
 - **J7b 的 `Half` 尾端**：以截斷剛追加的完整行模擬（同 X3-01a 的 J7a），不是由故障注入點產生。
 - **J9 的 repair 夾具**：`home-4bay` 的 pool 以直接編輯 `state.json`（測試 fixture）降為 `degraded` 並加入第五顆備用硬碟（`disk5`），再由 CLI 建第二個 pool；編輯後的檔案仍通過載入驗證。
 - **效能（X3-02）**：不在本批。
+
+## 五、閘門結果（`claude/x301b`）
+
+`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo build --workspace --bins --examples`、`cargo xtask gen --check` 皆通過；`cargo test --workspace --locked --no-fail-fast`：920 通過、0 失敗、17 忽略（皆為需要舊 writer 的 `batch` 測試，由 accept 的 `--ignored batch` 執行）。`cargo xtask accept`：九個分組全部 PASS（含 M3-2 分組 26 + 1 個測試與舊 writer 組）。MCP 的 H23／l204 類逾時未在本次出現，不需單獨重跑。
