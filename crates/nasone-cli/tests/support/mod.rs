@@ -152,6 +152,11 @@ impl Backend for FileBackend {
         f(&self.load()?)
     }
 
+    /// The file backend has one state format; `nas init` reaches it here.
+    fn init_v2(&self, seed: &str) -> Result<Revision, WriteError> {
+        self.init(seed).map_err(WriteError::Uncommitted)
+    }
+
     fn write(&self, attempt: WriteAttempt<'_>) -> Result<WriteOutcome, WriteError> {
         let state = self.load().map_err(WriteError::Uncommitted)?;
         match attempt {

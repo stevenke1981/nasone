@@ -98,7 +98,8 @@ pub(crate) fn init(s: &mut Session<'_, '_>, seed: &str, err: &mut dyn Write) -> 
         Err(e) => return s.failure(CAP_INIT, e),
     };
     // v2 init: state, `chain_start`, then the key (ADR-002 §7). A backend
-    // without the v2 entry point (before C2-01) keeps the first-batch init.
+    // that answers E_UNSUPPORTED (the production mock until v2 writes work,
+    // see `compose::MockMaintenance`) keeps the first-batch init.
     let result = match maintenance.init_v2(seed) {
         Err(WriteError::Uncommitted(e)) if e.code == ErrorCode::Unsupported => {
             match s.rt.compose.backend(&state_dir, &resolved.profile.name) {

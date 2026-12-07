@@ -1,11 +1,12 @@
 //! L2-02 end to end: every new command through the built `nas` binary on
 //! the real mock backend, with piped stdio (no controlled-terminal
 //! conditions: stdout is not a terminal). Tests that need the v2 mock are
-//! ignored until C2-01 / C2-02 / C2-03 land on main.
+//! ignored until C2-02 / C2-03 are wired on main.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use nasone_core::backend::Backend;
 use serde_json::Value;
 
 struct Tmp(PathBuf);
@@ -111,33 +112,129 @@ fn terminal_commands_refuse_without_a_terminal_and_write_nothing() {
     assert_eq!(snapshot(&s), before, "nothing written");
 }
 
+/// A v2 profile created directly through the mock's C2-01 entry point
+/// (`nas init` still creates v1 until v2 writes work).
+fn init_v2(state: &Path) {
+    nasone_backend_mock::MockBackend::new(state, "default")
+        .expect("mock")
+        .init_v2("home-4bay")
+        .expect("init_v2");
+}
+
+fn audit_lines(state: &Path) -> Vec<Value> {
+    let text =
+        std::fs::read_to_string(state.join("profiles/default/audit.jsonl")).unwrap_or_default();
+    text.lines()
+        .map(|l| serde_json::from_str(l).expect("audit line"))
+        .collect()
+}
+
 #[test]
-fn maintenance_commands_answer_through_the_backend() {
-    let t = Tmp::new("maint");
+fn migrate_upgrades_a_v1_profile_with_the_cli_request_identity() {
+    let t = Tmp::new("migrate");
     let s = t.state();
-    // init falls back to the first-batch initializer until C2-01.
+    // `nas init` creates v1 for now (see compose::MockMaintenance).
     let r = nas(&s, &["init", "--seed", "home-4bay"]);
     assert_eq!(r.code, 0, "{}", r.env);
+    let r = nas(&s, &["audit", "verify"]);
+    assert_eq!(
+        (r.code, code(&r)),
+        (8, "E_STATE_VERSION"),
+        "v1 has no chain: {}",
+        r.env
+    );
+    assert_eq!(r.env["error"]["details"]["direction"], "older");
+    let r = nas(&s, &["migrate"]);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(r.env["capability"], "cli.migrate");
+    assert_eq!(r.env["data"]["schema_version"], 2);
+    let dir = s.join("profiles").join("default");
+    assert!(
+        dir.join("token.key").is_file(),
+        "first migrate creates the key"
+    );
+    let lines = audit_lines(&s);
+    let start = lines.last().expect("chain_start");
+    assert_eq!(start["kind"], "chain_start", "{start}");
+    assert_eq!(start["request_id"], r.env["request_id"], "{start}");
+    assert_eq!(start["actor"]["via"], "cli", "{start}");
+    let after = snapshot(&s);
+    // Re-running a complete migration changes nothing.
+    let r = nas(&s, &["migrate"]);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(snapshot(&s), after);
+    let r = nas(&s, &["audit", "verify"]);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(r.env["data"]["status"], "complete");
+    assert_eq!(snapshot(&s), after);
+}
+
+#[test]
+fn maintenance_commands_on_a_v2_profile() {
+    let t = Tmp::new("maint");
+    let s = t.state();
+    init_v2(&s);
+    let lines = audit_lines(&s);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["kind"], "chain_start");
     let before = snapshot(&s);
-    for (args, cap) in [
-        (&["migrate"][..], "cli.migrate"),
-        (&["audit", "repair"], "cli.audit.repair"),
-    ] {
-        let r = nas(&s, args);
-        assert_eq!(r.env["capability"], cap, "{args:?}");
-        // Until the mock implements the entry point: E_UNSUPPORTED, no
-        // file touched. (Replaced by the ignored tests below.)
-        if !r.env["ok"].as_bool().unwrap_or(false) {
-            assert_eq!(code(&r), "E_UNSUPPORTED", "{}", r.env);
-            assert_eq!(snapshot(&s), before);
-        }
-    }
+    let r = nas(&s, &["migrate"]);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(
+        snapshot(&s),
+        before,
+        "migrating a healthy v2 profile writes nothing"
+    );
+    let r = nas(&s, &["audit", "verify"]);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(r.env["data"]["status"], "complete");
+    // `nas init` on an existing profile: refused, nothing touched.
+    let r = nas(&s, &["init", "--seed", "empty"]);
+    assert_ne!(r.code, 0, "{}", r.env);
+    assert_eq!(snapshot(&s), before);
     let r = nas(&s, &["migrate", "--dry-run"]);
     assert_eq!(code(&r), "E_VALIDATION");
-    // `nas audit verify` never exits 7 without a break.
+    // `nas audit repair` waits for C2-02: E_UNSUPPORTED, nothing touched.
+    let r = nas(&s, &["audit", "repair"]);
+    assert_eq!(r.env["capability"], "cli.audit.repair");
+    assert_eq!(code(&r), "E_UNSUPPORTED", "{}", r.env);
+    assert_eq!(snapshot(&s), before);
+}
+
+#[test]
+fn audit_verify_exits_7_on_a_broken_mock_chain() {
+    let t = Tmp::new("broken");
+    let s = t.state();
+    init_v2(&s);
+    let audit = s.join("profiles").join("default").join("audit.jsonl");
+    let mut bytes = std::fs::read(&audit).expect("audit");
+    let pos = bytes.iter().position(|b| *b == b'"').expect("quote");
+    bytes[pos + 1] ^= 1;
+    std::fs::write(&audit, bytes).expect("write");
     let r = nas(&s, &["audit", "verify"]);
-    assert_ne!(r.code, 7, "{}", r.env);
-    assert_eq!(r.env["capability"], "audit.verify");
+    assert_eq!((r.code, code(&r)), (7, "E_PRECONDITION"), "{}", r.env);
+    assert_eq!(r.env["error"]["details"]["reason"], "audit_chain_broken");
+    assert_eq!(r.env["error"]["details"]["report"]["status"], "broken");
+}
+
+#[test]
+#[ignore = "needs C2-02: Backend::repair_audit on the mock"]
+fn audit_repair_on_the_mock() {
+    let t = Tmp::new("repair");
+    let s = t.state();
+    init_v2(&s);
+    let before = snapshot(&s);
+    let r = nas(&s, &["audit", "repair"]);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(r.env["data"]["repaired"], false);
+    assert_eq!(snapshot(&s), before);
+    let audit = s.join("profiles").join("default").join("audit.jsonl");
+    let mut bytes = std::fs::read(&audit).expect("audit");
+    let pos = bytes.iter().position(|b| *b == b'"').expect("quote");
+    bytes[pos + 1] ^= 1;
+    std::fs::write(&audit, bytes).expect("write");
+    let r = nas(&s, &["audit", "repair"]);
+    assert_eq!(code(&r), "E_PRECONDITION");
 }
 
 #[test]
@@ -153,51 +250,11 @@ fn help_text_names_the_new_commands() {
 }
 
 #[test]
-#[ignore = "needs C2-01"]
-fn migrate_then_key_and_verify_on_the_v2_mock() {
-    let t = Tmp::new("v2");
-    let s = t.state();
-    assert_eq!(nas(&s, &["init", "--seed", "home-4bay"]).code, 0);
-    let r = nas(&s, &["migrate"]);
-    assert_eq!(r.code, 0, "{}", r.env);
-    assert_eq!(r.env["data"]["schema_version"], 2);
-    let after = snapshot(&s);
-    // Re-running a complete migration changes nothing.
-    assert_eq!(nas(&s, &["migrate"]).code, 0);
-    assert_eq!(snapshot(&s), after);
-    let r = nas(&s, &["audit", "verify"]);
-    assert_eq!(r.code, 0, "{}", r.env);
-    assert_eq!(r.env["data"]["status"], "complete");
-    let r = nas(&s, &["audit", "repair"]);
-    assert_eq!(r.code, 0, "{}", r.env);
-    assert_eq!(r.env["data"]["repaired"], false);
-    assert_eq!(snapshot(&s), after);
-}
-
-#[test]
-#[ignore = "needs C2-02"]
-fn audit_verify_exits_7_on_a_broken_mock_chain() {
-    let t = Tmp::new("broken");
-    let s = t.state();
-    assert_eq!(nas(&s, &["init", "--seed", "home-4bay"]).code, 0);
-    let audit = s.join("profiles").join("default").join("audit.jsonl");
-    let mut bytes = std::fs::read(&audit).expect("audit");
-    let pos = bytes.iter().position(|b| *b == b'"').expect("quote");
-    bytes[pos + 1] ^= 1;
-    std::fs::write(&audit, bytes).expect("write");
-    let r = nas(&s, &["audit", "verify"]);
-    assert_eq!((r.code, code(&r)), (7, "E_PRECONDITION"), "{}", r.env);
-    assert_eq!(r.env["error"]["details"]["reason"], "audit_chain_broken");
-    let r = nas(&s, &["audit", "repair"]);
-    assert_eq!(code(&r), "E_PRECONDITION");
-}
-
-#[test]
-#[ignore = "needs C2-01, C2-02 and C2-03 (share.delete on the v2 mock)"]
+#[ignore = "needs C2-02 write_v2 and C2-03 v2 share.create/share.delete wired on the mock (share.create answers E_STATE_VERSION newer on v2)"]
 fn share_delete_without_a_terminal_needs_token_and_approval() {
     let t = Tmp::new("delete");
     let s = t.state();
-    assert_eq!(nas(&s, &["init", "--seed", "home-4bay"]).code, 0);
+    init_v2(&s);
     let r = nas(&s, &["share", "create", "media", "--volume", "volume1"]);
     assert_eq!(r.code, 0, "{}", r.env);
     let r = nas(&s, &["share", "delete", "media"]);

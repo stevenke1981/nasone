@@ -1577,7 +1577,6 @@ fn mock_v1_profile_warns_with_the_migrate_hint_and_creates_nothing() {
 /// `MockBackend::info().supported` does not list `audit.verify` yet (Codex
 /// owns it), so the invoker answers E_UNSUPPORTED before the capability runs.
 #[test]
-#[ignore = "needs C2-01: mock must list audit.verify as supported"]
 fn mock_v1_audit_verify_is_state_version_older() {
     let tmp = TempDir::new();
     let backend = MockBackend::new(tmp.path(), "default").unwrap();
@@ -1596,11 +1595,10 @@ fn mock_v1_audit_verify_is_state_version_older() {
 /// The v2 mock lands with C2-01 (state v2, keys) and C2-02 (anchor and
 /// commit path). These run the same checks end to end once it does.
 #[test]
-#[ignore = "needs C2-01"]
 fn mock_v2_fresh_profile_is_all_ok() {
     let tmp = TempDir::new();
     let backend = MockBackend::new(tmp.path(), "default").unwrap();
-    backend.init("home-4bay").unwrap(); // v2 after C2-01: chain_start + key
+    backend.init_v2("home-4bay").unwrap(); // chain_start + key
     let r = run_all(&backend, tmp.path(), None, None);
     for id in [
         "state.file",
@@ -1615,12 +1613,42 @@ fn mock_v2_fresh_profile_is_all_ok() {
     assert_eq!(find(&r, "token.key").evidence["generation_match"], true);
 }
 
+/// The single-line chain of a fresh v2 profile: a modified chain_start
+/// fails `audit.chain`; a lost key fails `token.key` with the rotate
+/// recovery while the chain stays ok.
 #[test]
-#[ignore = "needs C2-01"]
+fn mock_v2_tampered_chain_start_and_lost_key() {
+    let tmp = TempDir::new();
+    let backend = MockBackend::new(tmp.path(), "default").unwrap();
+    backend.init_v2("home-4bay").unwrap();
+    let dir = profile_dir(tmp.path(), "default");
+    let audit_path = dir.join("audit.jsonl");
+    let good = fs::read(&audit_path).unwrap();
+    assert_eq!(
+        status(&run_all(&backend, tmp.path(), None, None), "audit.chain"),
+        CheckStatus::Ok
+    );
+    let mut bad = good.clone();
+    let q = bad.iter().position(|b| *b == b'"').unwrap();
+    bad[q + 1] ^= 1;
+    fs::write(&audit_path, &bad).unwrap();
+    let r = run_all(&backend, tmp.path(), None, None);
+    assert_eq!(status(&r, "audit.chain"), CheckStatus::Fail);
+    fs::write(&audit_path, &good).unwrap();
+    fs::remove_file(dir.join("token.key")).unwrap();
+    let r = run_all(&backend, tmp.path(), None, None);
+    let c = find(&r, "token.key");
+    assert_eq!(c.status, CheckStatus::Fail);
+    assert_eq!(c.evidence["reason"], "key_missing");
+    assert_eq!(status(&r, "audit.chain"), CheckStatus::Ok);
+}
+
+#[test]
+#[ignore = "needs C2-02: MockBackend::write on a v2 profile answers E_STATE_VERSION newer; commits need the v2 commit path (write_v2) to build a multi-line chain"]
 fn mock_v2_tampered_audit_and_lost_key() {
     let tmp = TempDir::new();
     let backend = MockBackend::new(tmp.path(), "default").unwrap();
-    backend.init("home-4bay").unwrap();
+    backend.init_v2("home-4bay").unwrap();
     commit_share(&backend, "a");
     commit_share(&backend, "b");
     commit_share(&backend, "c");
