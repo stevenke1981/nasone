@@ -469,6 +469,81 @@ pub mod reason {
 
     /// Warning reason (`W_REFUSAL_NOT_RECORDED`): the audit tail is pending.
     pub const AUDIT_TAIL_PENDING: &str = "audit_tail_pending";
+
+    // ---- ADR-003 §8 (batch 3: jobs and mock storage) ----
+
+    /// `E_CONFLICT`: a resource the operation checks is claimed by a
+    /// `running` job (ADR-003 §6.5); `details.job_id` is the smallest
+    /// claiming job id. Takes precedence over `pool_in_use`/`volume_in_use`.
+    pub const RESOURCE_BUSY: &str = "resource_busy";
+    /// `E_PRECONDITION`: `job.settle` on a `running` job that is not due yet
+    /// (`details.eta_secs`).
+    pub const JOB_RUNNING: &str = "job_running";
+    /// `E_PRECONDITION`: `job.cancel` on a finished job, or a `running` job
+    /// that is already due; use `job.settle`.
+    pub const JOB_FINISHED: &str = "job_finished";
+    /// `E_PRECONDITION`: the pool still has volumes (no cascade, ADR-003 K23).
+    pub const POOL_IN_USE: &str = "pool_in_use";
+    /// `E_PRECONDITION`: the volume still has shares (no cascade, K23).
+    pub const VOLUME_IN_USE: &str = "volume_in_use";
+    /// `E_PRECONDITION`: the volume is `crashed` (`share.create`, M3-2).
+    pub const VOLUME_UNAVAILABLE: &str = "volume_unavailable";
+    /// `E_PRECONDITION`: `storage.pool.repair` on a pool that is not
+    /// `degraded`.
+    pub const POOL_NOT_DEGRADED: &str = "pool_not_degraded";
+    /// `E_PRECONDITION`: the pool is `failed` (`storage.volume.create`).
+    pub const POOL_FAILED: &str = "pool_failed";
+    /// `E_PRECONDITION`: a pool member or replacement disk is not `unused`.
+    pub const DISK_NOT_UNUSED: &str = "disk_not_unused";
+    /// `E_PRECONDITION`: a pool member or replacement disk has
+    /// `health = failing`.
+    pub const DISK_UNHEALTHY: &str = "disk_unhealthy";
+    /// `E_PRECONDITION`: `storage.smart.test` on a disk whose `status` is
+    /// `failed`.
+    pub const DISK_FAILED: &str = "disk_failed";
+    /// `E_PRECONDITION`: the replacement disk is smaller than the smallest
+    /// current member.
+    pub const DISK_TOO_SMALL: &str = "disk_too_small";
+    /// `E_PRECONDITION`: the number of disks does not fit the RAID level.
+    pub const RAID_DISK_COUNT: &str = "raid_disk_count";
+    /// `E_PRECONDITION`: the pool has no room for the requested volume size.
+    pub const INSUFFICIENT_CAPACITY: &str = "insufficient_capacity";
+    /// `E_PRECONDITION`: `nas migrate` v2→v3 found a `volumes` list it has no
+    /// layout for.
+    pub const UNKNOWN_VOLUME_LAYOUT: &str = "unknown_volume_layout";
+    /// `E_PERMISSION_DENIED`: `job.cancel` where the policy does not also
+    /// allow the job's origin capability, or that capability is no longer
+    /// registered (ADR-003 K25). Not a K14 refusal: no refusal line.
+    pub const JOB_ORIGIN_NOT_PERMITTED: &str = "job_origin_not_permitted";
+}
+
+/// The batch-3 `details.reason` strings each code may carry (ADR-003 §8
+/// table). Kept apart from [`reasons_for`], whose plan-token table decides
+/// which refusals are audited (ADR-002 K14): none of these is a refusal
+/// reason. Codes outside the table return an empty slice.
+pub const fn storage_reasons_for(code: ErrorCode) -> &'static [&'static str] {
+    use reason::*;
+    match code {
+        ErrorCode::Conflict => &[RESOURCE_BUSY],
+        ErrorCode::Precondition => &[
+            JOB_RUNNING,
+            JOB_FINISHED,
+            POOL_IN_USE,
+            VOLUME_IN_USE,
+            VOLUME_UNAVAILABLE,
+            POOL_NOT_DEGRADED,
+            POOL_FAILED,
+            DISK_NOT_UNUSED,
+            DISK_UNHEALTHY,
+            DISK_FAILED,
+            DISK_TOO_SMALL,
+            RAID_DISK_COUNT,
+            INSUFFICIENT_CAPACITY,
+            UNKNOWN_VOLUME_LAYOUT,
+        ],
+        ErrorCode::PermissionDenied => &[JOB_ORIGIN_NOT_PERMITTED],
+        _ => &[],
+    }
 }
 
 /// The stable plan-token reasons each code may carry (ADR-002 §4.2 table).
@@ -615,6 +690,48 @@ mod tests {
         assert_eq!(e.reason(), Some("replayed"));
         assert_eq!(e.details, json!({"reason": "replayed"}));
         assert_eq!(NasError::internal("x").reason(), None);
+    }
+
+    #[test]
+    fn storage_reasons_match_adr_003_table() {
+        let flat: Vec<(&str, &str)> = ErrorCode::ALL
+            .iter()
+            .flat_map(|c| {
+                storage_reasons_for(*c)
+                    .iter()
+                    .map(move |r| (c.as_str(), *r))
+            })
+            .collect();
+        assert_eq!(
+            flat,
+            vec![
+                ("E_CONFLICT", "resource_busy"),
+                ("E_PERMISSION_DENIED", "job_origin_not_permitted"),
+                ("E_PRECONDITION", "job_running"),
+                ("E_PRECONDITION", "job_finished"),
+                ("E_PRECONDITION", "pool_in_use"),
+                ("E_PRECONDITION", "volume_in_use"),
+                ("E_PRECONDITION", "volume_unavailable"),
+                ("E_PRECONDITION", "pool_not_degraded"),
+                ("E_PRECONDITION", "pool_failed"),
+                ("E_PRECONDITION", "disk_not_unused"),
+                ("E_PRECONDITION", "disk_unhealthy"),
+                ("E_PRECONDITION", "disk_failed"),
+                ("E_PRECONDITION", "disk_too_small"),
+                ("E_PRECONDITION", "raid_disk_count"),
+                ("E_PRECONDITION", "insufficient_capacity"),
+                ("E_PRECONDITION", "unknown_volume_layout"),
+            ]
+        );
+        // Batch 3 adds no plan-token (refusal) reason and reuses no string.
+        for code in ErrorCode::ALL {
+            for r in storage_reasons_for(*code) {
+                assert!(
+                    ErrorCode::ALL.iter().all(|c| !reasons_for(*c).contains(r)),
+                    "{r} must not be a plan-token reason"
+                );
+            }
+        }
     }
 
     #[test]
