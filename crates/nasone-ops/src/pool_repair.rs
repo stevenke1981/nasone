@@ -13,9 +13,10 @@ use nasone_core::invoke::{Ctx, JobDraft, ensure_unclaimed};
 use nasone_core::registry::{CapabilitySpec, Example, JOB_TAG, Risk, Stability, WriteCapability};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, json};
 
 use crate::job_commands::JobOutput;
+use crate::storage_commands::disk_basis;
 
 pub(crate) const CAPABILITY: &str = "storage.pool.repair";
 
@@ -357,29 +358,14 @@ impl<'a> RepairStart<'a> {
                 "wiped": [self.replacement.id],
                 "duration_secs": duration_secs,
                 "outcomes": [
-                    "If the repair succeeds, the replacement joins the pool in the original RAID slot.",
-                    "If the repair fails, the failed disk returns to its original RAID slot and the replacement becomes unused.",
-                    "If cancelled, the repair restores the failed disk to its original RAID slot and the replacement becomes unused."
+                    "On success, the replacement stays in the original RAID slot. The pool is healthy if no failed members remain, or degraded if some remain.",
+                    "On failure, the pool returns to degraded. The failed disk returns to its original slot and the replacement becomes unused. The replacement data stays permanently erased.",
+                    "On cancellation, the pool returns to degraded. The failed disk returns to its original slot and the replacement becomes unused. The replacement data stays permanently erased."
                 ],
                 "capacity_unchanged": true,
             }),
         })
     }
-}
-
-fn disk_basis(disk: &Disk) -> Value {
-    let last_test = disk.last_test.map_or_else(|| json!({}), |test| json!(test));
-    json!({
-        "uid": disk.uid,
-        "id": disk.id,
-        "slot": disk.slot,
-        "model": disk.model,
-        "serial": disk.serial,
-        "size_bytes": disk.size_bytes,
-        "status": disk.status,
-        "health": disk.health,
-        "last_test": last_test,
-    })
 }
 
 fn disk_by_uid(view: &dyn View, uid: Uid) -> Result<&Disk, NasError> {

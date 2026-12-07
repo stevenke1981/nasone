@@ -241,7 +241,17 @@ fn approval_facts_cover_the_basis_and_keep_raid_and_uid_order() {
     );
     assert_eq!(values(facts, "semantics.wiped"), ["disk6"]);
     assert_eq!(values(facts, "semantics.duration_secs"), ["5"]);
-    assert_eq!(values(facts, "semantics.outcomes").len(), 3);
+    let outcomes = values(facts, "semantics.outcomes");
+    assert_eq!(outcomes.len(), 3);
+    assert!(outcomes[0].contains("healthy") && outcomes[0].contains("degraded"));
+    for outcome in &outcomes[1..] {
+        assert!(
+            outcome.contains("degraded")
+                && outcome.contains("unused")
+                && outcome.contains("permanently erased"),
+            "{outcome}"
+        );
+    }
     assert_eq!(values(facts, "semantics.capacity_unchanged"), ["true"]);
     assert_eq!(
         facts.last().unwrap(),

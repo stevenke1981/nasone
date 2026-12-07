@@ -13,10 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-// C3-06 is exercised in a private registry until the M3-2 integration.
-#[cfg(test)]
-#[path = "pool_repair.rs"]
-mod pool_repair;
+use crate::pool_repair;
 
 pub(crate) fn register(registry: &mut Registry) -> Result<(), RegistryError> {
     registry.register_write(StartSmartTest)?;
@@ -249,7 +246,6 @@ impl Transition {
         }
         let job_ref = ResourceRef::new("job", id.to_string());
         let (effect, mut affected, job_effect) = match job.capability.as_str() {
-            #[cfg(test)]
             pool_repair::CAPABILITY => {
                 let repair = pool_repair::RunningRepair::read(view, job)?;
                 let (effect, affected) = repair.plan_effect(matches!(self, Self::Cancel));
@@ -311,7 +307,6 @@ impl Transition {
         let job = transition_job(txn, id)?;
         let at = EffectiveTime::read(cx.clock, txn)?.now_eff;
         let (phase, error) = match job.capability.as_str() {
-            #[cfg(test)]
             pool_repair::CAPABILITY => {
                 let repair = pool_repair::RunningRepair::read(txn, job)?;
                 let (phase, error) = self.outcome(txn, id)?;
