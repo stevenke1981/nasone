@@ -188,6 +188,30 @@ fn h7_changing_only_deny_is_policy_changed_when_the_capability_is_still_allowed(
 // H8: concurrency
 // ---------------------------------------------------------------------------
 
+/// How many times a caller retries a child that answered the retryable
+/// `E_BUSY` (the ~1 s lock wait ran out on a loaded machine).
+const BUSY_ATTEMPTS: usize = 6;
+
+/// Waits for `first`; while it is the retryable `E_BUSY` (exit 9, nothing
+/// changed) runs `again`, at most `BUSY_ATTEMPTS` times in total. Any other
+/// outcome is final and returned for the caller's assertions, so a retry can
+/// only replace a "did nothing" answer, never a wrong result.
+fn settle_busy(first: std::process::Child, again: impl Fn() -> acc::Run) -> acc::Run {
+    let mut run = acc::nas_wait(first);
+    for _ in 1..BUSY_ATTEMPTS {
+        if !run.is_busy() {
+            return run;
+        }
+        run = again();
+    }
+    assert!(
+        !run.is_busy(),
+        "still E_BUSY after {BUSY_ATTEMPTS} attempts: {}",
+        run.env
+    );
+    run
+}
+
 #[test]
 fn h8_two_processes_redeeming_one_approved_token_exactly_one_wins() {
     let root = Root::v2("h8a", &["media", "keep"]);
@@ -201,7 +225,13 @@ fn h8_two_processes_redeeming_one_approved_token_exactly_one_wins() {
         redeem_spawn(&root.state(), "media", &tok),
     ];
     lock.release_after_children_queue(&mut children, std::time::Duration::from_millis(400));
-    let mut runs: Vec<acc::Run> = children.into_iter().map(acc::nas_wait).collect();
+    // A child that timed out on the lock did nothing; run it again. The
+    // audit and nonce checks below prove no attempt left a trace beyond the
+    // one commit and the one `replayed` refusal.
+    let mut runs: Vec<acc::Run> = children
+        .into_iter()
+        .map(|c| settle_busy(c, || redeem(&root.state(), "media", &tok)))
+        .collect();
     runs.sort_by_key(|r| r.code);
     assert_eq!(runs[0].code, 0, "{}", runs[0].env);
     runs[1].assert_refused("E_PLAN_INVALID", "replayed");
@@ -232,8 +262,21 @@ fn h8_approve_and_execute_started_together_leave_no_middle_state() {
     let mut watch = vec![redeemer];
     lock.release_after_children_queue(&mut watch, std::time::Duration::from_millis(400));
     let redeemer = watch.pop().expect("redeemer");
-    let a = approved_of(approver.wait_with_output().expect("approver"));
-    let r = acc::nas_wait(redeemer);
+    let mut a = approved_of(approver.wait_with_output().expect("approver"));
+    let mut r = acc::nas_wait(redeemer);
+    for _ in 1..BUSY_ATTEMPTS {
+        let a_busy = a.code == 9 && a.env["error"]["code"] == json!("E_BUSY");
+        if !a_busy && !r.is_busy() {
+            break;
+        }
+        if a_busy {
+            a = approve(&root.state(), &tok);
+        }
+        if r.is_busy() {
+            r = redeem(&root.state(), "media", &tok);
+        }
+    }
+    assert!(!r.is_busy(), "redeemer still E_BUSY: {}", r.env);
     assert_eq!(a.code, 0, "approver: {} {}", a.stdout, a.stderr);
 
     if r.code == 0 {

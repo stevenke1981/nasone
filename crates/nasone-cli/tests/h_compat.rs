@@ -253,15 +253,12 @@ fn h24_the_mcp_entry_answers_like_the_goldens_too() {
     let mut check = |name: &str, tool: &str, args: Value| {
         let env = acc::envelope(&p.call_tool(tool, args));
         let (_, text) = golden(name);
-        let mut want = reduce(&text, Path::new("<unused>"), false);
-        let mut got = reduce(&env.to_string(), &s, true);
+        let want = reduce(&text, Path::new("<unused>"), false);
+        let got = reduce(&env.to_string(), &s, true);
         // The CLI prints the exit code and MCP uses isError; the envelope
-        // itself is compared. `meta` is the same on both entries.
-        for v in [&mut want, &mut got] {
-            if let Some(m) = v["meta"].as_object_mut() {
-                m.remove("request_id");
-            }
-        }
+        // itself is compared. `reduce` drops only the outermost `request_id`
+        // and `meta.duration_ms` (section 9); the whole of `meta` otherwise
+        // stays in the comparison.
         assert_eq!(got, want, "{name} over MCP");
     };
     check("system_info", "nas_system_info", json!({}));

@@ -208,6 +208,12 @@ impl Run {
     pub fn err_code(&self) -> &str {
         self.env["error"]["code"].as_str().unwrap_or("")
     }
+
+    /// The retryable lock-wait refusal: exit 9, `E_BUSY`, `ok: false`. Such a
+    /// process changed nothing and a caller may simply run it again.
+    pub fn is_busy(&self) -> bool {
+        self.code == 9 && self.err_code() == "E_BUSY" && self.env["ok"] == json!(false)
+    }
 }
 
 fn command(state: &Path, args: &[&str]) -> Command {

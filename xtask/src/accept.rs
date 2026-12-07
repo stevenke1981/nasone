@@ -123,14 +123,49 @@ const SUITES: &[(&str, &str, &[&str])] = &[
 /// The first-batch commit whose `nas` is H17's v1 writer.
 const BATCH1_COMMIT: &str = "c653f3e";
 
-/// Builds the batch-1 `nas` from `BATCH1_COMMIT` in a cache outside the
-/// repository (`<temp>/nasone-accept-b1`). Returns the cache directory (the
-/// caller deletes it) and the executable.
-fn build_batch1(root: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let cache = std::env::temp_dir().join("nasone-accept-b1");
-    let _ = std::fs::remove_dir_all(&cache);
+/// A per-run scratch directory, created exclusively and removed on drop
+/// (success, failure, early return or panic). Only the path this run created
+/// is ever deleted.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn create() -> Result<ScratchDir, String> {
+        let base = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for attempt in 0..32u32 {
+            let dir = base.join(format!(
+                "nasone-accept-b1-{}-{nanos:x}-{attempt}",
+                std::process::id()
+            ));
+            // `create_dir` fails when the path exists, so we never adopt (or
+            // later delete) a directory that belongs to someone else.
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(ScratchDir(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+            }
+        }
+        Err("cannot create a unique accept scratch directory".into())
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Builds the batch-1 `nas` from `BATCH1_COMMIT` in this run's own scratch
+/// directory under the system temp dir. Returns the guard (dropping it
+/// deletes the directory) and the executable.
+fn build_batch1(root: &Path) -> Result<(ScratchDir, PathBuf), String> {
+    let guard = ScratchDir::create()?;
+    let cache = guard.0.clone();
     let src = cache.join("src");
-    std::fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {e}", cache.display()))?;
+    std::fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {e}", src.display()))?;
     let tar = cache.join("src.tar");
     let ok = |s: std::io::Result<std::process::ExitStatus>| s.map(|s| s.success()).unwrap_or(false);
     if !ok(Command::new("git")
@@ -165,7 +200,7 @@ fn build_batch1(root: &Path) -> Result<(PathBuf, PathBuf), String> {
         .join("debug")
         .join(format!("nas{}", std::env::consts::EXE_SUFFIX));
     if exe.is_file() {
-        Ok((cache, exe))
+        Ok((guard, exe))
     } else {
         Err(format!("no batch-1 binary at {}", exe.display()))
     }
@@ -179,9 +214,9 @@ pub fn run(root: &Path, opts: &Options) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let code = run_with(root, opts, &b1.1);
-    let _ = std::fs::remove_dir_all(&b1.0);
-    code
+    // `b1.0` is dropped (and its directory removed) when `run` returns or
+    // unwinds.
+    run_with(root, opts, &b1.1)
 }
 
 fn run_with(root: &Path, opts: &Options, b1: &Path) -> ExitCode {

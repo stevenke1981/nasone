@@ -63,6 +63,31 @@ fn start(root: &Root, caps: Value) -> McpProc {
 
 const CALL: u64 = 100;
 
+/// Every `elicitation/create` request among ALL frames the process printed.
+/// `McpProc::recv` records each raw stdout line in `seen` no matter who read
+/// it (the reply wait, `wait_request`, a quiet-window poll or the final
+/// drain), so a prompt cannot slip by before or after the reply.
+fn prompts_seen(p: &McpProc) -> Vec<Value> {
+    p.seen
+        .iter()
+        .map(|raw| serde_json::from_slice::<Value>(raw).expect("frame is JSON"))
+        .filter(|v| v["method"] == json!("elicitation/create"))
+        .collect()
+}
+
+/// Closes the process cleanly (reading every remaining frame) and requires
+/// that it asked exactly `expected` times over its whole life.
+fn finish_expecting_prompts(mut p: McpProc, expected: usize) {
+    let status = p.close_and_wait_exit();
+    assert!(status.success(), "nas-mcp exit status {status:?}");
+    let prompts = prompts_seen(&p);
+    assert_eq!(
+        prompts.len(),
+        expected,
+        "elicitation/create frames over the whole session: {prompts:?}"
+    );
+}
+
 fn call_start(p: &mut McpProc, id: u64, args: Value) {
     p.send_raw(
         &json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
@@ -152,7 +177,9 @@ fn h21_accept_runs_the_delete_with_an_elicitation_approval() {
         p.recv(Duration::from_millis(300)).is_none(),
         "no second prompt"
     );
-    acc::mcp_finish(p);
+    // Exactly the one prompt that was answered; none during the replay
+    // reply, before it, or after it.
+    finish_expecting_prompts(p, 1);
 }
 
 #[test]
@@ -189,7 +216,7 @@ fn h21_decline_and_cancel_approve_nothing_and_are_not_resent() {
             "no ledger record"
         );
         assert!(p.recv(Duration::from_millis(300)).is_none(), "not re-sent");
-        acc::mcp_finish(p);
+        finish_expecting_prompts(p, 1);
     }
 }
 
@@ -218,5 +245,7 @@ fn h21_a_client_that_did_not_declare_elicitation_is_never_asked() {
         &tok,
     );
     assert!(root.share_names().contains(&"media".to_owned()));
-    acc::mcp_finish(p);
+    // No elicitation/create frame at all: not before the reply (consumed
+    // while waiting for it), not after.
+    finish_expecting_prompts(p, 0);
 }
