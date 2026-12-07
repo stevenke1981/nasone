@@ -166,6 +166,10 @@ impl View for Snap<'_> {
             },
         )
     }
+    fn legacy_audit(&self) -> Result<Option<nasone_core::backend::LegacyAuditRecord>, NasError> {
+        // Profiles of this backend are created as v2, never migrated.
+        Ok(None)
+    }
     fn audit_bytes(&self) -> Result<Vec<u8>, NasError> {
         Ok(self.audit.to_vec())
     }

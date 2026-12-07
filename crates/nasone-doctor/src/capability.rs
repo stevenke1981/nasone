@@ -150,11 +150,7 @@ impl ProbeCapability for AuditVerify {
 
     fn run(&self, cx: &Ctx<'_>, _input: AuditVerifyInput) -> Result<AuditVerifyReport, NasError> {
         let dcx = DoctorCtx::new(cx.backend, &self.env.state_dir, &cx.profile.name);
-        let taken = with_snapshot(&dcx, |v| ChainData {
-            revision: v.revision(),
-            head: v.audit_head().cloned(),
-            audit: v.audit_bytes(),
-        });
+        let taken = with_snapshot(&dcx, ChainData::of);
         let data = match taken {
             Taken::Data(d) => d,
             other => return Err(unavailable(&dcx, other)),
@@ -162,8 +158,15 @@ impl ProbeCapability for AuditVerify {
         // Anything unreadable is an error: never a report that looks complete.
         let head = data.head?;
         let bytes = data.audit?;
+        let legacy = data.legacy?;
         let file = dcx.profile_dir().join(AUDIT_FILE).display().to_string();
-        Ok(verify_bytes(data.revision, file, &head, &bytes))
+        Ok(verify_bytes(
+            data.revision,
+            file,
+            &head,
+            &bytes,
+            legacy.as_ref(),
+        ))
     }
 }
 
