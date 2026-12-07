@@ -841,7 +841,7 @@ fn limits_constant_is_the_adr_block_byte_for_byte() {
         let limits = o.json()["data"]["limits"].as_str().unwrap().to_owned();
         assert_eq!(limits.trim_end(), block, "{topic:?}");
     }
-    for skill in ["nasone-basics", "nasone-shares"] {
+    for skill in ["nasone-basics", "nasone-shares", "nasone-users-permissions"] {
         let path = format!(
             "{}/../../skills/{skill}/SKILL.md",
             env!("CARGO_MANIFEST_DIR")
