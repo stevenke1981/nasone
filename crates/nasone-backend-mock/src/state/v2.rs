@@ -2,7 +2,9 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use nasone_core::audit::{self, Anchor};
-use nasone_core::backend::{ApprovalRecord, AuditHead, ConsumedNonce};
+use nasone_core::backend::{
+    ApprovalRecord, AuditHead, ConsumedNonce, LegacyAuditRecord, RevisionRange,
+};
 use nasone_core::canon::{MAX_SAFE_INTEGER, sha256_hex};
 use nasone_core::domain::{AclEntry, Group, Name, Principal, Revision, Share, ShareV2, Uid, User};
 use nasone_core::error::NasError;
@@ -39,7 +41,7 @@ pub(crate) struct StateV2 {
     pub(crate) key_generation: u64,
     pub(crate) time_floor: u64,
     pub(crate) audit_head: AuditHead,
-    pub(crate) legacy_audit: Option<LegacyAudit>,
+    pub(crate) legacy_audit: Option<LegacyAuditRecord>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -47,23 +49,6 @@ pub(crate) struct StateV2 {
 pub(crate) struct ShareAcl {
     pub(crate) share_uid: Uid,
     pub(crate) entries: Vec<AclEntry>,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct LegacyAudit {
-    pub(crate) bytes: u64,
-    pub(crate) hash: String,
-    pub(crate) lines: u64,
-    pub(crate) missing_lf: bool,
-    pub(crate) missing_revisions: Vec<RevisionRange>,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RevisionRange {
-    pub(crate) from: Revision,
-    pub(crate) to: Revision,
 }
 
 impl StateV2 {
@@ -116,7 +101,7 @@ impl StateV2 {
                 description,
             });
         }
-        state.legacy_audit = Some(LegacyAudit::scan(legacy_bytes, revision));
+        state.legacy_audit = Some(scan_legacy_audit(legacy_bytes, revision));
         Ok(state)
     }
 
@@ -329,7 +314,7 @@ impl StateV2 {
                 .as_ref()
                 // A later reanchor can follow truncation that removed part
                 // of the legacy bytes. Keep the migration evidence intact.
-                .is_none_or(|legacy| legacy.valid(self.revision))
+                .is_none_or(|legacy| valid_legacy_audit(legacy, self.revision))
     }
 }
 
@@ -355,60 +340,58 @@ fn lowercase_hex(value: &str, len: usize) -> bool {
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
-impl LegacyAudit {
-    fn scan(bytes: &[u8], revision: Revision) -> Self {
-        let mut present = BTreeSet::new();
-        let mut lines = 0;
-        for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-            lines += 1;
-            if let Some(value) = serde_json::from_slice::<Value>(line).ok()
-                && let Some(rev) = value.get("revision").and_then(Value::as_u64)
-                && (1..=revision).contains(&rev)
-            {
-                present.insert(rev);
-            }
+fn scan_legacy_audit(bytes: &[u8], revision: Revision) -> LegacyAuditRecord {
+    let mut present = BTreeSet::new();
+    let mut lines = 0;
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        lines += 1;
+        if let Some(value) = serde_json::from_slice::<Value>(line).ok()
+            && let Some(rev) = value.get("revision").and_then(Value::as_u64)
+            && (1..=revision).contains(&rev)
+        {
+            present.insert(rev);
         }
-        let mut missing_revisions = Vec::new();
-        let mut next = 1;
-        // Emit ranges between observed revisions. A large gap takes one entry
-        // and never causes a loop over all missing revision numbers.
-        for observed in present {
-            if next < observed {
-                missing_revisions.push(RevisionRange {
-                    from: next,
-                    to: observed - 1,
-                });
-            }
-            next = observed + 1;
-        }
-        if next <= revision {
+    }
+    let mut missing_revisions = Vec::new();
+    let mut next = 1;
+    // Emit ranges between observed revisions. A large gap takes one entry
+    // and never causes a loop over all missing revision numbers.
+    for observed in present {
+        if next < observed {
             missing_revisions.push(RevisionRange {
                 from: next,
-                to: revision,
+                to: observed - 1,
             });
         }
-        Self {
-            bytes: bytes.len() as u64,
-            hash: sha256_hex(bytes),
-            lines,
-            missing_lf: !bytes.is_empty() && !bytes.ends_with(b"\n"),
-            missing_revisions,
-        }
+        next = observed + 1;
     }
+    if next <= revision {
+        missing_revisions.push(RevisionRange {
+            from: next,
+            to: revision,
+        });
+    }
+    LegacyAuditRecord {
+        bytes: bytes.len() as u64,
+        hash: sha256_hex(bytes),
+        lines,
+        missing_lf: !bytes.is_empty() && !bytes.ends_with(b"\n"),
+        missing_revisions,
+    }
+}
 
-    fn valid(&self, revision: Revision) -> bool {
-        let valid_size = if self.bytes == 0 {
-            self.lines == 0 && !self.missing_lf && self.hash == sha256_hex(&[])
-        } else {
-            (1..=self.bytes).contains(&self.lines)
-        };
-        let mut previous = 0;
-        valid_size
-            && lowercase_hex(&self.hash, 64)
-            && self.missing_revisions.iter().all(|gap| {
-                let valid = gap.from > previous && gap.from <= gap.to && gap.to <= revision;
-                previous = gap.to;
-                valid
-            })
-    }
+fn valid_legacy_audit(legacy: &LegacyAuditRecord, revision: Revision) -> bool {
+    let valid_size = if legacy.bytes == 0 {
+        legacy.lines == 0 && !legacy.missing_lf && legacy.hash == sha256_hex(&[])
+    } else {
+        (1..=legacy.bytes).contains(&legacy.lines)
+    };
+    let mut previous = 0;
+    valid_size
+        && lowercase_hex(&legacy.hash, 64)
+        && legacy.missing_revisions.iter().all(|gap| {
+            let valid = gap.from > previous && gap.from <= gap.to && gap.to <= revision;
+            previous = gap.to;
+            valid
+        })
 }

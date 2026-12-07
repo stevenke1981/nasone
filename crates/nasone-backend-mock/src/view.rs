@@ -4,7 +4,9 @@ use std::ops::Deref;
 use std::path::Path;
 
 use nasone_core::audit::{self, Anchor, Tail, TailStatus};
-use nasone_core::backend::{ApprovalRecord, AuditHead, AuditTailStatus, ConsumedNonce, View};
+use nasone_core::backend::{
+    ApprovalRecord, AuditHead, AuditTailStatus, ConsumedNonce, LegacyAuditRecord, View,
+};
 use nasone_core::domain::{AclEntry, Group, Principal, Revision, Share, ShareV2, Uid, User};
 use nasone_core::error::NasError;
 use nasone_core::invoke::AUDIT_FILE;
@@ -165,6 +167,10 @@ impl<S: Deref<Target = StateV2>> View for V2View<'_, S> {
             None => files::read_audit_bytes(&locked.path.join(AUDIT_FILE))?,
         };
         bytes.ok_or_else(|| NasError::not_found("The profile audit file is missing."))
+    }
+
+    fn legacy_audit(&self) -> Result<Option<LegacyAuditRecord>, NasError> {
+        Ok(self.state.legacy_audit.clone())
     }
 
     fn time_floor(&self) -> Result<u64, NasError> {
