@@ -158,8 +158,8 @@ impl WriteCapability for SettleJob {
         tags: &[],
     };
 
-    fn plan(&self, cx: &Ctx<'_>, view: &dyn View, input: &JobInput) -> Result<Plan, NasError> {
-        Transition::Settle.plan(cx, view, input.id)
+    fn plan(&self, _: &Ctx<'_>, view: &dyn View, input: &JobInput) -> Result<Plan, NasError> {
+        Transition::Settle.plan(view, input.id)
     }
 
     fn apply(
@@ -201,8 +201,8 @@ impl WriteCapability for CancelJob {
         tags: &[],
     };
 
-    fn plan(&self, cx: &Ctx<'_>, view: &dyn View, input: &JobInput) -> Result<Plan, NasError> {
-        Transition::Cancel.plan(cx, view, input.id)
+    fn plan(&self, _: &Ctx<'_>, view: &dyn View, input: &JobInput) -> Result<Plan, NasError> {
+        Transition::Cancel.plan(view, input.id)
     }
 
     fn apply(
@@ -221,106 +221,68 @@ enum Transition {
     Cancel,
 }
 
-enum JobAction<'a> {
-    Unchanged(&'a Job),
-    Finish { job: &'a Job, at: u64 },
-}
-
 impl Transition {
-    // The invoker checks the cancel origin's policy under this lock before
-    // reaching either callback, including the unchanged shortcut.
-    fn check<'a>(
-        self,
-        cx: &Ctx<'_>,
-        view: &'a dyn View,
-        id: Uid,
-    ) -> Result<JobAction<'a>, NasError> {
-        let job = view.job(id)?.ok_or_else(|| {
-            NasError::not_found(format!("Job {id} does not exist.")).with_detail("job_id", id)
-        })?;
-        match (self, job.phase) {
-            (_, JobPhase::Cancelled) | (Self::Settle, JobPhase::Succeeded | JobPhase::Failed) => {
-                return Ok(JobAction::Unchanged(job));
-            }
-            (Self::Cancel, JobPhase::Succeeded | JobPhase::Failed) => return Err(job_finished(id)),
-            (_, JobPhase::Running) => {}
-        }
-        let time = EffectiveTime::read(cx.clock, view)?;
-        let eta_secs = time.eta_secs(job.started_at, job.duration_secs)?;
-        match (self, eta_secs == 0) {
-            (Self::Settle, false) => Err(NasError::precondition(format!(
-                "Job {id} is still running ({eta_secs}s until due)."
-            ))
-            .with_reason(reason::JOB_RUNNING)
-            .with_detail("job_id", id)
-            .with_detail("eta_secs", eta_secs)),
-            (Self::Cancel, true) => Err(job_finished(id)),
-            _ => Ok(JobAction::Finish {
-                job,
-                at: time.now_eff,
-            }),
-        }
-    }
-
-    fn plan(self, cx: &Ctx<'_>, view: &dyn View, id: Uid) -> Result<Plan, NasError> {
-        let action = self.check(cx, view, id)?;
+    fn plan(self, view: &dyn View, id: Uid) -> Result<Plan, NasError> {
+        let job = transition_job(view, id)?;
         let capability = match self {
             Self::Settle => SettleJob::SPEC.id,
             Self::Cancel => CancelJob::SPEC.id,
         };
-        let (job, steps, affected) = match action {
-            JobAction::Unchanged(job) => (job, Vec::new(), Vec::new()),
-            JobAction::Finish { job, .. } => {
-                let (disk, _) = smart_job_details(view, job)?;
-                let job_ref = ResourceRef::new("job", id.to_string());
-                let disk_ref = ResourceRef::new("disk", &disk.id);
-                let (test_effect, job_action, job_effect) = match self {
-                    Self::Settle => (
-                        "Record the SMART result as passed or failed. On failure, set disk health to failing.",
-                        "settle",
-                        "Record the Job as succeeded or failed according to the result and release the disk claim.",
-                    ),
-                    Self::Cancel => (
-                        "Record the SMART result as aborted.",
-                        "cancel",
-                        "Record the Job as cancelled and release the disk claim.",
-                    ),
-                };
-                let steps = vec![
-                    PlanStep {
-                        action: "record_test".into(),
-                        target: disk_ref.clone(),
-                        description: test_effect.into(),
-                    },
-                    PlanStep {
-                        action: job_action.into(),
-                        target: job_ref.clone(),
-                        description: job_effect.into(),
-                    },
-                ];
-                (job, steps, vec![disk_ref, job_ref])
-            }
+        let fingerprint = fingerprint(
+            capability,
+            &json!({"id": id.to_string(), "phase": job.phase}),
+        )?;
+        // The invoker also calls plan for dry-runs of admissible terminal Jobs.
+        if job.phase.is_terminal() {
+            return Ok(Plan {
+                steps: Vec::new(),
+                affected: Vec::new(),
+                data_loss: DataLoss::None,
+                reversible: true,
+                fingerprint,
+            });
+        }
+        let (disk, _) = smart_job_details(view, job)?;
+        let job_ref = ResourceRef::new("job", id.to_string());
+        let disk_ref = ResourceRef::new("disk", &disk.id);
+        let (test_effect, job_action, job_effect) = match self {
+            Self::Settle => (
+                "Record the SMART result as passed or failed. On failure, set disk health to failing.",
+                "settle",
+                "Record the Job as succeeded or failed according to the result and release the disk claim.",
+            ),
+            Self::Cancel => (
+                "Record the SMART result as aborted.",
+                "cancel",
+                "Record the Job as cancelled and release the disk claim.",
+            ),
         };
         Ok(Plan {
-            reversible: steps.is_empty(),
-            steps,
-            affected,
+            steps: vec![
+                PlanStep {
+                    action: "record_test".into(),
+                    target: disk_ref.clone(),
+                    description: test_effect.into(),
+                },
+                PlanStep {
+                    action: job_action.into(),
+                    target: job_ref.clone(),
+                    description: job_effect.into(),
+                },
+            ],
+            affected: vec![disk_ref, job_ref],
             data_loss: DataLoss::None,
-            fingerprint: fingerprint(
-                capability,
-                &json!({"id": id.to_string(), "phase": job.phase}),
-            )?,
+            reversible: false,
+            fingerprint,
         })
     }
 
     fn apply(self, cx: &Ctx<'_>, txn: &mut dyn Txn, id: Uid) -> Result<JobOutput, NasError> {
-        let (mut disk, kind, at) = match self.check(cx, txn, id)? {
-            JobAction::Unchanged(job) => return Ok(JobOutput { job: job.clone() }),
-            JobAction::Finish { job, at } => {
-                let (disk, kind) = smart_job_details(txn, job)?;
-                (disk.clone(), kind, at)
-            }
-        };
+        // The invoker admits only an authorized first terminal transition.
+        let job = transition_job(txn, id)?;
+        let (disk, kind) = smart_job_details(txn, job)?;
+        let mut disk = disk.clone();
+        let at = EffectiveTime::read(cx.clock, txn)?.now_eff;
         let (phase, result, error) = match self {
             Self::Settle => match txn.job_settlement(id)? {
                 JobSettlement::Succeeded => (JobPhase::Succeeded, SmartTestResult::Passed, None),
@@ -340,6 +302,13 @@ impl Transition {
         let job = txn.finish_job(id, phase, at, error)?;
         Ok(JobOutput { job })
     }
+}
+
+fn transition_job(view: &dyn View, id: Uid) -> Result<&Job, NasError> {
+    view.job(id)?.ok_or_else(|| {
+        NasError::internal(format!("Job {id} vanished from the locked snapshot."))
+            .with_detail("job_id", id)
+    })
 }
 
 fn smart_job_details<'a>(
@@ -369,13 +338,6 @@ fn smart_job_details<'a>(
         )));
     }
     Ok((disk, input.kind))
-}
-
-fn job_finished(id: Uid) -> NasError {
-    NasError::precondition(format!("Job {id} is due or has already finished."))
-        .with_reason(reason::JOB_FINISHED)
-        .with_detail("job_id", id)
-        .with_hint(format!("run `nas job settle {id}`"))
 }
 
 fn fingerprint(capability: &str, target: &Value) -> Result<String, NasError> {

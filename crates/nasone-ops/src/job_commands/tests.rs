@@ -8,8 +8,9 @@ use nasone_core::backend::{
     V3WriteOutcome, WriteAttempt, WriteError, WriteOutcome,
 };
 use nasone_core::domain::{Revision, Share, SmartAttributes};
+use nasone_core::envelope::Envelope;
 use nasone_core::invoke::{
-    Actor, ActorKind, Clock, FixedClock, InvokeRequest, Invoker, LocalInvoker, SampledClock, Via,
+    Actor, ActorKind, Clock, FixedClock, InvokeRequest, Invoker, LocalInvoker, Via,
 };
 use nasone_core::policy::{Profile, ResolvedProfile};
 
@@ -345,26 +346,25 @@ fn start_checks_existence_then_claims_then_failed_status_in_plan_and_apply() {
 fn settle_only_consumes_a_result_on_apply_at_inclusive_deadline() {
     let mut txn = TestTxn::default();
     let job = started(&mut txn);
-    let profile = Profile::builtin_default();
-    let before = FixedClock::from_unix_ms((START + 4) * 1000 + 999);
-    let cx = context(&before, &profile);
-    let err = SettleJob
-        .plan(&cx, &txn, &JobInput { id: job.id })
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::Precondition);
-    assert_eq!(err.reason(), Some(reason::JOB_RUNNING));
-    assert_eq!(err.details["eta_secs"], 1);
-    assert_eq!(
-        SettleJob
-            .apply(&cx, &mut txn, JobInput { id: job.id })
-            .unwrap_err(),
-        err
+    let backend = test_backend(txn);
+    let invoker = local_invoker(
+        &backend,
+        Arc::new(FixedClock::from_unix_ms((START + 4) * 1000 + 999)),
+        Profile::builtin_default(),
     );
-    assert_eq!(txn.settlement_calls, 0);
+    for dry_run in [false, true] {
+        let error = invoke_job(&invoker, "job.settle", job.id, dry_run)
+            .error
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::Precondition);
+        assert_eq!(error.reason(), Some(reason::JOB_RUNNING));
+        assert_eq!(error.details["eta_secs"], 1);
+    }
 
-    let deadline = FixedClock::from_unix_ms((START + 5) * 1000);
-    let cx = context(&deadline, &profile);
-    let preview = SettleJob.plan(&cx, &txn, &JobInput { id: job.id }).unwrap();
+    let invoker = invoker.with_clock(Arc::new(FixedClock::from_unix_ms((START + 5) * 1000)));
+    let response = invoke_job(&invoker, "job.settle", job.id, true);
+    assert!(response.ok, "{:?}", response.error);
+    let preview = response.plan.unwrap();
     assert_eq!(preview.data_loss, DataLoss::None);
     assert!(!preview.reversible);
     assert_eq!(
@@ -376,21 +376,26 @@ fn settle_only_consumes_a_result_on_apply_at_inclusive_deadline() {
     );
     assert!(preview.steps[0].description.contains("passed or failed"));
     assert!(preview.steps[1].description.contains("succeeded or failed"));
-    assert_eq!(txn.disks[0], disk(DISK_UID));
-    assert_eq!(txn.jobs.as_slice(), std::slice::from_ref(&job));
-    assert_eq!(txn.settlement_calls, 0);
+    {
+        let state = backend.state.lock().unwrap();
+        assert_eq!(state.disks[0], disk(DISK_UID));
+        assert_eq!(state.jobs.as_slice(), std::slice::from_ref(&job));
+        assert_eq!(state.settlement_calls, 0);
+        assert_eq!(state.revision, REVISION);
+    }
+    assert!(backend.audit.lock().unwrap().is_empty());
 
-    let settled = SettleJob
-        .apply(&cx, &mut txn, JobInput { id: job.id })
-        .unwrap()
-        .job;
-    assert_eq!(txn.settlement_calls, 1);
+    let settled = returned_job(invoke_job(&invoker, "job.settle", job.id, false));
+    let state = backend.state.lock().unwrap();
+    assert_eq!(state.settlement_calls, 1);
+    assert_eq!(state.job_updates, 2);
+    assert_eq!(state.disk_updates, 1);
     assert_eq!(settled.phase, JobPhase::Succeeded);
     assert_eq!(settled.finished_at, Some(START + 5));
     assert_eq!(settled.progress_pct, Some(100));
     assert!(settled.error.is_none());
     assert_eq!(
-        txn.disks[0],
+        state.disks[0],
         Disk {
             last_test: Some(SmartTest {
                 kind: SmartTestKind::Long,
@@ -400,7 +405,7 @@ fn settle_only_consumes_a_result_on_apply_at_inclusive_deadline() {
             ..disk(DISK_UID)
         }
     );
-    assert!(txn.claiming_job(&[DISK_UID]).unwrap().is_none());
+    assert!(state.claiming_job(&[DISK_UID]).unwrap().is_none());
 }
 
 #[test]
@@ -412,26 +417,31 @@ fn settle_failure_persists_error_and_only_changes_health_and_last_test() {
         ..TestTxn::default()
     };
     let job = started(&mut txn);
-    let profile = Profile::builtin_default();
-    let regressed_clock = FixedClock::from_unix_ms((START - 1) * 1000);
-    let cx = context(&regressed_clock, &profile);
-    let cancelled = CancelJob
-        .apply(&cx, &mut txn, JobInput { id: job.id })
-        .unwrap_err();
+    let backend = test_backend(txn);
+    let invoker = local_invoker(
+        &backend,
+        Arc::new(FixedClock::from_unix_ms((START - 1) * 1000)),
+        Profile::builtin_default(),
+    );
+    let cancelled = invoke_job(&invoker, "job.cancel", job.id, false)
+        .error
+        .unwrap();
     assert_eq!(cancelled.reason(), Some(reason::JOB_FINISHED));
-    assert_eq!(txn.settlement_calls, 0);
-    assert_eq!(txn.disk_updates, 0);
+    {
+        let state = backend.state.lock().unwrap();
+        assert_eq!(state.settlement_calls, 0);
+        assert_eq!(state.disk_updates, 0);
+    }
 
-    let failed = SettleJob
-        .apply(&cx, &mut txn, JobInput { id: job.id })
-        .unwrap()
-        .job;
+    let failed = returned_job(invoke_job(&invoker, "job.settle", job.id, false));
+    let state = backend.state.lock().unwrap();
+    assert_eq!(state.settlement_calls, 1);
     assert_eq!(failed.phase, JobPhase::Failed);
     assert_eq!(failed.finished_at, Some(START));
     assert_eq!(failed.progress_pct, Some(99));
     assert_eq!(failed.error, Some(failure));
     assert_eq!(
-        txn.disks[0],
+        state.disks[0],
         Disk {
             health: DiskHealth::Failing,
             last_test: Some(SmartTest {
@@ -448,31 +458,36 @@ fn settle_failure_persists_error_and_only_changes_health_and_last_test() {
 fn cancel_uses_its_own_sample_and_aborts_without_obtaining_a_settlement() {
     let mut txn = TestTxn::default();
     let job = started(&mut txn);
-    let profile = Profile::builtin_default();
-    let deadline = FixedClock::from_unix_ms((START + 5) * 1000);
-    let cx = context(&deadline, &profile);
-    let err = CancelJob
-        .plan(&cx, &txn, &JobInput { id: job.id })
-        .unwrap_err();
+    let backend = test_backend(txn);
+    let invoker = local_invoker(
+        &backend,
+        Arc::new(FixedClock::from_unix_ms((START + 5) * 1000)),
+        Profile::builtin_default(),
+    );
+    let err = invoke_job(&invoker, "job.cancel", job.id, true)
+        .error
+        .unwrap();
     assert_eq!(err.reason(), Some(reason::JOB_FINISHED));
-    assert_eq!(err.hint.as_deref(), Some("run `nas job settle 17`"));
+    assert!(err.hint.unwrap().contains("nas job settle 17"));
 
-    let rolled_back = FixedClock::from_unix_ms((START + 2) * 1000);
-    let clock = SampledClock::sample(&rolled_back);
-    let cx = context(&clock, &profile);
-    let preview = CancelJob.plan(&cx, &txn, &JobInput { id: job.id }).unwrap();
-    assert!(preview.steps[0].description.contains("aborted"));
-    let cancelled = CancelJob
-        .apply(&cx, &mut txn, JobInput { id: job.id })
-        .unwrap()
-        .job;
+    let invoker = invoker.with_clock(Arc::new(FixedClock::from_unix_ms((START + 2) * 1000)));
+    let preview = invoke_job(&invoker, "job.cancel", job.id, true);
+    assert!(
+        preview.plan.unwrap().steps[0]
+            .description
+            .contains("aborted")
+    );
+    let cancelled = returned_job(invoke_job(&invoker, "job.cancel", job.id, false));
+    let state = backend.state.lock().unwrap();
     assert_eq!(cancelled.phase, JobPhase::Cancelled);
     assert_eq!(cancelled.finished_at, Some(START + 2));
     assert_eq!(cancelled.progress_pct, Some(40));
     assert!(cancelled.error.is_none());
-    assert_eq!(txn.settlement_calls, 0);
+    assert_eq!(state.settlement_calls, 0);
+    assert_eq!(state.job_updates, 2);
+    assert_eq!(state.disk_updates, 1);
     assert_eq!(
-        txn.disks[0],
+        state.disks[0],
         Disk {
             last_test: Some(SmartTest {
                 kind: SmartTestKind::Long,
@@ -486,9 +501,7 @@ fn cancel_uses_its_own_sample_and_aborts_without_obtaining_a_settlement() {
 
 #[test]
 fn terminal_shortcuts_return_existing_records_without_touching_the_disk() {
-    let profile = Profile::builtin_default();
-    let clock = FixedClock::from_unix_ms((START + 10) * 1000);
-    let cx = context(&clock, &profile);
+    let clock = Arc::new(FixedClock::from_unix_ms((START + 10) * 1000));
     for phase in [JobPhase::Succeeded, JobPhase::Failed, JobPhase::Cancelled] {
         let mut txn = TestTxn::default();
         let mut job = started(&mut txn);
@@ -502,52 +515,117 @@ fn terminal_shortcuts_return_existing_records_without_touching_the_disk() {
         });
         txn.jobs[0] = job.clone();
         txn.disks.clear();
-        let empty = SettleJob.plan(&cx, &txn, &JobInput { id: job.id }).unwrap();
+        let backend = test_backend(txn);
+        let invoker = local_invoker(&backend, clock.clone(), Profile::builtin_default());
+        let empty = invoke_job(&invoker, "job.settle", job.id, true)
+            .plan
+            .unwrap();
         assert!(empty.steps.is_empty());
         assert!(empty.affected.is_empty());
         assert_eq!(
-            SettleJob
-                .apply(&cx, &mut txn, JobInput { id: job.id })
-                .unwrap()
-                .job,
+            returned_job(invoke_job(&invoker, "job.settle", job.id, false)),
             job
         );
-        let plan = CancelJob.plan(&cx, &txn, &JobInput { id: job.id });
-        let output = CancelJob.apply(&cx, &mut txn, JobInput { id: job.id });
+        let plan = invoke_job(&invoker, "job.cancel", job.id, true);
+        let output = invoke_job(&invoker, "job.cancel", job.id, false);
         if phase == JobPhase::Cancelled {
-            assert!(plan.unwrap().steps.is_empty());
-            assert_eq!(output.unwrap().job, job);
+            assert!(plan.plan.unwrap().steps.is_empty());
+            assert_eq!(returned_job(output), job);
+
+            let mut restricted = Profile::builtin_default();
+            restricted.deny.push("storage.smart.test".into());
+            let unauthorized = local_invoker(&backend, clock.clone(), restricted);
+            for dry_run in [false, true] {
+                let error = invoke_job(&unauthorized, "job.cancel", job.id, dry_run)
+                    .error
+                    .unwrap();
+                assert_eq!(error.code, ErrorCode::PermissionDenied);
+                assert_eq!(error.reason(), Some(reason::JOB_ORIGIN_NOT_PERMITTED));
+            }
         } else {
-            let error = plan.unwrap_err();
-            assert_eq!(output.unwrap_err(), error);
+            let error = plan.error.unwrap();
+            assert_eq!(output.error.unwrap(), error);
             assert_eq!(error.reason(), Some(reason::JOB_FINISHED));
         }
-        assert_eq!(txn.job_updates, 1);
-        assert_eq!(txn.disk_updates, 0);
-        assert_eq!(txn.settlement_calls, 0);
+        let state = backend.state.lock().unwrap();
+        assert_eq!(state.job_updates, 1);
+        assert_eq!(state.disk_updates, 0);
+        assert_eq!(state.settlement_calls, 0);
+        assert_eq!(state.revision, REVISION);
+        assert!(backend.audit.lock().unwrap().is_empty());
     }
 }
 
 #[test]
 fn both_transitions_report_missing_jobs_before_changing_the_transaction() {
-    let profile = Profile::builtin_default();
-    let clock = FixedClock::from_unix_ms(START * 1000);
-    let cx = context(&clock, &profile);
-    let mut txn = TestTxn::default();
-    for command in [Transition::Settle, Transition::Cancel] {
-        let missing = command.plan(&cx, &txn, JOB_ID).unwrap_err();
-        assert_eq!(missing.code, ErrorCode::NotFound);
-        assert_eq!(missing.details["job_id"], JOB_ID);
-        assert_eq!(command.apply(&cx, &mut txn, JOB_ID).unwrap_err(), missing);
+    let backend = test_backend(TestTxn::default());
+    let invoker = local_invoker(
+        &backend,
+        Arc::new(FixedClock::from_unix_ms(START * 1000)),
+        Profile::builtin_default(),
+    );
+    for capability in ["job.settle", "job.cancel"] {
+        for dry_run in [false, true] {
+            let missing = invoke_job(&invoker, capability, JOB_ID, dry_run)
+                .error
+                .unwrap();
+            assert_eq!(missing.code, ErrorCode::NotFound);
+            assert_eq!(missing.details["id"], JOB_ID);
+        }
     }
-    assert_eq!(txn.job_updates, 0);
-    assert_eq!(txn.disk_updates, 0);
-    assert_eq!(txn.settlement_calls, 0);
+    let state = backend.state.lock().unwrap();
+    assert_eq!(state.job_updates, 0);
+    assert_eq!(state.disk_updates, 0);
+    assert_eq!(state.settlement_calls, 0);
+    assert_eq!(state.revision, REVISION);
+    assert!(backend.audit.lock().unwrap().is_empty());
 }
 
 struct InvokerBackend {
     state: Mutex<TestTxn>,
     audit: Mutex<Vec<serde_json::Map<String, Value>>>,
+}
+
+fn test_backend(txn: TestTxn) -> Arc<InvokerBackend> {
+    Arc::new(InvokerBackend {
+        state: Mutex::new(txn),
+        audit: Mutex::new(Vec::new()),
+    })
+}
+
+fn local_invoker(
+    backend: &Arc<InvokerBackend>,
+    clock: Arc<dyn Clock>,
+    profile: Profile,
+) -> LocalInvoker {
+    let mut registry = Registry::new();
+    register(&mut registry).unwrap();
+    LocalInvoker::new(
+        Arc::new(registry),
+        backend.clone(),
+        ResolvedProfile {
+            profile,
+            config_error: None,
+        },
+    )
+    .with_clock(clock)
+    .with_os_user("authenticated-user")
+}
+
+fn invoke_job(invoker: &LocalInvoker, capability: &str, id: Uid, dry_run: bool) -> Envelope {
+    invoker.invoke(
+        InvokeRequest::new(
+            capability,
+            json!({"id": id}),
+            Actor::new(ActorKind::Agent, "display-client", Via::Mcp),
+        )
+        .with_dry_run(dry_run.then_some(true)),
+    )
+}
+
+fn returned_job(response: Envelope) -> Job {
+    assert!(response.ok, "{:?}", response.error);
+    serde_json::from_value(response.data.unwrap()["job"].take()).unwrap()
 }
 
 impl Backend for InvokerBackend {
@@ -618,29 +696,15 @@ fn invoker_uses_authenticated_start_and_one_sample_per_lock() {
         }
     }
 
-    let mut registry = Registry::new();
-    register(&mut registry).unwrap();
-    let backend = Arc::new(InvokerBackend {
-        state: Mutex::new(TestTxn {
-            duration: 0,
-            ..TestTxn::default()
-        }),
-        audit: Mutex::new(Vec::new()),
+    let backend = test_backend(TestTxn {
+        duration: 0,
+        ..TestTxn::default()
     });
     let clock = Arc::new(CountingClock {
         backend: backend.clone(),
         locked_samples: AtomicUsize::new(0),
     });
-    let invoker = LocalInvoker::new(
-        Arc::new(registry),
-        backend.clone(),
-        ResolvedProfile {
-            profile: Profile::builtin_default(),
-            config_error: None,
-        },
-    )
-    .with_clock(clock.clone())
-    .with_os_user("authenticated-user");
+    let invoker = local_invoker(&backend, clock.clone(), Profile::builtin_default());
     let actor = Actor::new(ActorKind::Agent, "display-client", Via::Mcp);
 
     let start = invoker.invoke(InvokeRequest::new(
