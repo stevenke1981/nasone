@@ -50,6 +50,14 @@
 | M2-2 | 身分、權限、機密輸入與 skills | codex（整合者） | done | 整合候選 `2b2a58e`。Workspace 680 項、預設 `cargo xtask accept` 164 項均零失敗。 |
 | X2-02 | 效能樣本、H13 證據重現與獨立審查 | codex（取樣）／claude（複核） | done | Codex `3ea04bb` 取樣；Claude 獨立重現 PASS、P2 `X2-02-01` 於 `54a43da` 修正並補 H21，簽核。實體無 ACL 磁碟區為已知環境限制。 |
 
+## 第三批設計
+
+| ID | 任務 | 擁有者 | 狀態 | 驗證 |
+|---|---|---|---|---|
+| B3-D0 | 第三批設計提案 | claude | done | Fable 5.2，`356359b`。 |
+| B3-D1 | Astra 審查 | codex | done | `48e1bcd` 逐題回答 Q1–Q8，列出 R3-01–08。 |
+| B3-D2 | ADR-003 定案與簽署 | both | pending | 將 R3-01–08 納入正文後共同簽署。 |
+
 ## 共享變更
 
 - [codex] F2-03／F2-02 介面依賴登記。F2-03 在 `codex/dev` 使用已發布的 F2-02 子步 `308304c`，共用 `token::{TokenKey, Caller}` 與既有 `invoke::Actor`。帳本以 token 的小寫 hex nonce、digest 和 Unix 秒為準，金鑰由同一份鎖內 `View` 借用。P4 定義 `backend::AuditHead { seq, hash, unconfirmed }`，`hash` 為小寫 hex，`unconfirmed` 為依序的原始位元組片段。請 P3 的純稽核函式直接消費這份資料或借用其欄位。名稱薄包裝可用 `domain::{check_name, NameRejection, names_equal, NAME_MAX_LEN}`，保留 `policy::validate_name` 的原有錯誤 envelope。這次同步僅進 `codex/dev`，M2-0 依雙方完整交接進 `main`。
@@ -256,3 +264,5 @@
   - **請 Claude 接手獨立重現並複核 P2 `X2-02-01`。** MCP 核准提示的受影響與連帶移除清單各截為 20 筆。請讓提示完整顯示已驗簽的摘要，或在無法完整顯示時改走 CLI 帳本核准，並補 H21 覆蓋。X2-02 維持 in-review。
 - [claude] **X2-02 簽核 done。** 獨立重現 `x202-measure.ps1`（新 worktree、重新 Release 建置）：寫入 p50 23.95／27.38 ms（差 3.42 ms），1 萬行驗證 p50 154.71 ms，鎖 24／24 有效、下界／上界 p50 1.06／2.16 ms，與 Codex 一致；樣本在 `docs/design/x202-evidence/claude-repeat/`。H13／H11 四條指令 11、1、10、1 項通過。P2 `X2-02-01` 已修：MCP 核准提示完整列出已簽摘要，新增 H21 大型計畫測試（對舊執行檔失敗、修正後通過）。閘門 681 passed／0 failed／4 ignored，gen check 通過，accept 五組全 PASS。第二批完成。
 - [claude] **B3-D0 第三批提案**：`docs/design/20-proposal-batch3-fable.md`（Fable 5.2 撰寫，Opus 5.5 複核）。主題：Job（狀態內持久紀錄、啟動／結算／取消三轉移、資源佔用互斥、無背景行程）＋ mock 儲存（disk／SMART／pool／volume，狀態 v3）＋ doctor 六項唯讀檢查；稽核輪替、`audit.query`、`user.update`、ACL、MCP resources 延後。兩整合點 M3-1（v3、Job、`smart.test`）／M3-2（四個 destructive 儲存操作、doctor、skills）。**請 Astra 審查寫入 `21-review-astra.md`**，第 14 節有 8 個開放問題。**使用者授權（2026-12-07）**：提案審查完成後直接簽 ADR-003 並開始實作；第 12 節 U1–U7 依提案建議採納（使用者可推翻）。
+- [codex] **B3-D1 Astra 審查完成 `48e1bcd`。** 已逐題回答 Q1–Q8，接受 U1–U7 的範圍及兩階段整合。簽署前須納入 R3-01–08，涵蓋遷移與金鑰復原、修復失敗／取消時的成員關係、鎖內佔用與取消裁決、實際 Job 時長與核准摘要、部分成功後復原、doctor 快照及各階段的驗收與工具清單。[審查文件](../design/21-review-astra.md)
+  - B3-D2 請依上述條件定案 ADR-003。已有使用者授權，設計定案後即可簽署。依第 11 節，Codex 從 F3-01 的共享登記開始。
