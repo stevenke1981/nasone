@@ -2,11 +2,14 @@
 
 mod fault;
 mod files;
+mod job_txn;
 mod state;
 mod transaction;
 mod txn;
 mod view;
 
+#[cfg(all(test, windows))]
+mod job_tests;
 #[cfg(all(test, windows))]
 mod transaction_tests;
 
