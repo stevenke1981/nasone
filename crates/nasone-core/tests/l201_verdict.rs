@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nasone_core::audit::TailStatus;
 use nasone_core::backend::Txn;
-use nasone_core::backend::{ApprovalRecord, View};
+use nasone_core::backend::{ApprovalRecord, ConsumedNonce, View};
 use nasone_core::canon;
 use nasone_core::domain::{AclAccess, AclEntry, Name, Principal, ShareInput, ShareV2};
 use nasone_core::envelope::{DataLoss, Envelope, Plan, PlanStep, ResourceRef};
@@ -1449,6 +1449,123 @@ fn write_level_commits_are_sealed_and_need_no_token() {
     );
     assert_eq!(code(&env), Some(ErrorCode::AlreadyExists));
     assert!(refusals(&h).is_empty());
+}
+
+fn nonce(n: &str, exp: u64) -> ConsumedNonce {
+    ConsumedNonce {
+        nonce: n.into(),
+        exp,
+    }
+}
+
+fn ledger(n: &str, exp: u64) -> ApprovalRecord {
+    ApprovalRecord {
+        token_digest: "00".repeat(32),
+        nonce: n.into(),
+        kg: 1,
+        approved_by: "alice".into(),
+        approved_at: exp.saturating_sub(600),
+        exp,
+    }
+}
+
+/// Seeds one expired and one live nonce and approval at `T0`.
+fn seed_records(h: &H) {
+    h.backend.edit(|s| {
+        s.time_floor = T0 - 1000;
+        s.consumed_nonces = vec![nonce("aa", T0 - 10), nonce("bb", T0 + 500)];
+        s.approvals = vec![ledger("cc", T0), ledger("dd", T0 + 500)];
+    });
+}
+
+fn create(h: &H, name: &str) -> Envelope {
+    run(
+        &h.inv,
+        InvokeRequest::new(
+            "share.create",
+            json!({"name": name, "volume": "volume1"}),
+            cli(),
+        ),
+    )
+}
+
+#[test]
+fn write_level_commit_advances_time_floor_and_purges_expired_records() {
+    let h = h();
+    seed_records(&h);
+    let env = create(&h, "new");
+    assert!(env.ok, "{env:?}");
+    let st = h.backend.state();
+    assert_eq!(st.revision, 1);
+    assert_eq!(st.time_floor, T0);
+    let nonces: Vec<_> = st
+        .consumed_nonces
+        .iter()
+        .map(|n| n.nonce.as_str())
+        .collect();
+    assert_eq!(nonces, ["bb"]);
+    let approvals: Vec<_> = st.approvals.iter().map(|a| a.nonce.as_str()).collect();
+    assert_eq!(approvals, ["dd"]);
+    assert_eq!(h.backend.tail(), TailStatus::Valid);
+}
+
+#[test]
+fn write_level_unchanged_and_failed_writes_leave_every_byte() {
+    let h = h();
+    seed_records(&h);
+    let before = h.backend.files();
+    // no-op: the description already holds
+    let env = run(
+        &h.inv,
+        InvokeRequest::new(
+            "share.update",
+            json!({"name": "media", "description": null}),
+            cli(),
+        ),
+    );
+    assert!(env.ok, "{env:?}");
+    assert_eq!(h.backend.files(), before, "unchanged");
+    // domain failure while planning
+    let env = create(&h, "media");
+    assert_eq!(code(&env), Some(ErrorCode::AlreadyExists));
+    assert_eq!(h.backend.files(), before, "plan failure");
+    // failure at the state replacement (before the commit point)
+    h.backend.faults(|f| f.state_persist = true);
+    let env = create(&h, "new");
+    assert!(!env.ok, "{env:?}");
+    assert_eq!(h.backend.files(), before, "persist failure");
+    assert_eq!(h.backend.state().time_floor, T0 - 1000);
+    assert_eq!(h.backend.state().consumed_nonces.len(), 2);
+}
+
+#[test]
+fn write_level_clock_regression_keeps_the_time_floor() {
+    let h = h();
+    h.backend.edit(|s| {
+        s.time_floor = T0 + 1000;
+        s.consumed_nonces = vec![nonce("aa", T0 + 900), nonce("bb", T0 + 1500)];
+    });
+    // the clock is behind the floor: effective time is the floor
+    let env = create(&h, "new");
+    assert!(env.ok, "{env:?}");
+    let st = h.backend.state();
+    assert_eq!(st.time_floor, T0 + 1000);
+    let nonces: Vec<_> = st
+        .consumed_nonces
+        .iter()
+        .map(|n| n.nonce.as_str())
+        .collect();
+    assert_eq!(nonces, ["bb"], "expired at the floor, not at the clock");
+    // the clock moves forward: the floor follows
+    h.clock.set(T0 + 2000);
+    assert!(create(&h, "newer").ok);
+    let st = h.backend.state();
+    assert_eq!(st.time_floor, T0 + 2000);
+    assert!(st.consumed_nonces.is_empty());
+    // and back again: the floor does not regress
+    h.clock.set(T0);
+    assert!(create(&h, "newest").ok);
+    assert_eq!(h.backend.state().time_floor, T0 + 2000);
 }
 
 #[test]
