@@ -1,8 +1,8 @@
 use nasone_core::audit::{AuditJob, JobEvent};
 use nasone_core::backend::{ApprovalRecord, ConsumedNonce, JobSettlement, Txn, View, require_v3};
 use nasone_core::domain::{
-    AclAccess, AclEntry, Disk, Group, Job, JobPhase, Name, Principal, Share, ShareInput, ShareV2,
-    Uid, User, names_equal,
+    AclAccess, AclEntry, Disk, Group, Job, JobPhase, Name, Pool, Principal, Share, ShareInput,
+    ShareV2, Uid, User, Volume, names_equal,
 };
 use nasone_core::error::{ErrorCode, NasError, reason};
 
@@ -291,6 +291,89 @@ impl<L: StorageLayout> Txn for ChainedView<'_, &mut ChainedState<L>> {
             ));
         }
         *current = disk;
+        Ok(())
+    }
+
+    fn create_pool(&mut self, pool: Pool) -> Result<(), NasError> {
+        if self.pool(pool.name.as_str())?.is_some() {
+            return Err(already_exists("Pool", &pool.name));
+        }
+        if !self.allocated_uids.contains(&pool.uid) {
+            return Err(NasError::precondition(
+                "A new pool requires a UID allocated in this transaction.",
+            ));
+        }
+        self.storage_v3_mut()?.pools.push(pool);
+        Ok(())
+    }
+
+    fn update_pool(&mut self, pool: Pool) -> Result<(), NasError> {
+        let current = self
+            .storage_v3_mut()?
+            .pools
+            .iter_mut()
+            .find(|current| current.uid == pool.uid)
+            .ok_or_else(|| missing("Pool", pool.uid))?;
+        if current.name.as_str() != pool.name.as_str()
+            || current.raid != pool.raid
+            || current.size_bytes != pool.size_bytes
+        {
+            return Err(NasError::precondition(
+                "A pool's name, RAID level and capacity are fixed.",
+            ));
+        }
+        *current = pool;
+        Ok(())
+    }
+
+    fn delete_pool(&mut self, uid: Uid) -> Result<(), NasError> {
+        let storage = self.storage_v3_mut()?;
+        let position = storage
+            .pools
+            .iter()
+            .position(|pool| pool.uid == uid)
+            .ok_or_else(|| missing("Pool", uid))?;
+        if storage.volumes.iter().any(|volume| volume.pool == uid) {
+            return Err(NasError::precondition("The pool still contains volumes.")
+                .with_reason(reason::POOL_IN_USE));
+        }
+        storage.pools.remove(position);
+        Ok(())
+    }
+
+    fn create_volume(&mut self, volume: Volume) -> Result<(), NasError> {
+        if self.volume(volume.name.as_str())?.is_some() {
+            return Err(already_exists("Volume", &volume.name));
+        }
+        if !self.allocated_uids.contains(&volume.uid) {
+            return Err(NasError::precondition(
+                "A new volume requires a UID allocated in this transaction.",
+            ));
+        }
+        if self.pool_by_uid(volume.pool)?.is_none() {
+            return Err(missing("Pool", volume.pool));
+        }
+        self.storage_v3_mut()?.volumes.push(volume);
+        Ok(())
+    }
+
+    fn delete_volume(&mut self, uid: Uid) -> Result<(), NasError> {
+        let (position, volume) = self
+            .volumes()?
+            .iter()
+            .enumerate()
+            .find(|(_, volume)| volume.uid == uid)
+            .ok_or_else(|| missing("Volume", uid))?;
+        if self
+            .state
+            .shares
+            .iter()
+            .any(|share| names_equal(&share.volume, volume.name.as_str()))
+        {
+            return Err(NasError::precondition("The volume still contains shares.")
+                .with_reason(reason::VOLUME_IN_USE));
+        }
+        self.storage_v3_mut()?.volumes.remove(position);
         Ok(())
     }
 
