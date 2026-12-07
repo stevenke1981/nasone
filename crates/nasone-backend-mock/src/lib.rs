@@ -306,7 +306,7 @@ impl Backend for MockBackend {
     }
 
     fn append_refusal(&self, refusal: &Refusal) -> RefusalOutcome {
-        self.record_refusal(ChainedSchema::V2, refusal)
+        self.append_refusal_v3(refusal)
     }
 
     fn repair_audit(&self) -> Result<AuditRepair, WriteError> {
