@@ -43,7 +43,9 @@ pub mod stdio;
 use std::sync::Arc;
 
 use nasone_core::envelope::Envelope;
-use nasone_core::invoke::{Actor, ActorKind, Approval, InvokeRequest, Invoker, Via};
+use nasone_core::invoke::{
+    Actor, ActorKind, Approval, ApprovalVerdict, InvokeRequest, Invoker, Via,
+};
 use nasone_core::registry::{CapabilityKind, RegisteredCapability, Registry, Risk};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, InitializeResult,
@@ -219,11 +221,11 @@ impl NasMcpServer {
 
         let elicit = match (&self.elicitation, peer) {
             (Some(el), Some(peer)) if !cap.has_secret_input() && cap.is_high_risk() => {
-                redeemed_token(&req.input).map(|t| (Arc::clone(el), peer, t))
+                redeemed_token(&req.input).map(|_| (Arc::clone(el), peer))
             }
             _ => None,
         };
-        let Some((el, peer, token)) = elicit else {
+        let Some((el, peer)) = elicit else {
             let envelope = self.invoke(req).await.map_err(internal)?;
             return Ok(self.result(&envelope));
         };
@@ -234,21 +236,18 @@ impl NasMcpServer {
             return Ok(self.result(&envelope));
         }
         let started = std::time::Instant::now();
-        let preview = {
-            let el = Arc::clone(&el);
-            let registry = Arc::clone(&self.registry);
-            let id = cap.id();
-            let mut input = req.input.clone();
-            tokio::task::spawn_blocking(move || {
-                let cap = registry.get(id)?;
-                nasone_core::registry::strip_transport_fields(&mut input).ok()?;
-                el.preview(cap, &token, &input)
-            })
-            .await
-            .map_err(internal)?
+        // ADR-002 §4.4 steps 0–7 under the shared lock (core code shared
+        // with the exclusive-lock path). Only "approval missing" is shown to
+        // a human; any other verdict goes to the invoker unprompted, which
+        // answers with the same reason and audits the refusal.
+        let verdict = {
+            let invoker = Arc::clone(&self.invoker);
+            let req = req.clone();
+            tokio::task::spawn_blocking(move || invoker.approval_verdict(&req))
+                .await
+                .map_err(internal)?
         };
-        let Some(preview) = preview else {
-            // Not something to show a human: the invoker reports it.
+        let Ok(ApprovalVerdict::Missing(preview)) = verdict else {
             let envelope = self.invoke(req).await.map_err(internal)?;
             return Ok(self.result(&envelope));
         };

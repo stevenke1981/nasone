@@ -11,17 +11,21 @@
 //!    invoker unchanged (ledger approval only); an `approval_pending` result
 //!    then carries `details.elicitation` = `no_capability` /
 //!    `protocol_forbids_requests`.
-//! 2. **Preview** ([`ElicitationApproval::preview`]): under the shared state
-//!    lock, the token's MAC is verified with the profile key and its binding
-//!    (capability, input, caller, profile), expiry, nonce and ledger are
-//!    checked. Only a token the invoker would currently stop at step 7
-//!    (`approval_pending`) is shown to a human; anything else (bad token,
-//!    expired, replayed, already approved in the ledger, v1 state, …) goes to
-//!    the invoker unchanged, which reports it. The summary shown is the
-//!    verified one; nothing is read from an unverified payload.
+//! 2. **Read-only verdict** ([`Invoker::approval_verdict`]): the core
+//!    runs ADR-002 §4.4 steps 0–7 under the shared state lock with the same
+//!    code as the exclusive-lock path: tail, profile and policy re-read
+//!    inside the lock, effective time read inside the lock, key, signature
+//!    and binding (policy hash recomputed), expiry, replay, re-plan and
+//!    fingerprint, then the approval. Only
+//!    [`ApprovalVerdict::Missing`] (everything holds, no approval yet) is
+//!    shown to a human, with the verified summary. Anything else (policy
+//!    changed, target changed, expired while queued for the lock, replayed,
+//!    broken tail, already approved in the ledger, …) sends no prompt: the
+//!    call goes to the invoker unchanged, which answers with that verdict and
+//!    audits the refusal as usual.
 //! 3. **Elicitation** ([`Elicitor`]): one `elicitation/create` (form mode,
 //!    empty schema) carrying the summary, with a timeout of the token's
-//!    remaining lifetime capped at [`MAX_WAIT`]. The lock is not held.
+//!    remaining lifetime at the verdict capped at [`MAX_WAIT`]. The lock is not held.
 //! 4. **Accept** → the request goes to the invoker with
 //!    [`Approval::elicitation`]`(client name)`; the whole ADR-002 §4.4
 //!    verdict runs again inside the exclusive lock, so a policy change,
@@ -42,12 +46,16 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nasone_core::backend::{Backend, Refusal, RefusalContext, RefusalOutcome, View};
+use nasone_core::backend::{Backend, Refusal, RefusalContext, RefusalOutcome};
 use nasone_core::envelope::{Envelope, Meta, Warning, warning};
 use nasone_core::error::{ErrorCode, NasError, reason};
-use nasone_core::invoke::{Actor, Clock, SystemClock, Via, format_rfc3339_ms, os_user_from_env};
+use nasone_core::invoke::{
+    Actor, Clock, PendingApproval, SystemClock, Via, format_rfc3339_ms, os_user_from_env,
+};
+#[cfg(doc)]
+use nasone_core::invoke::{ApprovalVerdict, Invoker};
 use nasone_core::registry::{RegisteredCapability, strip_transport_fields};
-use nasone_core::token::{self, Binding, Caller, TokenSummary};
+use nasone_core::token::Caller;
 use rmcp::RoleServer;
 use rmcp::model::{ElicitRequestParams, ElicitationAction, ElicitationSchema, ProtocolVersion};
 use rmcp::service::{ElicitationMode, Peer, ServiceError};
@@ -113,8 +121,8 @@ pub type ElicitFuture = Pin<Box<dyn Future<Output = ElicitAnswer> + Send>>;
 
 /// Sends one approval prompt to the client and waits for the answer.
 ///
-/// Called only after [`client_can_elicit`] passed and the token preview
-/// succeeded.
+/// Called only after [`client_can_elicit`] passed and the read-only
+/// verdict found only the approval missing.
 pub trait Elicitor: Send + Sync {
     /// Asks `peer` to confirm `message`, waiting at most `timeout`.
     fn ask(&self, peer: Peer<RoleServer>, message: String, timeout: Duration) -> ElicitFuture;
@@ -181,23 +189,7 @@ pub fn client_can_elicit(
     }
 }
 
-/// A token the invoker would currently stop at `approval_pending`, with its
-/// verified summary.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Preview {
-    /// Capability id from the verified payload.
-    pub capability: String,
-    /// Verified summary.
-    pub summary: TokenSummary,
-    /// Expiry (Unix seconds).
-    pub exp: u64,
-    /// Effective time at the preview (Unix seconds).
-    pub now: u64,
-    /// State revision of the snapshot.
-    pub revision: u64,
-}
-
-/// Elicitation approval: the backend for previews and refusal audit, the
+/// Elicitation approval: the backend for refusal audit, the
 /// identity the invoker uses for `caller`, and the [`Elicitor`].
 pub struct ElicitationApproval {
     backend: Arc<dyn Backend>,
@@ -263,74 +255,14 @@ impl ElicitationApproval {
         }
     }
 
-    /// Checks `token` for `cap` and `input` (transport fields removed) the
-    /// way the invoker's steps 2–5 and the ledger part of step 7 do, without
-    /// the policy and fingerprint steps. `None`: do not ask a human, let the
-    /// invoker answer.
-    pub fn preview(
-        &self,
-        cap: &RegisteredCapability,
-        token: &str,
-        input: &Value,
-    ) -> Option<Preview> {
-        cap.validate_input(input).ok()?;
-        let parsed = token::parse(token).ok()?;
-        let caller = self.caller();
-        let profile_key = self.profile.to_ascii_lowercase();
-        let digest = token::token_digest(token);
-        let clock_now = self.clock.now_unix_ms() / 1000;
-        let mut found = None;
-        let result = self.backend.read_locked(&mut |view: &dyn View| {
-            let key = view.token_key()?;
-            if key.generation() != view.key_generation()? {
-                return Ok(());
-            }
-            let payload = parsed.verify(&key)?;
-            let input_mac = token::input_mac(&key, input)?;
-            if payload
-                .check_binding(&Binding {
-                    cap: cap.id(),
-                    input_mac: &input_mac,
-                    caller: &caller,
-                    profile: &profile_key,
-                    // The policy is re-checked by the invoker after the answer.
-                    policy: &payload.policy,
-                })
-                .is_err()
-            {
-                return Ok(());
-            }
-            let now = clock_now.max(view.time_floor()?);
-            if payload.check_expiry(now).is_err() || view.consumed_nonce(&payload.nonce)?.is_some()
-            {
-                return Ok(());
-            }
-            let approved = view
-                .approval(&payload.nonce)?
-                .is_some_and(|rec| rec.matches_token(&digest, &payload.nonce, payload.kg, now));
-            if approved {
-                return Ok(());
-            }
-            found = Some(Preview {
-                capability: payload.cap.clone(),
-                summary: payload.summary.clone(),
-                exp: payload.exp,
-                now,
-                revision: view.revision(),
-            });
-            Ok(())
-        });
-        result.ok().and(found)
-    }
-
     /// How long to wait for the human: the token's remaining lifetime,
     /// capped at the maximum wait.
-    pub fn timeout(&self, preview: &Preview) -> Duration {
+    pub fn timeout(&self, preview: &PendingApproval) -> Duration {
         Duration::from_secs(preview.exp.saturating_sub(preview.now)).min(self.max_wait)
     }
 
     /// The prompt shown to the human.
-    pub fn message(&self, cap: &RegisteredCapability, preview: &Preview) -> String {
+    pub fn message(&self, cap: &RegisteredCapability, preview: &PendingApproval) -> String {
         const MAX_ITEMS: usize = 20;
         let list = |items: &[nasone_core::envelope::ResourceRef]| -> String {
             if items.is_empty() {
@@ -380,7 +312,7 @@ impl ElicitationApproval {
         raw_input: &Value,
         actor: &Actor,
         answer: &ElicitAnswer,
-        preview: &Preview,
+        preview: &PendingApproval,
         started: Instant,
     ) -> Envelope {
         let request_id = next_request_id(&*self.clock);

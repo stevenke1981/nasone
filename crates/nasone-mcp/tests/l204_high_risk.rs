@@ -9,6 +9,7 @@ mod v2;
 use std::time::Duration;
 
 use nasone_core::backend::ApprovalRecord;
+use nasone_core::invoke::{Actor, ActorKind, ApprovalVerdict, Invoker, Via};
 use nasone_core::registry::Risk;
 use nasone_core::token;
 use serde_json::{Value, json};
@@ -644,5 +645,203 @@ async fn admin_tool_elicitation() {
     let env = c.finish_call(&id).await;
     assert_eq!(env["ok"], json!(true), "{env}");
     assert_eq!(env["data"]["description"], json!("sealed"));
+    c.close().await;
+}
+
+// ---------------------------------------------------------------------------
+// Read-only verdict before the prompt (Astra A, ADR-002 §4.4 steps 0–7)
+// ---------------------------------------------------------------------------
+
+/// Redeems `tok` for `media` and asserts the refusal, that no
+/// `elicitation/create` was sent, that the share still exists, and that the
+/// core's read-only verdict reports the same error as the full path.
+async fn refused_without_prompt(c: &mut v2::Client, tok: &str, code: &str, reason: &str) {
+    let args = json!({"name": "media", "confirm_token": tok});
+    let verdict = c
+        .invoker()
+        .approval_verdict(&nasone_mcp::raw_request(
+            "share.delete",
+            args.clone(),
+            Actor::new(ActorKind::Agent, CLIENT_NAME, Via::Mcp),
+        ))
+        .expect_err("the verdict refuses");
+    assert_eq!(verdict.code.as_str(), code, "{verdict:?}");
+    assert_eq!(verdict.reason(), Some(reason), "{verdict:?}");
+    // A prompt would block this call until the test client's timeout.
+    let env = c.call("nas_share_delete", args).await;
+    refused(&env, code, reason);
+    assert!(
+        !c.saw("elicitation/create"),
+        "no prompt for {reason}: {env}"
+    );
+    assert!(c.media_exists());
+    let full = &env["error"];
+    assert_eq!(full["message"], json!(verdict.message), "same error: {env}");
+    let mut details = serde_json::to_value(&verdict.details).expect("details");
+    // `elicitation` is only set when a prompt ended without an accept.
+    assert!(full["details"].get("elicitation").is_none(), "{env}");
+    if let (Some(a), Some(b)) = (details.as_object_mut(), full["details"].as_object()) {
+        a.retain(|k, _| b.contains_key(k));
+    }
+    assert_eq!(full["details"], details, "same details: {env}");
+}
+
+#[tokio::test]
+async fn elicitation_policy_changed_after_issuance_is_refused_without_a_prompt() {
+    // Still allowed, but the policy hash differs.
+    let mut c = start(Setup::elicitation()).await;
+    let tok = c.issue_delete().await;
+    c.config
+        .write_config("[profiles.default]\nmax_risk = \"admin\"\ndeny = [\"share.seal\"]\n");
+    refused_without_prompt(&mut c, &tok, "E_PLAN_STALE", "policy_changed").await;
+    c.close().await;
+
+    // Now denied: the policy step (1) answers before the token.
+    let mut c = start(Setup::elicitation()).await;
+    let tok = c.issue_delete().await;
+    c.config
+        .write_config("[profiles.default]\nmax_risk = \"admin\"\ndeny = [\"share.delete\"]\n");
+    let env = c
+        .call(
+            "nas_share_delete",
+            json!({"name": "media", "confirm_token": tok}),
+        )
+        .await;
+    assert_eq!(env["error"]["code"], json!("E_PERMISSION_DENIED"), "{env}");
+    assert_ne!(
+        env["error"]["details"]["reason"],
+        json!("approval_pending"),
+        "{env}"
+    );
+    assert!(!c.saw("elicitation/create"));
+    assert!(c.media_exists());
+    // The refusal is audited as on the full path.
+    assert_eq!(c.audit_kinds().last().map(String::as_str), Some("refusal"));
+    c.close().await;
+}
+
+#[tokio::test]
+async fn elicitation_target_changed_is_state_changed_without_a_prompt() {
+    let mut c = start(Setup::elicitation()).await;
+    let tok = c.issue_delete().await;
+    let uid = c.media.uid;
+    // An out-of-band change to a dependent: one ACL entry fewer.
+    c.backend.edit(|s| {
+        for (u, acl) in &mut s.acl {
+            if *u == uid {
+                acl.pop();
+            }
+        }
+    });
+    refused_without_prompt(&mut c, &tok, "E_PLAN_STALE", "state_changed").await;
+    c.close().await;
+}
+
+#[tokio::test]
+async fn elicitation_token_expiring_while_queued_for_the_lock_is_expired_without_a_prompt() {
+    let mut c = start(Setup::elicitation()).await;
+    let tok = c.issue_delete().await;
+    let exp = token::verify(&initial_key(), &tok).expect("verify").exp;
+    // Valid when the call arrives; expired once the shared lock is taken.
+    assert!(T0 < exp);
+    let clock = c.clock.clone();
+    c.backend.set_on_shared_lock(move || clock.set(exp));
+    refused_without_prompt(&mut c, &tok, "E_PLAN_STALE", "expired").await;
+    c.close().await;
+}
+
+#[tokio::test]
+async fn elicitation_broken_tail_is_audit_chain_broken_without_a_prompt() {
+    let mut c = start(Setup::elicitation()).await;
+    let tok = c.issue_delete().await;
+    // Alter one byte of the anchored chain_start line.
+    c.backend.edit_audit(|bytes, _| {
+        let i = bytes.len() / 2;
+        bytes[i] = if bytes[i] == b'x' { b'y' } else { b'x' };
+    });
+    refused_without_prompt(&mut c, &tok, "E_PRECONDITION", "audit_chain_broken").await;
+    c.close().await;
+}
+
+#[tokio::test]
+async fn elicitation_pending_tail_still_prompts_and_the_commit_completes_it() {
+    let mut c = start(Setup::elicitation()).await;
+    let tok = c.issue_delete().await;
+    // The committed chain_start line is only partly on disk.
+    c.backend.edit_audit(|bytes, _| {
+        let keep = bytes.len() - 5;
+        bytes.truncate(keep);
+    });
+    assert_eq!(c.backend.tail(), nasone_core::audit::TailStatus::Pending);
+    let verdict = c
+        .invoker()
+        .approval_verdict(&nasone_mcp::raw_request(
+            "share.delete",
+            json!({"name": "media", "confirm_token": tok}),
+            Actor::new(ActorKind::Agent, CLIENT_NAME, Via::Mcp),
+        ))
+        .expect("only the approval is missing");
+    assert!(
+        matches!(verdict, ApprovalVerdict::Missing(_)),
+        "{verdict:?}"
+    );
+    let id = redeem_start(&mut c, &tok).await;
+    let req = c.wait_server_request("elicitation/create").await;
+    c.reply(&req, json!({"action": "accept"})).await;
+    let env = c.finish_call(&id).await;
+    assert_eq!(env["ok"], json!(true), "{env}");
+    assert!(!c.media_exists());
+    assert_eq!(c.backend.tail(), nasone_core::audit::TailStatus::Valid);
+    assert_eq!(c.audit_kinds(), vec!["chain_start", "commit"]);
+    c.close().await;
+}
+
+#[tokio::test]
+async fn elicitation_only_approval_missing_prompts_with_the_verified_summary() {
+    let mut c = start(Setup::elicitation()).await;
+    let tok = c.issue_delete().await;
+    let verdict = c
+        .invoker()
+        .approval_verdict(&nasone_mcp::raw_request(
+            "share.delete",
+            json!({"name": "media", "confirm_token": tok}),
+            Actor::new(ActorKind::Agent, CLIENT_NAME, Via::Mcp),
+        ))
+        .expect("verdict");
+    let ApprovalVerdict::Missing(pending) = verdict else {
+        panic!("expected a missing approval: {verdict:?}");
+    };
+    let payload = token::verify(&initial_key(), &tok).expect("verify");
+    assert_eq!(pending.summary, payload.summary);
+    assert_eq!(pending.capability, "share.delete");
+    assert_eq!((pending.exp, pending.now), (payload.exp, T0));
+    // Declining still reports approval_pending, after exactly one prompt.
+    let id = redeem_start(&mut c, &tok).await;
+    let req = c.wait_server_request("elicitation/create").await;
+    c.reply(&req, json!({"action": "decline"})).await;
+    let env = c.finish_call(&id).await;
+    refused(&env, "E_CONFIRMATION_REQUIRED", "approval_pending");
+    assert_eq!(env["error"]["details"]["elicitation"], json!("declined"));
+    assert!(c.media_exists());
+
+    // With a ledger approval the verdict is Approved: no prompt, it runs.
+    approve_in_ledger(&c, &tok);
+    let verdict = c
+        .invoker()
+        .approval_verdict(&nasone_mcp::raw_request(
+            "share.delete",
+            json!({"name": "media", "confirm_token": tok}),
+            Actor::new(ActorKind::Agent, CLIENT_NAME, Via::Mcp),
+        ))
+        .expect("verdict");
+    assert_eq!(verdict, ApprovalVerdict::Approved);
+    let env = c
+        .call(
+            "nas_share_delete",
+            json!({"name": "media", "confirm_token": tok}),
+        )
+        .await;
+    assert_eq!(env["ok"], json!(true), "{env}");
+    assert!(!c.backlog_or_next("elicitation/create").await);
     c.close().await;
 }

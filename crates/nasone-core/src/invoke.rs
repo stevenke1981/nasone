@@ -17,6 +17,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::audit::{Anchor, classify_tail};
 use crate::backend::{
     AuditTailStatus, Backend, CommitKind, ConsumedNonce, Refusal, RefusalContext, RefusalOutcome,
     Txn, V2WriteAttempt, V2WriteDecision, V2WriteOutcome, View, WriteAttempt, WriteError,
@@ -276,6 +277,55 @@ pub struct Ctx<'a> {
 pub trait Invoker {
     /// Runs one request.
     fn invoke(&self, req: InvokeRequest) -> Envelope;
+
+    /// The read-only verdict for redeeming a high-risk plan token
+    /// (ADR-002 §4.4 steps 0–7) under the shared state lock, without
+    /// writing anything: the stateless checks, then the tail, the profile and
+    /// policy re-read inside the lock, the effective time read inside the
+    /// lock, the key, the token and its binding (policy hash recomputed), the
+    /// expiry, the replay check, a re-plan with its fingerprint, and the
+    /// approval.
+    ///
+    /// `Ok(Missing)` means only a human approval is missing: a front end may
+    /// ask for one, then must still go through [`invoke`](Self::invoke),
+    /// which repeats the whole verdict under the exclusive lock. `Ok(Approved)`
+    /// means the request (or the ledger) already carries an approval. `Err`
+    /// is the error [`invoke`](Self::invoke) would return for this request
+    /// on the same snapshot; do not ask a human then.
+    ///
+    /// The default refuses with `E_UNSUPPORTED`, so a front end never asks.
+    fn approval_verdict(&self, req: &InvokeRequest) -> Result<ApprovalVerdict, NasError> {
+        Err(NasError::unsupported(format!(
+            "this invoker gives no read-only verdict for `{}`",
+            req.capability
+        ))
+        .with_detail("capability", req.capability.as_str()))
+    }
+}
+
+/// Result of [`Invoker::approval_verdict`] when steps 0–6 of ADR-002 §4.4
+/// pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalVerdict {
+    /// Step 7 finds no approval: only a human approval is missing.
+    Missing(PendingApproval),
+    /// Step 7 passes (the request's approval or a ledger record).
+    Approved,
+}
+
+/// A verified plan token that only lacks a human approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApproval {
+    /// Capability id from the verified payload.
+    pub capability: String,
+    /// Verified summary (`affected`, `removes`, `data_loss`).
+    pub summary: TokenSummary,
+    /// Expiry (Unix seconds).
+    pub exp: u64,
+    /// Effective time inside the lock (Unix seconds).
+    pub now: u64,
+    /// State revision of the snapshot.
+    pub revision: Revision,
 }
 
 /// Source of wall-clock time (injectable for tests and audit timestamps).
@@ -478,6 +528,51 @@ struct Issued {
     now: u64,
     tail: AuditTailStatus,
     profile: Profile,
+}
+
+/// Steps 0–6 of ADR-002 §4.4 passed on one locked snapshot.
+struct Checked {
+    payload: TokenPayload,
+    digest: String,
+    plan: Plan,
+    now: u64,
+}
+
+/// `E_CONFIRMATION_REQUIRED` / `approval_pending` (ADR-002 §4.4 step 7).
+fn approval_pending(cap: &RegisteredCapability) -> NasError {
+    NasError::new(
+        ErrorCode::ConfirmationRequired,
+        format!(
+            "`{}` needs a human approval of this plan token: run `nas approve <token>` at a \
+             terminal",
+            cap.id()
+        ),
+    )
+    .with_detail("capability", cap.id())
+    .with_reason(reason::APPROVAL_PENDING)
+}
+
+/// The `audit_chain_broken` refusal of a commit on a broken tail, with the
+/// break as `Backend::write_v2` reports it (ADR-002 §4.4 step 0).
+fn broken_tail_error(view: &dyn View) -> NasError {
+    let exact = view.audit_head().ok().and_then(|head| {
+        let bytes = view.audit_bytes().ok()?;
+        let anchor = Anchor {
+            seq: head.seq,
+            hash: head.hash.clone(),
+            offset: head.offset,
+            unconfirmed: head.unconfirmed.clone().into_bytes(),
+        };
+        classify_tail(&bytes, &anchor).broken
+    });
+    exact.map_or_else(
+        || {
+            NasError::precondition("the audit chain is broken")
+                .with_reason(reason::AUDIT_CHAIN_BROKEN)
+                .with_hint("see `nas audit verify`; recover with `nas audit reanchor`")
+        },
+        |b| b.to_error(),
+    )
 }
 
 /// The in-process invoker and the only permission boundary (ADR-001 §5,
@@ -869,26 +964,29 @@ impl LocalInvoker {
         }
     }
 
+    /// The input without transport fields, and the transport fields given
+    /// as request fields or still inside the raw input (both must agree).
+    fn transport(req: &InvokeRequest) -> Result<(Value, TransportFields), NasError> {
+        let mut input = req.input.clone();
+        let t = strip_transport_fields(&mut input)?;
+        let transport = TransportFields {
+            dry_run: merge_transport("dry_run", req.dry_run, t.dry_run)?,
+            confirm_token: merge_transport(
+                "confirm_token",
+                req.confirm_token.clone(),
+                t.confirm_token,
+            )?,
+        };
+        Ok((input, transport))
+    }
+
     fn dispatch(
         &self,
         req: &InvokeRequest,
         request_id: &str,
         observed: &mut Observed,
     ) -> (bool, Result<Outcome, NasError>) {
-        let mut input = req.input.clone();
-        // Transport fields may arrive as request fields or still inside the
-        // raw input; both are checked against what the capability exposes.
-        let transport = strip_transport_fields(&mut input).and_then(|t| {
-            Ok(TransportFields {
-                dry_run: merge_transport("dry_run", req.dry_run, t.dry_run)?,
-                confirm_token: merge_transport(
-                    "confirm_token",
-                    req.confirm_token.clone(),
-                    t.confirm_token,
-                )?,
-            })
-        });
-        let transport = match transport {
+        let (input, transport) = match Self::transport(req) {
             Ok(t) => t,
             Err(e) => return (req.dry_run == Some(true), Err(e)),
         };
@@ -897,14 +995,16 @@ impl LocalInvoker {
         (dry_run, result)
     }
 
-    fn run(
+    /// The stateless checks made outside the lock, in order: capability
+    /// lookup, the transport check, the secret-input `Via` check (before any
+    /// decoding) and input validation. Returns the capability and its
+    /// handler.
+    fn admit(
         &self,
         req: &InvokeRequest,
-        input: Value,
+        input: &Value,
         transport: &TransportFields,
-        request_id: &str,
-        observed: &mut Observed,
-    ) -> Result<Outcome, NasError> {
+    ) -> Result<(&RegisteredCapability, &Handler), NasError> {
         let cap = self.registry.get(&req.capability).ok_or_else(|| {
             NasError::not_found(format!("unknown capability `{}`", req.capability))
                 .with_detail("capability", req.capability.as_str())
@@ -921,11 +1021,23 @@ impl LocalInvoker {
             .with_detail("capability", id)
             .with_reason(reason::SECRET_INPUT_NOT_ALLOWED_VIA_MCP));
         }
-        cap.validate_input(&input)?;
+        cap.validate_input(input)?;
         let handler = cap.handler().ok_or_else(|| {
             NasError::internal(format!("`{id}` is registered without a handler"))
                 .with_detail("capability", id)
         })?;
+        Ok((cap, handler))
+    }
+
+    fn run(
+        &self,
+        req: &InvokeRequest,
+        input: Value,
+        transport: &TransportFields,
+        request_id: &str,
+        observed: &mut Observed,
+    ) -> Result<Outcome, NasError> {
+        let (cap, handler) = self.admit(req, &input, transport)?;
         match handler {
             Handler::Probe(h) => {
                 let profile = self.resolve_and_check(cap, observed)?;
@@ -1314,6 +1426,10 @@ impl LocalInvoker {
     /// output and the decision, or the refusal error. Staged changes are
     /// discarded by the backend on error and on `Unchanged`.
     ///
+    /// Steps 0–7 are [`check_token`](Self::check_token) and
+    /// [`find_approval`](Self::find_approval), the same code the read-only
+    /// [`Invoker::approval_verdict`] runs under the shared lock.
+    ///
     /// A re-planned plan with no steps (an idempotent change that already
     /// holds) is `Unchanged` once the token and its approval verified: no
     /// commit, so the nonce is not consumed and nothing is audited.
@@ -1332,88 +1448,19 @@ impl LocalInvoker {
     ) -> Result<(Value, V2WriteDecision), NasError> {
         let profile = &resolved.profile;
         let cx = self.ctx(profile, &req.actor, request_id);
-        let (payload, approval, now, unchanged) = {
+        let (checked, approval) = {
             let view: &dyn View = &*txn;
-            // Step 0: effective time (tail classified by the backend).
-            let now = self.effective_now(view)?;
-            // Step 1: policy, re-read for this call.
-            self.check_policy(cap, resolved)?;
-            // Step 2: key.
-            let key = Self::checked_key(view)?;
-            // Step 3: token present, signature, binding.
-            let Some(token) = token else {
-                return Err(NasError::new(
-                    ErrorCode::ConfirmationRequired,
-                    format!(
-                        "`{}` needs a plan token: run it with --dry-run first, have a human \
-                         approve the token, then run it with the token",
-                        cap.id()
-                    ),
-                )
-                .with_detail("capability", cap.id())
-                .with_reason(reason::TOKEN_MISSING));
-            };
-            let payload = token::verify(&key, token)?;
-            let input_mac = token::input_mac(&key, input)?;
-            let profile_key = profile.name.to_ascii_lowercase();
-            let policy = token::policy_hash(profile, self.process_max_risk);
-            payload.check_binding(&Binding {
-                cap: cap.id(),
-                input_mac: &input_mac,
-                caller,
-                profile: &profile_key,
-                policy: &policy,
-            })?;
-            // Step 4: expiry at the effective time (queued time included).
-            payload.check_expiry(now)?;
-            // Step 5: replay, before re-planning.
-            if view.consumed_nonce(&payload.nonce)?.is_some() {
-                return Err(plan_error(
-                    ErrorCode::PlanInvalid,
-                    "plan token rejected: it was already used",
-                    reason::REPLAYED,
-                ));
-            }
-            // Step 6: re-plan; domain errors surface here.
-            let plan = h.plan(&cx, view, input)?;
-            if plan.fingerprint != payload.fp {
-                return Err(plan_error(
-                    ErrorCode::PlanStale,
-                    "plan token is stale: the target changed since the dry-run",
-                    reason::STATE_CHANGED,
-                ));
-            }
-            // Step 7: approval from the front end or the ledger.
-            let approval = match &req.approval {
-                Some(a) => a.clone(),
-                None => {
-                    let digest = token::token_digest(token);
-                    match view.approval(&payload.nonce)? {
-                        Some(rec)
-                            if rec.matches_token(&digest, &payload.nonce, payload.kg, now) =>
-                        {
-                            Approval::ledger(rec.approved_by.clone())
-                        }
-                        _ => {
-                            return Err(NasError::new(
-                                ErrorCode::ConfirmationRequired,
-                                format!(
-                                    "`{}` needs a human approval of this plan token: run \
-                                     `nas approve <token>` at a terminal",
-                                    cap.id()
-                                ),
-                            )
-                            .with_detail("capability", cap.id())
-                            .with_reason(reason::APPROVAL_PENDING));
-                        }
-                    }
-                }
-            };
-            (payload, approval, now, plan.steps.is_empty())
+            let checked = self.check_token(cap, h, input, token, caller, resolved, &cx, view)?;
+            let approval = Self::find_approval(req.approval.as_ref(), &checked, view)?
+                .ok_or_else(|| approval_pending(cap))?;
+            (checked, approval)
         };
+        let Checked {
+            payload, plan, now, ..
+        } = checked;
         // Step 8: stage the change with the nonce and the time floor.
         let output = h.apply(&cx, txn, input)?;
-        if unchanged {
+        if plan.steps.is_empty() {
             return Ok((output, V2WriteDecision::Unchanged));
         }
         txn.consume_nonce(ConsumedNonce {
@@ -1436,6 +1483,160 @@ impl LocalInvoker {
                 audit: record,
             },
         ))
+    }
+
+    /// Steps 0 (effective time, read inside the lock) through 6 of ADR-002
+    /// §4.4 on the locked snapshot `view`: policy (on `resolved`, re-read for
+    /// this call), key, token presence, signature and binding (with the
+    /// policy hash recomputed from `resolved`), expiry, replay, re-plan and
+    /// fingerprint. Never writes.
+    #[allow(clippy::too_many_arguments)]
+    fn check_token(
+        &self,
+        cap: &RegisteredCapability,
+        h: &Arc<dyn ErasedWrite>,
+        input: &Value,
+        token: Option<&str>,
+        caller: &Caller,
+        resolved: &ResolvedProfile,
+        cx: &Ctx<'_>,
+        view: &dyn View,
+    ) -> Result<Checked, NasError> {
+        let profile = &resolved.profile;
+        // Step 0: effective time (tail classified by the caller).
+        let now = self.effective_now(view)?;
+        // Step 1: policy, re-read for this call.
+        self.check_policy(cap, resolved)?;
+        // Step 2: key.
+        let key = Self::checked_key(view)?;
+        // Step 3: token present, signature, binding.
+        let Some(token) = token else {
+            return Err(NasError::new(
+                ErrorCode::ConfirmationRequired,
+                format!(
+                    "`{}` needs a plan token: run it with --dry-run first, have a human \
+                     approve the token, then run it with the token",
+                    cap.id()
+                ),
+            )
+            .with_detail("capability", cap.id())
+            .with_reason(reason::TOKEN_MISSING));
+        };
+        let payload = token::verify(&key, token)?;
+        let input_mac = token::input_mac(&key, input)?;
+        let profile_key = profile.name.to_ascii_lowercase();
+        let policy = token::policy_hash(profile, self.process_max_risk);
+        payload.check_binding(&Binding {
+            cap: cap.id(),
+            input_mac: &input_mac,
+            caller,
+            profile: &profile_key,
+            policy: &policy,
+        })?;
+        // Step 4: expiry at the effective time (queued time included).
+        payload.check_expiry(now)?;
+        // Step 5: replay, before re-planning.
+        if view.consumed_nonce(&payload.nonce)?.is_some() {
+            return Err(plan_error(
+                ErrorCode::PlanInvalid,
+                "plan token rejected: it was already used",
+                reason::REPLAYED,
+            ));
+        }
+        // Step 6: re-plan; domain errors surface here.
+        let plan = h.plan(cx, view, input)?;
+        if plan.fingerprint != payload.fp {
+            return Err(plan_error(
+                ErrorCode::PlanStale,
+                "plan token is stale: the target changed since the dry-run",
+                reason::STATE_CHANGED,
+            ));
+        }
+        Ok(Checked {
+            digest: token::token_digest(token),
+            payload,
+            plan,
+            now,
+        })
+    }
+
+    /// Step 7 of ADR-002 §4.4: the front end's approval, else a matching,
+    /// unexpired ledger record; `None` when neither exists
+    /// (`approval_pending`).
+    fn find_approval(
+        approval: Option<&Approval>,
+        checked: &Checked,
+        view: &dyn View,
+    ) -> Result<Option<Approval>, NasError> {
+        if let Some(a) = approval {
+            return Ok(Some(a.clone()));
+        }
+        let p = &checked.payload;
+        Ok(match view.approval(&p.nonce)? {
+            Some(rec) if rec.matches_token(&checked.digest, &p.nonce, p.kg, checked.now) => {
+                Some(Approval::ledger(rec.approved_by.clone()))
+            }
+            _ => None,
+        })
+    }
+
+    /// [`Invoker::approval_verdict`] for this invoker.
+    fn read_only_verdict(&self, req: &InvokeRequest) -> Result<ApprovalVerdict, NasError> {
+        // Outside the lock: the same stateless checks as `invoke`.
+        let (input, transport) = Self::transport(req)?;
+        let (cap, handler) = self.admit(req, &input, &transport)?;
+        let h = match handler {
+            Handler::Write(h) if cap.is_high_risk() && !transport.is_dry_run() => h,
+            _ => {
+                return Err(NasError::validation(format!(
+                    "`{}` is not the redemption of a high-risk plan token",
+                    cap.id()
+                ))
+                .with_detail("capability", cap.id()));
+            }
+        };
+        let token = transport.confirm_token.as_deref();
+        if let Some(t) = token {
+            token::parse(t)?;
+        }
+        let caller = self.caller(&req.actor);
+        let request_id = self.next_request_id();
+        let invoked = Cell::new(false);
+        let mut verdict = None;
+        let result = self.backend.read_locked(&mut |view: &dyn View| {
+            invoked.set(true);
+            // Step 0: a broken tail refuses a commit before anything else,
+            // exactly as `Backend::write_v2` does; a pending tail would be
+            // completed by the commit, so it does not stop the verdict.
+            if view.audit_tail_status()? == AuditTailStatus::Broken {
+                return Err(broken_tail_error(view));
+            }
+            // Step 1: the profile re-resolved inside the lock.
+            let resolved = self.current_profile()?;
+            let cx = self.ctx(&resolved.profile, &req.actor, &request_id);
+            let checked = self.check_token(cap, h, &input, token, &caller, &resolved, &cx, view)?;
+            verdict = Some(
+                match Self::find_approval(req.approval.as_ref(), &checked, view)? {
+                    Some(_) => ApprovalVerdict::Approved,
+                    None => ApprovalVerdict::Missing(PendingApproval {
+                        capability: checked.payload.cap.clone(),
+                        summary: checked.payload.summary.clone(),
+                        exp: checked.payload.exp,
+                        now: checked.now,
+                        revision: view.revision(),
+                    }),
+                },
+            );
+            Ok(())
+        });
+        match result {
+            Ok(()) => verdict
+                .ok_or_else(|| NasError::internal("backend did not call the snapshot reader")),
+            Err(e) if !invoked.get() && e.code == ErrorCode::Unsupported => Err(
+                self.legacy_high_risk(cap, &mut Observed::default(), WriteError::Uncommitted(e))
+            ),
+            Err(e) => Err(e),
+        }
     }
 
     fn write_error(&self, e: WriteError, request_id: &str, observed: &mut Observed) -> NasError {
@@ -1497,6 +1698,10 @@ pub fn approve_command(profile: &str, token: &str) -> String {
 }
 
 impl Invoker for LocalInvoker {
+    fn approval_verdict(&self, req: &InvokeRequest) -> Result<ApprovalVerdict, NasError> {
+        self.read_only_verdict(req)
+    }
+
     fn invoke(&self, req: InvokeRequest) -> Envelope {
         let start = Instant::now();
         let request_id = self.next_request_id();

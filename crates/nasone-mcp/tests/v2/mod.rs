@@ -341,6 +341,7 @@ pub struct Client {
     pub clock: Arc<TestClock>,
     pub config: TempDir,
     pub media: ShareV2,
+    pub max_risk: Risk,
 }
 
 /// A v2 backend with share `media` (two ACL entries), a config dir whose
@@ -407,6 +408,7 @@ pub async fn start(setup: Setup) -> Client {
         clock,
         config,
         media,
+        max_risk: setup.max_risk,
     };
     let init = c
         .request(
@@ -574,6 +576,23 @@ impl Client {
             .as_str()
             .unwrap_or_else(|| panic!("no token: {env}"))
             .to_owned()
+    }
+
+    /// An invoker identical to the server's (same backend, config dir,
+    /// clock, OS user and `--max-risk`).
+    pub fn invoker(&self) -> LocalInvoker {
+        LocalInvoker::new(
+            registry(),
+            Arc::clone(&self.backend) as Arc<dyn Backend>,
+            ResolvedProfile {
+                profile: Profile::builtin_default(),
+                config_error: None,
+            },
+        )
+        .with_max_risk(self.max_risk)
+        .with_clock(self.clock.clone())
+        .with_os_user(OS_USER)
+        .with_config_dir(&self.config.0)
     }
 
     pub fn media_exists(&self) -> bool {
