@@ -71,7 +71,7 @@ Checks platform, config, state directory, state file, lock, backend mode, regist
 
 | Field | CLI flag | Type | Required | Description |
 |---|---|---|---|---|
-| `category` | `--category` | string | no | Only run checks of this category (`env`, `config`, `state`, `backend`, `registry`, `audit`, `token`, `clock`). |
+| `category` | `--category` | string | no | Only run checks of this category (`env`, `config`, `state`, `backend`, `registry`, `audit`, `token`, `clock`, `storage`, `share`, `job`). |
 | `check` | `--check` | string | no | Only run this check id, e.g. `state.file`. |
 
 Example: Run every check
