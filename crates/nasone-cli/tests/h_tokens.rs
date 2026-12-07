@@ -147,11 +147,17 @@ fn h2_a_redeemed_token_is_replayed_and_only_one_refusal_line_is_added() {
 
 const TTL5: &str = "[profiles.default]\nmax_risk = \"admin\"\ntoken_ttl_secs = 5\n";
 
+// ADR-002 section 4.4 checks expiry before approval, so an issued but never
+// approved token already yields `expired` once its lifetime is over. The H3
+// cases therefore skip the approver process (the step that used to run past
+// the 5 s TTL on a loaded machine and answer E_PLAN_STALE before the case's
+// own assertions).
+
 #[test]
 fn h3_an_expired_token_is_stale() {
     let root = Root::v2("h3", &["media"]);
     root.config(TTL5);
-    let tok = ready_token(&root.state(), "media");
+    let tok = issue(&root.state(), "media");
     let exp = payload_of(&tok)["exp"].as_u64().expect("exp");
     assert!(
         exp - payload_of(&tok)["iat"].as_u64().expect("iat") == 5,
@@ -169,24 +175,54 @@ fn h3_an_expired_token_is_stale() {
 
 #[test]
 fn h3_a_token_that_expires_while_queued_for_the_lock_is_stale() {
+    use std::time::{Duration, Instant};
     let root = Root::v2("h3q", &["media"]);
     root.config(TTL5);
-    let tok = ready_token(&root.state(), "media");
-    let exp_ms = u128::from(payload_of(&tok)["exp"].as_u64().expect("exp")) * 1000;
-    assert!(
-        now_unix_ms() + 500 < exp_ms,
-        "the machine is too slow for a 5 s token (issue + approve took the whole lifetime)"
-    );
-    // Start the redeemer just before expiry and keep it queued behind the
-    // test's own state.lock until after the expiry second.
-    sleep_until_unix_ms(exp_ms - 400);
-    let lock = root.hold_state_lock();
-    let child = redeem_spawn(&root.state(), "media", &tok);
-    sleep_until_unix_ms(exp_ms + 250);
-    drop(lock);
-    let r = nas_wait(child);
-    r.assert_refused("E_PLAN_STALE", "expired");
-    assert!(root.share_names().contains(&"media".to_owned()));
+    // The scenario only means something if the redeemer is already queued on
+    // the lock before the token expires. On a starved machine it may not get
+    // there in time; that is not a product failure, so such an attempt is
+    // discarded and retried with a fresh token rather than asserted on.
+    let mut why_not = Vec::new();
+    for attempt in 1..=6 {
+        let started = Instant::now();
+        let tok = issue(&root.state(), "media");
+        let issue_took = started.elapsed();
+        let exp_ms = u128::from(payload_of(&tok)["exp"].as_u64().expect("exp")) * 1000;
+        // A process start-up costs about what the issue process just did.
+        if issue_took > Duration::from_millis(400) || now_unix_ms() + 1500 >= exp_ms {
+            why_not.push(format!(
+                "attempt {attempt}: too slow (issue took {issue_took:?}, {} ms left)",
+                exp_ms.saturating_sub(now_unix_ms())
+            ));
+            continue;
+        }
+        // Queue the redeemer ~600 ms before expiry behind the test's own
+        // state.lock (its lock wait is 1 s, so the lock is held <= 850 ms).
+        sleep_until_unix_ms(exp_ms - 600);
+        let lock = root.hold_state_lock();
+        let mut child = redeem_spawn(&root.state(), "media", &tok);
+        // Observable signal: while the lock is held the redeemer cannot have
+        // finished. It must still be alive just before expiry, i.e. it is
+        // blocked on the lock and the verdict is only drawn after expiry.
+        sleep_until_unix_ms(exp_ms - 50);
+        let alive = child.try_wait().expect("try_wait").is_none();
+        if !alive || now_unix_ms() >= exp_ms {
+            drop(lock);
+            let r = nas_wait(child);
+            why_not.push(format!(
+                "attempt {attempt}: redeemer not queued before expiry (alive: {alive}): {}",
+                r.env
+            ));
+            continue;
+        }
+        sleep_until_unix_ms(exp_ms + 200);
+        drop(lock);
+        let r = nas_wait(child);
+        r.assert_refused("E_PLAN_STALE", "expired");
+        assert!(root.share_names().contains(&"media".to_owned()));
+        return;
+    }
+    panic!("could not queue the redeemer before expiry in 6 attempts: {why_not:#?}");
 }
 
 // ---------------------------------------------------------------------------

@@ -928,23 +928,73 @@ fn commit_share_v2(backend: &MockBackend, name: &str) {
     );
 }
 
+/// Like `commit_share`, but hands the error back to the caller.
+fn try_commit_share(backend: &MockBackend, name: &str) -> Result<(), WriteError> {
+    let mut share = Some(Share {
+        name: ShareName::new(name).unwrap(),
+        volume: "volume1".into(),
+        description: None,
+    });
+    backend
+        .write(WriteAttempt::Commit {
+            apply: &mut |txn| txn.create_share(share.take().unwrap()),
+            audit: &mut |_| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                Ok(serde_json::Map::new())
+            },
+        })
+        .map(|_| ())
+}
+
 #[test]
 fn concurrent_writer_never_causes_a_false_audit_gap() {
     let tmp = TempDir::new();
     let backend = Arc::new(MockBackend::new(tmp.path(), "default").unwrap());
     backend.init("home-4bay").unwrap();
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let progress = Arc::new(AtomicUsize::new(0));
+    let busy_retries = Arc::new(AtomicUsize::new(0));
     let writer = {
-        let (backend, done) = (backend.clone(), done.clone());
-        std::thread::spawn(move || {
+        let (backend, progress, busy_retries) =
+            (backend.clone(), progress.clone(), busy_retries.clone());
+        std::thread::spawn(move || -> Result<(), String> {
             for i in 0..60 {
-                commit_share(&backend, &format!("s{i}"));
+                // The doctor's snapshots hold `state.lock` shared, so under
+                // load the writer's 1 s exclusive wait can time out with the
+                // retryable `E_BUSY`. An uncommitted write changed nothing, so
+                // a caller retries it; any other failure is fatal.
+                let mut attempts = 0;
+                loop {
+                    match try_commit_share(&backend, &format!("s{i}")) {
+                        Ok(()) => break,
+                        Err(WriteError::Uncommitted(e))
+                            if e.code == ErrorCode::Busy && attempts < 60 =>
+                        {
+                            attempts += 1;
+                            busy_retries.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "write {i} failed after {attempts} busy retries, last revision {}: {e:?}",
+                                progress.load(Ordering::SeqCst)
+                            ));
+                        }
+                    }
+                }
+                progress.store(i + 1, Ordering::SeqCst);
             }
-            done.store(true, Ordering::SeqCst);
+            Ok(())
         })
     };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let (mut iterations, mut oks) = (0, 0);
-    while iterations < 20 || !done.load(Ordering::SeqCst) {
+    while iterations < 20 || !writer.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out: writer stuck at revision {} of 60 ({} busy retries, finished: {})",
+            progress.load(Ordering::SeqCst),
+            busy_retries.load(Ordering::SeqCst),
+            writer.is_finished()
+        );
         let cx = DoctorCtx::new(backend.as_ref(), tmp.path(), "default");
         let filter = DoctorFilter {
             category: None,
@@ -958,7 +1008,15 @@ fn concurrent_writer_never_causes_a_false_audit_gap() {
         }
         iterations += 1;
     }
-    writer.join().unwrap();
+    match writer.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(msg)) => panic!("writer failed: {msg}"),
+        Err(panic) => panic!("writer panicked: {panic:?}"),
+    }
+    eprintln!(
+        "writer done: {iterations} doctor runs, {oks} ok, {} busy retries",
+        busy_retries.load(Ordering::SeqCst)
+    );
     assert!(oks > 0, "doctor never obtained a snapshot");
     // Quiescent: all 60 audit lines match revision 60.
     let cx = DoctorCtx::new(backend.as_ref(), tmp.path(), "default");
