@@ -26,9 +26,9 @@
 | K10 | 指紋是內容雜湊，不含 `revision`。每個 share、user、group 有不可重用的 `uid`，指紋與權限項目都以 `uid` 指向資源。有效政策放在 token 的 `policy`，資源上的有效權限放在指紋。無關的提交不得使 token 失效。 |
 | K11 | 風險分級見第 3 節。改變「誰能存取資料」的操作與 `group.delete` 為 admin；`share.delete`、`user.delete` 為 destructive；新建物件不帶任何成員、權限或自動群組，為 write。預設 profile 的 `max_risk` 仍為 `write`。 |
 | K12 | 含機密欄位的 capability 不經 MCP 提供，Invoker 在解碼領域輸入之前依 `Via` 拒絕。機密只能經 `--<欄位>-stdin`、`--<欄位>-file`、`--input @檔案`、`--input -` 交付。機密不出現在 argv、envelope、plan、稽核、錯誤、token payload。mock 不保存密碼或其雜湊。 |
-| K13 | 稽核是雜湊鏈，錨點（`seq`、`hash`、該行完整內容）存在 `state.json`。revision 與實體 `seq` 分開計數。 |
+| K13 | 稽核是雜湊鏈，錨點（`seq`、`hash`、尚未確認落盤的已提交行）存在 `state.json`。revision 與實體 `seq` 分開計數。補齊稽核尾端只發生在實際提交的寫入（提交點之後）或明確的 `nas audit repair`；dry-run、被拒與提交前失敗的請求不改動任何位元組。 |
 | K14 | **§6 例外（使用者已核定）**：destructive／admin 請求被拒時追加一行拒絕稽核；其他失敗、所有讀取與 dry-run 仍不寫任何檔案。條件見第 6.4 節。 |
-| K15 | 狀態 schema 升為 v2，只能由 `nas migrate` 升級；v1 可讀不可寫；重新 init 不是升級途徑。金鑰只由 `nas init`、`nas migrate`、`nas key rotate` 建立，且都在狀態提交之後。 |
+| K15 | 狀態 schema 升為 v2，只能由 `nas migrate` 升級；v1 可讀不可寫；重新 init 不是升級途徑。金鑰的建立分兩種：(a) `nas init` 與首次 `nas migrate` 在狀態提交**之後**建立金鑰；(b) `nas key rotate` 在提交**之前**準備受保護的 `token.key.next`，提交之後啟用。v2 已提交而金鑰缺失時，唯一的復原入口是 `nas key rotate`；重跑 `nas migrate` 不建立金鑰。 |
 | K16 | mock 故障注入以 `NASONE_MOCK_FAULT` 提供（第 9 節），只有 mock 讀取。 |
 | K17 | 契約變更：`api_version` 改為 `nasone/v2-draft`；`plan.confirmation` 恆存在（write 級為 null）；內部 `InvokeRequest.dry_run` 改 `Option<bool>`，`envelope.dry_run` 仍為 bool；名稱驗證合併為 `domain` 的單一實作。 |
 
@@ -125,7 +125,7 @@
 
 取得排他鎖後依序：
 
-0. 重讀狀態（需為健康的 v2）；補齊待追加的稽核行（6.2）；有效時間 `now = max(系統時鐘, state.time_floor)`。
+0. 重讀狀態（需為健康的 v2）；**唯讀**判定稽核鏈尾為 `valid`、`pending` 或 `broken`（6.2），此步不寫任何位元組；有效時間 `now = max(系統時鐘, state.time_floor)`。鏈尾為 `broken` 時，非 dry-run 的寫入在此回 `E_PRECONDITION`／`audit_chain_broken`。
 1. **政策**：重讀 `config.toml` 並重新解析 profile，計算 ADR-001 §5.1 的四項交集。不使用行程啟動時保存的 profile。設定檔無法解析 → `E_CONFIG`。不允許 → `E_PERMISSION_DENIED`。
 2. **金鑰**：保護檢查通過，且金鑰檔的世代等於 `state.key_generation`。
 3. **簽章與綁定**：mac、`cap`、`input_mac`、`caller`、`profile`；`policy` 不符為 `policy_changed`。
@@ -133,11 +133,11 @@
 5. **重放**：nonce 已消耗 → `replayed`。此步在重新計畫之前，所以目標已被刪除時仍回 `replayed`。
 6. **指紋**：重新 `plan()`，`fp` 不符 → `state_changed`。`plan()` 的領域錯誤（如 `E_NOT_FOUND`）在此回傳。
 7. **核准**：請求帶有前端建構的 `Approval`，或帳本中有符合（token 摘要、nonce、`kg`）且未過期的紀錄；否則 `approval_pending`。
-8. **提交**：`apply()`；記錄 nonce 為已消耗；移除帳本紀錄；清除有效時間下已過期的 nonce 與核准；`time_floor = now`；封存稽核行；`revision + 1`；替換狀態檔；追加稽核行。
+8. **提交**：`apply()`；記錄 nonce 為已消耗；移除帳本紀錄；清除有效時間下已過期的 nonce 與核准；`time_floor = now`；封存稽核行；`revision + 1`；替換狀態檔（提交點）；追加稽核行，鏈尾為 `pending` 時在同一次追加中先補齊（6.2）。提交點之前的任何失敗都不改動任何檔案。
 
 過期資料只在成功提交時清理。因為清理與 `time_floor` 更新同屬一次提交，被清掉的 nonce 其 token 在有效時間下必已過期，系統時鐘倒退不能使它復活。doctor 新增 `clock.regression`（系統時鐘早於 `time_floor` 時 warn）。
 
-簽發（dry-run）在鎖內執行第 0、1、2 步與 `plan()`，`iat` 取有效時間。
+簽發（dry-run）在鎖內執行第 0、1、2 步與 `plan()`，`iat` 取有效時間。dry-run 永遠不補齊鏈尾；鏈尾非 `valid` 時照常回傳 plan，另加警告 `W_AUDIT_TAIL_PENDING` 或 `W_AUDIT_CHAIN_BROKEN`。第 1–7 步任何一步拒絕的請求同樣不補齊鏈尾。
 
 write 級操作不需要 token，流程同 ADR-001 §5.2，另加第 0 步與第 8 步的封存順序。
 
@@ -155,8 +155,8 @@ write 級操作不需要 token，流程同 ADR-001 §5.2，另加第 0 步與第
 - **建立程序**（三個入口共用）：以獨佔方式建立空的暫存檔 → 套用保護 → 讀回驗證 → 寫入內容並 flush → 改名為 `token.key` → 再驗證一次。任何一步失敗都不留下含機密的檔案。不得先寫入機密再收緊權限。
 - **保護檢查**（建立時與每次高風險操作使用前）：Windows 需同時滿足：持有者為目前使用者、已停用繼承、除目前使用者與系統必要主體外沒有任何主體具讀或寫權。檢查方式需可重現（以 SID 判定）。Unix：一般檔案、擁有者為目前使用者、模式 `0600`。失敗 → `key_unprotected`，高風險操作關閉，write 以下不受影響。
 - **平台門檻**：第二批只在 Windows NTFS 取得證據。其他平台的高風險操作回 `E_UNSUPPORTED`／`platform_not_verified`，直到該平台有同等證據。不支援 ACL 的檔案系統視為 `key_unprotected`。
-- **init 與 migrate**：先提交狀態（其中 `key_generation = 1` 為預期世代），再執行建立程序。金鑰建立失敗時狀態已生效、沒有金鑰檔，高風險操作回 `key_missing`，以 `nas key rotate` 補救。init 在狀態提交前失敗時的殘留仍限於 ADR-001 §6 核定的空 profile 目錄與 `state.lock`。
-- **`nas key rotate`**：CLI 內建，需 4.5(a) 的終端條件並輸入 profile 名稱。排他鎖內：以建立程序產生世代 g+1 的 `token.key.next` → 提交狀態（`key_generation = g+1`、清空全部核准與 nonce、`kind: "rekey"` 稽核行、`revision + 1`）→ 改名取代 `token.key`。所有等待中的 token 因簽章不符而失效。中斷後重跑：`.next` 的世代等於狀態世代則完成改名，否則丟棄 `.next` 重來。金鑰遺失時不需要舊金鑰。任何程序都不得自動採用與狀態世代不符的金鑰。
+- **init 與首次 migrate**：先提交狀態（其中 `key_generation = 1` 為預期世代），再執行建立程序。金鑰建立失敗時狀態已生效、沒有金鑰檔，該指令回 `E_PARTIAL`，之後高風險操作回 `E_PRECONDITION`／`key_missing`。**復原入口只有 `nas key rotate`**（需終端）；重跑 `nas init` 或 `nas migrate` 都不會建立金鑰。init 在狀態提交前失敗時的殘留仍限於 ADR-001 §6 核定的空 profile 目錄與 `state.lock`。
+- **`nas key rotate`**：CLI 內建，需 4.5(a) 的終端條件並輸入 profile 名稱。排他鎖內：在提交**之前**以建立程序產生世代 g+1 的受保護 `token.key.next` → 提交狀態（`key_generation = g+1`、清空全部核准與 nonce、`kind: "rekey"` 稽核行、`revision + 1`）→ 改名取代 `token.key`。所有等待中的 token 因簽章不符而失效。中斷後重跑：`.next` 的世代等於狀態世代則完成改名，否則丟棄 `.next` 重來。金鑰遺失時不需要舊金鑰。任何程序都不得自動採用與狀態世代不符的金鑰。
 
 ## 6. 稽核
 
@@ -166,18 +166,27 @@ write 級操作不需要 token，流程同 ADR-001 §5.2，另加第 0 步與第
 
 ### 6.2 提交順序與部分追加的復原
 
-狀態保存 `audit_head = { seq, hash, line }`，`line` 是最後一筆已錨定行的完整位元組。
+狀態保存 `audit_head = { seq, hash, unconfirmed }`。`unconfirmed` 是已提交但尚未確認落盤的稽核行（完整位元組，依序）；正常情況只有最新一行。
 
-每次寫入交易在鎖內：
+**鏈尾判定（唯讀，4.4 第 0 步）。** 讀取稽核檔尾端，對照 `audit_head`：
 
-1. 讀取稽核檔尾端到錨點行為止，確認錨點行存在且雜湊相符，其後只有鏈結正確的 `refusal` 行。
-2. 若檔尾缺少錨點行，或只有它的前綴：**只補上缺少的位元組**，不重做任何領域變更。
-3. 若對不上 → `E_PRECONDITION`／`audit_chain_broken`。此後所有會寫鏈的操作都拒絕，讀取與 `audit.verify` 照常。復原途徑是 `nas audit reanchor`（需終端）：追加一行 `reanchor`，記錄斷點的 `seq`、原因與現有全部位元組的雜湊，並更新錨點。
-4. 以實體尾端的 `seq`、`hash` 封存新行 → 新行寫入新狀態的 `audit_head` → 替換狀態檔 → 追加新行並 flush。
+- `valid`：`unconfirmed` 的每一行都完整存在且雜湊相符，其後只有鏈結正確、以 LF 結尾的 `refusal` 行。
+- `pending`：檔尾缺少 `unconfirmed` 的部分或全部位元組（缺行、半行），且缺少的部分恰是它的後綴；或錨點之後最後一個 `refusal` 行被截成半行。
+- `broken`：其他情況。
 
-失敗語意：第 4 步在替換狀態檔之前失敗 → 未提交，回原錯誤。替換之後追加或 flush 失敗 → `E_PARTIAL`（`committed: true`、`revision`、`retryable: false`）；此時 nonce 已消耗，同一 token 再送回 `replayed`；下一次寫入由第 2 步補齊。回覆遺失時，呼叫者先查狀態與 `nas audit verify`，不得重送。
+判定本身不寫檔。dry-run、被拒的請求、提交點之前失敗的請求，在任何鏈尾狀態下都不改動 `state.json` 與 `audit.jsonl` 的任何位元組。
 
-錨點之後的 `refusal` 行若被截成半行：下一次寫入先補一個 LF，該殘缺行佔一個 `seq`，其位元組照常進入下一行的 `prev`；`audit.verify` 以 warn 回報 `torn_unanchored_line`。
+**補齊只發生在兩處：**
+
+(a) **實際提交的寫入。** 4.4 的全部裁決通過、`apply()` 成功之後：以「補齊後的鏈尾」封存新行（`unconfirmed` 的內容已在狀態內，不需先寫檔即可算出 `prev` 與 `seq`）→ 新狀態的 `unconfirmed` 設為「尚缺的舊行 + 新行」→ 替換狀態檔（**提交點**）→ 以一次追加寫入缺少的位元組與新行並 flush。鏈尾為 `valid` 時，新狀態的 `unconfirmed` 只有新行。殘缺的 `refusal` 半行在這次追加中先補一個 LF；該行佔一個 `seq`，其位元組照常進入新行的 `prev`，`audit.verify` 以 warn 回報 `torn_unanchored_line`。
+
+(b) **`nas audit repair`。** CLI 內建，MCP 不可達，不需終端（只重現已提交的位元組）。排他鎖內：鏈尾為 `pending` 時只追加 `unconfirmed` 缺少的位元組；`valid` 時不寫檔；`broken` 時拒絕。它不補 LF、不寫新行、不改狀態。
+
+補齊只重現 `unconfirmed` 內已提交的行，不重做任何領域變更。
+
+**`broken`** → 寫入回 `E_PRECONDITION`／`audit_chain_broken`，讀取與 `audit.verify` 照常。復原途徑是 `nas audit reanchor`（需終端）：追加一行 `reanchor`，記錄斷點的 `seq`、原因與現有全部位元組的雜湊，並更新錨點。
+
+失敗語意：提交點之前失敗 → 未提交，回原錯誤，檔案位元組不變（即使鏈尾為 `pending`）。替換之後追加或 flush 失敗 → `E_PARTIAL`（`committed: true`、`revision`、`retryable: false`）；此時 nonce 已消耗，同一 token 再送回 `replayed`；之後由下一次實際提交的寫入或 `nas audit repair` 補齊。回覆遺失時，呼叫者先查狀態與 `nas audit verify`，不得重送。
 
 ### 6.3 `audit.verify`、doctor `audit.chain`
 
@@ -187,7 +196,7 @@ write 級操作不需要 token，流程同 ADR-001 §5.2，另加第 0 步與第
 |---|---|
 | 錨點及之前任何一行被修改、刪除、插入、調換 | 能改寫 `state.json` 並重算整段雜湊的人 |
 | 已錨定的尾端被截斷 | 錨點之後的 `refusal` 尾端被截去 |
-| 錨點之後的行鏈結不連續；待補齊的尾端（回報為 `pending_tail`，非完整） | 狀態與稽核一起被還原到同一份舊快照 |
+| 錨點之後的行鏈結不連續；待補齊的尾端（回報為 `pending_tail`，非完整，提示 `nas audit repair`） | 狀態與稽核一起被還原到同一份舊快照 |
 
 `nas audit verify`：完整 exit 0；有斷點 `E_PRECONDITION`（7），`details` 含第一個斷點的 `seq` 與原因。遷移前的舊段落只回報其位元組雜湊是否相符與遷移時記錄的缺口，標為「鏈起點之前，未驗證」。
 
@@ -202,6 +211,8 @@ write 級操作不需要 token，流程同 ADR-001 §5.2，另加第 0 步與第
 
 規則：沿用既有的排他鎖；不建立目錄、鎖檔、稽核檔或金鑰；不遞增 `revision`、不更新 `audit_head`；內容為 capability、`caller`、actor、`code`、`reason`、遮蔽後的 input，不含 token 與機密。取鎖或追加失敗時，回應保留原拒絕碼，另加警告 `W_REFUSAL_NOT_RECORDED`，不轉為 `E_PARTIAL`。
 
+拒絕行只能追加在 `valid` 的鏈尾。鏈尾為 `pending` 或 `broken` 時**不補齊、不追加**：保留原拒絕碼，加上 `W_REFUSAL_NOT_RECORDED`（`reason` 為 `audit_tail_pending` 或 `audit_chain_broken`），檔案位元組不變。
+
 不記錄：read／write 級的任何失敗、input 驗證失敗、機密 capability 經 MCP 被拒（input 未解碼）、所有 dry-run、`E_PRECONDITION`、`E_BUSY`、領域錯誤、未初始化或損毀或 v1 的 profile。ADR-001 的 G7、G8、G9 維持「不產生任何檔案、既有檔案位元組不變」。
 
 ## 7. 狀態 v2 與遷移
@@ -213,14 +224,16 @@ v2 在 v1 之上新增：`next_uid`、各資源的 `uid`、`users`、`groups`、
 **`nas migrate`**：CLI 內建，MCP 不可達，不需終端（純新增、不刪資料）。在 v1 既有的排他鎖內：
 
 1. 準備（未提交，v1 保持可讀）：確認 v1 狀態健康；掃描舊稽核檔，記下位元組長度 L、`[0, L)` 的 SHA-256、行數、末行是否缺 LF、依 revision 判定的原有缺口清單。稽核檔不存在或為空時 L = 0。
-2. **提交點**：以原子替換寫入 v2 狀態。`revision` 不變；依原順序為既有 share 配發 `uid`；`key_generation = 1`；`legacy_audit` 保存第 1 步的全部資料；`audit_head` 為 `chain_start` 行（`seq = 1`、`revision` 為 v1 的 revision、`prev` 為舊段雜湊、另記 `legacy_bytes = L`）。
-3. 收尾：舊段末行缺 LF 時先補 LF；追加 `chain_start` 行；執行金鑰建立程序。
+2. **提交點**：以原子替換寫入 v2 狀態。`revision` 不變；依原順序為既有 share 配發 `uid`；`key_generation = 1`；`legacy_audit` 保存第 1 步的全部資料；`audit_head.unconfirmed` 為 `chain_start` 行（`seq = 1`、`revision` 為 v1 的 revision、`prev` 為舊段雜湊、另記 `legacy_bytes = L`）；舊段末行缺 LF 時，需補的那個 LF 視為該行待落盤位元組的前置部分。
+3. 收尾（僅首次執行）：追加待落盤的位元組（必要的 LF 與 `chain_start` 行）；執行金鑰建立程序。
 
 舊位元組原樣保留（含非 ASCII），鏈起點只記錄其雜湊，不替歷史背書；原有缺口由 `audit.verify` 與 doctor 持續報告為遷移前缺口。
 
-失敗語意：提交點之前失敗 → v1 檔案位元組不變、無金鑰檔、可重試。提交點之後失敗 → v2 已生效，回 `E_PARTIAL`；重跑 `nas migrate` 是冪等的收尾（補行依 6.2 第 2 步，金鑰依第 5 節）。已是 v2 時重跑為成功且不寫檔。與 v1 寫入者並行時由同一把鎖排序，寫入者在提交點之後取得鎖會得到 older 錯誤。
+失敗語意：提交點之前失敗 → v1 檔案位元組不變、無金鑰檔、可重試。提交點之後失敗 → v2 已生效，回 `E_PARTIAL`。
 
-**`nas init`**（v2）：建立 revision 0 的 v2 狀態與只含 `chain_start` 的稽核檔，然後建立金鑰。`init` 後的 `revision` 仍為 0。
+**對 v2 重跑 `nas migrate`** 只做一件事：依狀態內保存的行補齊遷移的稽核尾端（等同 6.2(b)）。它**永不建立金鑰**。結果分三種：稽核尾端完整且金鑰健康 → 成功，不改動任何檔案；稽核尾端缺漏 → 補齊後依金鑰狀態回報；金鑰缺失 → `E_PRECONDITION`／`key_missing`，提示由人執行 `nas key rotate`（第 5 節）。與 v1 寫入者並行時由同一把鎖排序，寫入者在提交點之後取得鎖會得到 older 錯誤。
+
+**`nas init`**（v2）：建立 revision 0 的 v2 狀態與只含 `chain_start` 的稽核檔，然後建立金鑰。`init` 後的 `revision` 仍為 0。金鑰建立失敗時的處理同上：回 `E_PARTIAL`，以 `nas key rotate` 復原。
 
 ## 8. 機密輸入
 
@@ -265,10 +278,10 @@ v2 在 v1 之上新增：`next_uid`、各資源的 `uid`、`users`、`groups`、
 | H11 | 控制終端確認（偽終端驅動；無法自動化時為有紀錄的人工步驟，另一方重現）；含 stdout 重導向、`--json`、`--password-stdin` 的組合 | 僅在條件成立且名稱正確時執行 |
 | H12 | 改一個位元、錯誤金鑰重簽、截短 | `signature`、`malformed` |
 | H13 | 寬鬆父目錄下建立金鑰、事後加入其他主體、不支援 ACL、金鑰消失、`key rotate`（含中斷）、建立過程失敗 | 各回對應 reason；不留含機密的檔案；rotate 後舊 token 與核准全失效 |
-| H14 | 已錨定的歷史：改一行、刪一行、調換、截斷尾端。部分追加：缺尾、半行、行完整但 flush 報錯，各接重啟、同 token 重送、下一個合法操作。另記錄不可檢出的三種情形；無鎖、不可讀時 | 指出正確 `seq`；補齊後鏈完整；重送為 `replayed`；不可檢出情形有測試佐證；不回報完整 |
-| H15 | 三種情境分別比對檔案位元組：高風險 dry-run、G9（read 上限拒絕 write）、高風險請求被拒 | 前兩者位元組不變；第三者只多一行 `refusal`。稽核檔不存在時不建立並帶警告 |
+| H14 | 已錨定的歷史：改一行、刪一行、調換、截斷尾端。部分追加：缺尾、半行、行完整但 flush 報錯，各接重啟。**鏈尾待補期間**依序執行並逐位元比對 `state.json` 與 `audit.jsonl`：高風險 dry-run、同 token 重送、被拒的高風險請求、以故障注入使其在提交點之前失敗的寫入；然後分別以下一個合法寫入與 `nas audit repair` 補齊。另記錄不可檢出的三種情形；無鎖、不可讀時 | 指出正確 `seq`；待補期間四種請求後位元組完全不變；同 token 重送為 `replayed`；補齊只重現已提交的行，之後鏈完整；`repair` 在 `valid` 時不寫檔；不可檢出情形有測試佐證；不回報完整 |
+| H15 | 分別逐位元比對：高風險 dry-run、G9（read 上限拒絕 write）、高風險請求被拒（鏈尾 `valid`）、高風險請求被拒（鏈尾 `pending`）、高風險請求被拒（稽核檔不存在） | 前兩者不變；鏈尾 `valid` 時只多一行 `refusal`；`pending` 時不變、保留原拒絕碼並帶 `W_REFUSAL_NOT_RECORDED`／`audit_tail_pending`；稽核檔不存在時不建立並帶警告 |
 | H16 | 以標記字串執行 `user password set`（四個管道）；失敗路徑（型別錯、未知欄位、超限、CRLF、無效 UTF-8）；行內 JSON；MCP 直接點名 | stdout、stderr、稽核、狀態、plan、解碼後的 token payload、錯誤 details 全部零命中 |
-| H17 | 對第一批產生的 v1 fixture 遷移：(i) 提交前故障；(ii) 提交後故障再重跑；(iii) 雙 migrate、與 v1 寫入者並行、重啟。fixture 含：無稽核檔、空檔、末行無 LF、已有缺口、非 ASCII | (i) v1 位元組不變、無金鑰；(ii) `E_PARTIAL` 後冪等收尾；(iii) 結果一致；舊缺口被如實報告 |
+| H17 | 對第一批產生的 v1 fixture 遷移：(i) 提交前故障；(ii-a) 提交後稽核尾端追加故障，再重跑 migrate；(ii-b) 提交後金鑰建立故障，再重跑 migrate，再 `nas key rotate`；(iii) 完整遷移後重跑；(iv) 雙 migrate、與 v1 寫入者並行、重啟。fixture 含：無稽核檔、空檔、末行無 LF、已有缺口、非 ASCII | (i) v1 位元組不變、無金鑰；(ii-a) `E_PARTIAL`，重跑只補上已保存的行；(ii-b) `E_PARTIAL`，重跑回 `key_missing` 且不建立任何金鑰檔，rotate 後高風險操作可用；(iii) 檔案位元組不變；(iv) 結果一致；舊缺口被如實報告 |
 | H18 | 未升級的 v1：讀取、v2 查詢、寫入、doctor | 讀取成功；其餘 older；doctor warn；不建立任何檔案 |
 | H19 | 使用者 `rw` 而群組 `deny`；移出 `deny` 群組後；`user.delete` 後的引用；同名重建；內建物件；只有 destructive 權限時執行 `group.delete` | `none` → `rw`；無殘留引用；重建者權限為空；`E_PRECONDITION`；`E_PERMISSION_DENIED` |
 | H20 | MCP：預設啟動、`--max-risk destructive`、profile `deny`、直接點名、機密 capability | 列表與拒絕皆正確；`inputSchema` 含 `confirm_token` |
@@ -307,7 +320,7 @@ X2-02：同一平台、相同資料、同一建置設定下，比較第一批與
 | C2-05 | ops：`share.permission.*` 與指紋測試表 | codex | GPT-6.2 Sol high | C2-04 | `codex/dev` |
 | L2-00 | elicitation spike（隔離 crate，真實子行程，含等待期間政策改變與逾期）；偽終端驅動可行性 | claude | Sonnet 5.5 | F2-01 | `claude/dev` |
 | L2-01 | `LocalInvoker`：4.4 全部、政策重讀、拒絕稽核；以記憶體 backend 測 4.2 全表 | claude | Opus 5.5 | M2-0 | `claude/dev` |
-| L2-02 | CLI：`--confirm-token`、控制終端確認、`nas approve`、`nas migrate`、`nas key rotate`、`nas audit verify／reanchor`、第 1 節文字進 help | claude | Opus 5.5 | L2-01 | `claude/dev` |
+| L2-02 | CLI：`--confirm-token`、控制終端確認、`nas approve`、`nas migrate`、`nas key rotate`、`nas audit verify／repair／reanchor`、第 1 節文字進 help | claude | Opus 5.5 | L2-01 | `claude/dev` |
 | L2-03 | CLI 機密輸入與不回顯 | claude | Sonnet 5.5 | M2-0 | `claude/dev` |
 | L2-04 | MCP：高風險投影、機密排除、`--approval`；條件式接上 elicitation | claude | Opus 5.5 | L2-01、L2-00 | `claude/dev` |
 | L2-05 | doctor：`audit.chain`、`token.key`、`clock.regression`、`state.file` 升級提示；`audit.verify` | claude | Sonnet 5.5 | M2-0 | `claude/dev` |
@@ -338,10 +351,9 @@ X2-02：同一平台、相同資料、同一建置設定下，比較第一批與
 Agreed-by: claude (Fable 5.2 draft, Opus 5.5 reviewed) — 2026-12-07
 Agreed-by: codex —
 
-## B2-D2 簽署前必改（GPT-6.2 Astra）
+## B2-D2 必改已處理
 
-審查基準為 `f2a66bb`。同意第 4.3 節的 `c1` 受限正規化、K17 的 `nasone/v2-draft` 和第 9 節隔離的測試核准者。同帳號 mock 安全邊界與 §6.4 已核定的拒絕稽核範圍均採納。
+Astra 於 `a8abd67` 在本檔文末列出兩項簽署前必改（原文保留在該 commit 的歷史中）。兩項均已併入正文：
 
-1. **補齊稽核尾端須遵守唯讀與拒絕稽核的界線（§4.4、§6.2、H14／H15）。** §4.4 第 0 步目前在政策與 token 裁決前就補尾，簽發代幣的 dry-run 也執行該步。請將第 0 步改為唯讀判定鏈尾狀態。dry-run 或未獲准的執行不得補錄。§6.4 的拒絕行只可追加在已有效的鏈尾。待補尾時保留原拒絕碼，略過追加並提供警告。在維持「未提交的請求不寫檔」的前提下，將補尾指定為明確維護命令的行為，或定義可證明未提交時零改動的恢復順序。補尾只重現已提交的行。H14／H15 加測鏈尾待補時對 dry-run、拒絕及提交前失敗的逐位元比對，並保留同 token 重送回 `replayed` 的驗收。
-
-2. **確定已提交 v2 缺鑰時的復原入口（K15、§5、§7、H17）。** §5 規定 init／migrate 提交後缺鑰由終端 `nas key rotate` 補救，§7 卻同時允許免終端的 `nas migrate` 重跑時補建金鑰，又規定 v2 重跑不寫檔。建議讓 `nas migrate` 重跑只按已保存的行收尾遷移稽核。v2 已提交且金鑰缺失時回 `E_PRECONDITION`／`key_missing`，由人執行 `nas key rotate` 復原。已完整遷移且金鑰健康時重跑保持檔案不變。K15 同步區分 init／migrate 提交後建立金鑰，以及 rotate 提交前準備受保護的 `.next`、提交後啟用。H17 分別驗證稽核尾端缺漏與提交後缺鑰。
+1. **補齊稽核尾端遵守唯讀與拒絕稽核的界線** → K13、§4.4（第 0 步改為唯讀判定、第 8 步的提交點、簽發段落）、§6.2（全節改寫：`unconfirmed`、鏈尾三態、補齊只在實際提交之後或 `nas audit repair`）、§6.4（拒絕行只追加在 `valid` 鏈尾）、H14、H15、L2-02。
+2. **v2 已提交而金鑰缺失時的單一復原入口** → K15、§5（init 與首次 migrate、`nas key rotate`）、§7（對 v2 重跑 `nas migrate`、`nas init`）、H17。
