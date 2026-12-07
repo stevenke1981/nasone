@@ -558,6 +558,44 @@ fn audit_verify_exits_7_on_a_break_and_reanchor_needs_the_terminal() {
 }
 
 #[test]
+fn reanchor_verifies_a_missing_audit_file_as_empty() {
+    let h = Harness::v2("reanchor-missing");
+    // One commit after the genesis line, so the anchor cannot be replayed
+    // from nothing.
+    let token = issue(&h);
+    let mut i = h.interactive(&["media"]);
+    let o = i.run(&["share", "delete", "media", "--confirm-token", &token]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    // The whole audit.jsonl is gone: the backend reports E_NOT_FOUND.
+    i.mem().edit_audit(|a, exists| {
+        a.clear();
+        *exists = false;
+    });
+    i.mem()
+        .set_audit_read_error(Some(NasError::not_found("audit.jsonl does not exist")));
+    i.answer(&["default"]);
+    let o = i.run(&["audit", "reanchor"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("reanchored  true"), "{}", o.stdout);
+    assert!(i.transcript().contains("is broken"), "{}", i.transcript());
+    assert_eq!(i.maint().calls(), ["reanchor_audit"]);
+}
+
+#[test]
+fn reanchor_passes_other_audit_read_errors_through() {
+    let h = Harness::v2("reanchor-read-error");
+    h.mem()
+        .set_audit_read_error(Some(NasError::backend("audit.jsonl: access denied")));
+    let i = h.interactive(&["default"]);
+    let o = i.run(&["audit", "reanchor"]);
+    assert_ne!(o.code, 0, "{}", o.stdout);
+    assert!(o.stderr.contains("E_BACKEND"), "{}", o.stderr);
+    assert!(o.stderr.contains("access denied"), "{}", o.stderr);
+    assert!(!i.transcript().contains("is broken"), "{}", i.transcript());
+    assert!(i.maint().calls().is_empty());
+}
+
+#[test]
 fn init_uses_the_v2_entry_point() {
     let h = Harness::v2("init");
     let o = h.run(&["init", "--seed", "empty"]);
