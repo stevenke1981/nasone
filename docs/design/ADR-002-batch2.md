@@ -198,7 +198,7 @@ write 級操作不需要 token，流程同 ADR-001 §5.2，另加第 0 步與第
 - profile 已初始化，狀態為健康的 v2，稽核檔存在且鏈尾有效（即 init 或 migrate 已建立鏈）；
 - 請求針對 destructive／admin capability，非 dry-run，input 已通過驗證；
 - 被拒原因為：`E_PERMISSION_DENIED`（政策）、`E_CONFIRMATION_REQUIRED`（`token_missing`、`approval_pending`）、`E_PLAN_INVALID`、`E_PLAN_STALE`。
-  〔待使用者確認〕使用者核定的列舉為「缺 token、缺人類核准、權限不足」；最後兩個錯誤碼（偽造、重放、過期、狀態已變）是本檔的延伸解讀。若不同意，移除這兩項，其餘不變。
+  〔使用者已核定，2026-12-07〕除「缺 token、缺人類核准、權限不足」外，`E_PLAN_INVALID`、`E_PLAN_STALE`（偽造、重放、過期、狀態已變、政策已變）也記錄，讓重用或竄改 token 的嘗試留下紀錄。
 
 規則：沿用既有的排他鎖；不建立目錄、鎖檔、稽核檔或金鑰；不遞增 `revision`、不更新 `audit_head`；內容為 capability、`caller`、actor、`code`、`reason`、遮蔽後的 input，不含 token 與機密。取鎖或追加失敗時，回應保留原拒絕碼，另加警告 `W_REFUSAL_NOT_RECORDED`，不轉為 `E_PARTIAL`。
 
