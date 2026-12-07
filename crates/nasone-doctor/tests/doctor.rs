@@ -974,8 +974,9 @@ fn concurrent_writer_never_causes_a_false_audit_gap() {
                         }
                         Err(e) => {
                             return Err(format!(
-                                "write {i} failed after {attempts} busy retries, last revision {}: {e:?}",
-                                progress.load(Ordering::SeqCst)
+                                "write s{i} failed after {attempts} busy retries (cap 60), {} writes done, {} busy retries in total: {e:?}",
+                                progress.load(Ordering::SeqCst),
+                                busy_retries.load(Ordering::SeqCst)
                             ));
                         }
                     }
@@ -1000,9 +1001,25 @@ fn concurrent_writer_never_causes_a_false_audit_gap() {
             category: None,
             check: Some("audit.gap".into()),
         };
-        let r = run_checks(&cx, &default_checks(), &filter).unwrap();
+        let state = || {
+            format!(
+                "iteration {iterations}, writer revision {} of 60, {} busy retries, {oks} ok so far, writer finished: {}",
+                progress.load(Ordering::SeqCst),
+                busy_retries.load(Ordering::SeqCst),
+                writer.is_finished()
+            )
+        };
+        let r = match run_checks(&cx, &default_checks(), &filter) {
+            Ok(r) => r,
+            Err(e) => panic!("run_checks failed ({}): {e:#?}", state()),
+        };
         let c = &r.checks[0];
-        assert_ne!(c.status, CheckStatus::Warn, "false gap: {c:#?}");
+        assert_ne!(
+            c.status,
+            CheckStatus::Warn,
+            "false gap ({}): {c:#?}",
+            state()
+        );
         if c.status == CheckStatus::Ok {
             oks += 1;
         }
@@ -1017,12 +1034,28 @@ fn concurrent_writer_never_causes_a_false_audit_gap() {
         "writer done: {iterations} doctor runs, {oks} ok, {} busy retries",
         busy_retries.load(Ordering::SeqCst)
     );
-    assert!(oks > 0, "doctor never obtained a snapshot");
+    assert!(
+        oks > 0,
+        "doctor never obtained a snapshot in {iterations} runs ({} busy retries)",
+        busy_retries.load(Ordering::SeqCst)
+    );
     // Quiescent: all 60 audit lines match revision 60.
     let cx = DoctorCtx::new(backend.as_ref(), tmp.path(), "default");
-    let r = run_checks(&cx, &default_checks(), &DoctorFilter::default()).unwrap();
-    assert_eq!(status(&r, "audit.gap"), CheckStatus::Ok);
-    assert_eq!(find(&r, "audit.gap").evidence["state_revision"], 60);
+    let r = match run_checks(&cx, &default_checks(), &DoctorFilter::default()) {
+        Ok(r) => r,
+        Err(e) => panic!("quiescent run_checks failed: {e:#?}"),
+    };
+    let gap = find(&r, "audit.gap");
+    assert_eq!(
+        gap.status,
+        CheckStatus::Ok,
+        "quiescent audit.gap after {iterations} runs, {} busy retries: {gap:#?}",
+        busy_retries.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        gap.evidence["state_revision"], 60,
+        "quiescent audit.gap evidence: {gap:#?}"
+    );
 }
 
 #[test]
