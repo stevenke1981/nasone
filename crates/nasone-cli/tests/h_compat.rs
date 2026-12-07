@@ -341,6 +341,11 @@ fn h24_xtask_accept_runs_the_gate_suites() {
         "h_compat",
         "h_terminal",
         "h_elicit",
+        // M2-2 (X2-01b)
+        "h_access",
+        "h_secret",
+        "h_surface",
+        "h_skills",
     ] {
         assert!(
             text.contains(&format!("\"{t}\"")),

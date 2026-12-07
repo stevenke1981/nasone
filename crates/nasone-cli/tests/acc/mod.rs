@@ -8,6 +8,7 @@
 pub mod mcp_common;
 
 pub mod high;
+pub mod ident;
 #[cfg(windows)]
 pub mod pty;
 
