@@ -1259,9 +1259,11 @@ pub enum RegistryError {
         /// JSON pointer of the marker in the output schema.
         pointer: String,
     },
-    /// A high-risk capability has a non-integer number field (canonical
-    /// JSON `c1` admits integers only, ADR-002 §4.3).
-    NumberInHighRisk {
+    /// A write-kind capability (write, destructive or admin) has a
+    /// non-integer number field. Every committed change is audited and its
+    /// input is token-bound as canonical JSON `c1`, which admits integers
+    /// only (ADR-002 §4.3, §6.1).
+    NonIntegerNumber {
         /// Capability id.
         id: String,
         /// Field.
@@ -1334,9 +1336,9 @@ impl fmt::Display for RegistryError {
             RegistryError::SecretInOutput { id, pointer } => {
                 write!(f, "`{id}`: output schema marks `{pointer}` secret")
             }
-            RegistryError::NumberInHighRisk { id, field } => write!(
+            RegistryError::NonIntegerNumber { id, field } => write!(
                 f,
-                "`{id}`: high-risk input field `{field}` may not be a non-integer number"
+                "`{id}`: input field `{field}` of a write capability may not be a non-integer number"
             ),
             RegistryError::NoExamples { id } => write!(f, "`{id}`: at least one example required"),
             RegistryError::InvalidExample { id, title, reason } => {
@@ -1453,8 +1455,8 @@ impl Registry {
                     field: field.name.clone(),
                 });
             }
-            if d.spec.risk.is_high() && field.kind == FieldKind::Number {
-                return Err(RegistryError::NumberInHighRisk {
+            if d.spec.risk > Risk::Read && field.kind == FieldKind::Number {
+                return Err(RegistryError::NonIntegerNumber {
                     id: sid(),
                     field: field.name.clone(),
                 });
@@ -2740,23 +2742,35 @@ mod tests {
     }
 
     #[test]
-    fn high_risk_inputs_are_integer_only() {
+    fn write_inputs_are_integer_only() {
         let r = Registry::new();
-        for risk in [Risk::Destructive, Risk::Admin] {
+        for risk in [Risk::Write, Risk::Destructive, Risk::Admin] {
             let d = write_desc::<FloatInput, Out>("a.b", risk, EX_NAME);
             assert_eq!(
                 r.check(&d).map(|_| ()),
-                Err(RegistryError::NumberInHighRisk {
+                Err(RegistryError::NonIntegerNumber {
                     id: "a.b".into(),
                     field: "ratio".into()
-                })
+                }),
+                "{risk}"
             );
             let d = write_desc::<IntInput, Out>("a.b", risk, EX_NAME);
             assert!(r.check(&d).is_ok(), "{risk}");
         }
-        // write level may keep non-integer numbers
-        let d = write_desc::<FloatInput, Out>("a.b", Risk::Write, EX_NAME);
+        // read capabilities are never audited and may keep them
+        let d = CapabilityDescriptor::new::<FloatInput, Out>(
+            spec("a.b", Risk::Read, EX_NAME),
+            CapabilityKind::Read,
+        );
         assert!(r.check(&d).is_ok());
+        assert_eq!(
+            RegistryError::NonIntegerNumber {
+                id: "a.b".into(),
+                field: "ratio".into()
+            }
+            .to_string(),
+            "`a.b`: input field `ratio` of a write capability may not be a non-integer number"
+        );
     }
 
     #[test]
