@@ -669,3 +669,48 @@ fn h21_the_secret_capability_is_never_offered_for_elicitation() {
     assert!(root.snapshot() == before);
     finish_expecting_prompts(p, 0);
 }
+
+#[test]
+fn h21_a_large_plan_shows_every_affected_and_removed_item_in_the_prompt() {
+    // X2-02-01: the prompt used to list only the first 20 items of each
+    // list. 25 permission entries for `alice` make `user.delete` cascade 25
+    // removals; the human must see all of them, the last one included.
+    use acc::ident::{perm_set, share_create, user_create};
+    const N: usize = 25;
+    let root = Root::v2("h21l", &[]);
+    let st = root.state();
+    user_create(&st, "alice");
+    let shares: Vec<String> = (0..N).map(|i| format!("s{i:02}")).collect();
+    for s in &shares {
+        share_create(&st, s);
+        perm_set(&st, s, "user", "alice", "rw");
+    }
+
+    let mut p = start(&root, json!({"elicitation": {}}));
+    let tool = "nas_user_delete";
+    let tok = token_of(&acc::envelope(
+        &p.call_tool(tool, json!({"name": "alice", "dry_run": true})),
+    ));
+    call_tool_start(
+        &mut p,
+        CALL,
+        tool,
+        json!({"name": "alice", "confirm_token": tok}),
+    );
+    let req = wait_request(&mut p, "elicitation/create");
+    let msg = req["params"]["message"].as_str().expect("message");
+    assert!(msg.contains("user alice"), "prompt lacks the user: {msg}");
+    for s in &shares {
+        let item = format!("permission {s}/user/alice");
+        assert!(msg.contains(&item), "prompt lacks {item:?}: {msg}");
+    }
+    assert!(!msg.contains("more"), "nothing is summarised away: {msg}");
+    assert!(!msg.contains(&tok), "the token is never shown");
+    answer(&mut p, &req, "accept");
+    let env = finish(&mut p, CALL);
+    assert_eq!(env["ok"], json!(true), "{env}");
+    for s in &shares {
+        assert_eq!(entries(&st, s), vec![], "{s} keeps no entry for alice");
+    }
+    finish_expecting_prompts(p, 1);
+}
