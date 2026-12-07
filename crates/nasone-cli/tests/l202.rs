@@ -408,10 +408,13 @@ fn no_change_plan_is_confirmed_at_the_terminal_with_the_capability_id() {
             "{}",
             o.stdout
         );
-        // Redeemed as `Unchanged`: no revision, no commit line.
-        assert_eq!(w.mem().state().revision, 0);
-        assert_eq!(kinds(&w), ["chain_start", "refusal"], "only the mismatch");
-        assert_eq!(w.mem().files().0, files.0, "state bytes unchanged");
+        // Redeemed with `changed: false`, but the token is spent: the
+        // commit consumes its nonce (ADR-002 §4.4 step 8), so the revision
+        // advances and one `commit` line follows the mismatch's refusal.
+        assert_eq!(w.mem().state().revision, 1);
+        assert_eq!(w.mem().state().consumed_nonces.len(), 1);
+        assert_eq!(kinds(&w), ["chain_start", "refusal", "commit"]);
+        assert_ne!(w.mem().files().0, files.0, "the nonce is recorded");
     }
 }
 
@@ -438,7 +441,8 @@ fn no_change_plan_is_approved_and_redeemed_as_unchanged() {
         assert_eq!(h.mem().state().approvals.len(), 1);
         assert_eq!(kinds(&h), ["chain_start", "approval"]);
         let revision = h.mem().state().revision;
-        // An agent (no terminal) redeems it: `Unchanged`, nothing committed.
+        // An agent (no terminal) redeems it: `changed: false`, and the
+        // commit spends the token (ADR-002 §4.4 step 8).
         h.terminal = None;
         h.tty = false;
         h.stderr_tty = false;
@@ -447,8 +451,19 @@ fn no_change_plan_is_approved_and_redeemed_as_unchanged() {
         let o = h.run(&redeem);
         assert_eq!(o.code, 0, "{i}: {}", o.stdout);
         assert_eq!(o.json()["data"]["changed"], false);
-        assert_eq!(h.mem().state().revision, revision, "no commit");
-        assert_eq!(kinds(&h), ["chain_start", "approval"], "nothing audited");
+        assert_eq!(h.mem().state().revision, revision + 1, "nonce committed");
+        assert!(
+            h.mem().state().approvals.is_empty(),
+            "ledger record removed"
+        );
+        assert_eq!(kinds(&h), ["chain_start", "approval", "commit"]);
+        // The same token again is replayed (step 5), not a second success.
+        let o = h.run(&redeem);
+        assert_eq!(o.code, 6, "{i}: {}", o.stdout);
+        assert_eq!(o.json()["error"]["code"], "E_PLAN_INVALID");
+        assert_eq!(o.json()["error"]["details"]["reason"], "replayed");
+        assert_eq!(h.mem().state().revision, revision + 1);
+        assert_eq!(kinds(&h), ["chain_start", "approval", "commit", "refusal"]);
     }
 }
 

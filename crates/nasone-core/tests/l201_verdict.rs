@@ -1407,15 +1407,29 @@ fn an_already_satisfied_change_is_unchanged() {
     let tok = issue(&h, "share.seal", media());
     assert!(exec(&h, "share.seal", media(), Some(&tok), true).ok);
     assert_eq!(h.backend.state().revision, 1);
-    let tok = issue(&h, "share.seal", media());
-    let before = h.backend.files();
-    let env = exec(&h, "share.seal", media(), Some(&tok), true);
-    assert!(env.ok, "{env:?}");
-    assert_eq!(env.meta.revision, Some(1));
-    assert_eq!(h.backend.files(), before, "unchanged writes nothing");
     // still verified: without approval it is approval_pending
+    let tok = issue(&h, "share.seal", media());
     let env = exec(&h, "share.seal", media(), Some(&tok), false);
     assert_eq!(reason(&env).as_deref(), Some("approval_pending"));
+    let shares = serde_json::to_value(&h.backend.state().shares).unwrap();
+    let env = exec(&h, "share.seal", media(), Some(&tok), true);
+    assert!(env.ok, "{env:?}");
+    // ADR-002 §4.4 step 8 has no exception for an empty plan: the redeem
+    // commits the nonce (revision + 1, one `commit` line), no resource.
+    assert_eq!(env.meta.revision, Some(2));
+    assert_eq!(
+        serde_json::to_value(&h.backend.state().shares).unwrap(),
+        shares,
+        "no resource change"
+    );
+    let line = h.backend.audit_lines().pop().unwrap();
+    assert_eq!(line["kind"], "commit");
+    assert_eq!(line["revision"], 2);
+    assert_eq!(line["capability"], "share.seal");
+    // the token is spent: a second redeem is replayed (step 5)
+    let env = exec(&h, "share.seal", media(), Some(&tok), true);
+    assert_eq!(reason(&env).as_deref(), Some("replayed"));
+    assert_eq!(h.backend.state().revision, 2);
 }
 
 #[test]

@@ -62,7 +62,46 @@ fn placeholder(f: &InputField) -> String {
     }
 }
 
-/// `nas share create <NAME> --volume <string> [--description <string>]`.
+/// The usage piece of a secret field: its two mutually exclusive sources
+/// (ADR-002 §8). `--x-stdin` takes no value; `--x-file` takes a path.
+fn secret_piece(f: &InputField) -> String {
+    let flags = f.flags();
+    match flags.as_slice() {
+        [stdin, file] => format!("({stdin} | {file} <path>)"),
+        _ => flags.join(" | "),
+    }
+}
+
+/// The CLI flags of a field for the field table, without the outer
+/// backticks: a secret's file source shows its `<path>` value.
+fn flag_cell(f: &InputField) -> String {
+    let flags = f.flags();
+    match flags.as_slice() {
+        [stdin, file] if f.secret => format!("{stdin}`, `{file} <path>"),
+        _ => flags.join("`, `"),
+    }
+}
+
+/// Whether the capability is reachable over MCP. A capability with secret
+/// input is CLI-only and never listed by `tools/list` (ADR-002 §3, §8).
+fn on_mcp(cap: &CatalogCapability) -> bool {
+    !cap.fields.iter().any(|f| f.secret)
+}
+
+/// What the tables show for a CLI-only capability.
+const NOT_ON_MCP: &str = "— (not available over MCP)";
+
+/// The MCP tool cell of a commands table.
+fn mcp_cell(cap: &CatalogCapability) -> String {
+    if on_mcp(cap) {
+        format!("`{}`", cap.mcp_tool)
+    } else {
+        NOT_ON_MCP.to_owned()
+    }
+}
+
+/// `nas share create <NAME> --volume <string> [--description <string>]`;
+/// a secret field renders as `(--password-stdin | --password-file <path>)`.
 fn usage(cap: &CatalogCapability) -> String {
     let mut u = cap.cli.clone();
     for p in &cap.positional {
@@ -75,7 +114,9 @@ fn usage(cap: &CatalogCapability) -> String {
     {
         let flag = f.flags().first().cloned().unwrap_or_default();
         let value = placeholder(f);
-        let mut piece = if value.is_empty() {
+        let mut piece = if f.secret {
+            secret_piece(f)
+        } else if value.is_empty() {
             flag
         } else if f.array {
             format!("{flag} {value}...")
@@ -172,18 +213,19 @@ pub fn render_capabilities(catalog: &Catalog) -> String {
     );
     t.push_str(
         "Every capability is available as a `nas` CLI command and as an MCP tool with the \
-         same input and the same output envelope. Write capabilities accept `--dry-run` on \
+         same input and the same output envelope, except capabilities with secret input, which \
+         are CLI-only and not available over MCP. Write capabilities accept `--dry-run` on \
          the CLI and `\"dry_run\": true` in MCP arguments.\n\n",
     );
     t.push_str("| Capability | CLI | MCP tool | Risk |\n|---|---|---|---|\n");
     for c in &catalog.capabilities {
         let _ = writeln!(
             t,
-            "| [`{id}`](#{anchor}) | `{cli}` | `{tool}` | {risk} |",
+            "| [`{id}`](#{anchor}) | `{cli}` | {tool} | {risk} |",
             id = c.id,
             anchor = c.id.replace('.', ""),
             cli = c.cli,
-            tool = c.mcp_tool,
+            tool = mcp_cell(c),
             risk = c.risk.as_str()
         );
     }
@@ -191,7 +233,11 @@ pub fn render_capabilities(catalog: &Catalog) -> String {
         let _ = write!(t, "\n## {}\n\n{}\n\n", c.id, c.summary);
         let _ = writeln!(t, "{}\n", c.description);
         let _ = writeln!(t, "- CLI: `{}`", usage(c));
-        let _ = writeln!(t, "- MCP tool: `{}`", c.mcp_tool);
+        if on_mcp(c) {
+            let _ = writeln!(t, "- MCP tool: `{}`", c.mcp_tool);
+        } else {
+            t.push_str("- MCP tool: not available over MCP (secret input is CLI-only)\n");
+        }
         let _ = writeln!(t, "- Risk: {}", c.risk.as_str());
         let _ = writeln!(
             t,
@@ -235,7 +281,7 @@ pub fn render_capabilities(catalog: &Catalog) -> String {
                     t,
                     "| `{}` | `{}`{} | {} | {} | {} |",
                     f.name,
-                    f.flags().join("`, `"),
+                    flag_cell(f),
                     positional,
                     type_name(f),
                     if f.required { "yes" } else { "no" },
@@ -248,13 +294,14 @@ pub fn render_capabilities(catalog: &Catalog) -> String {
             if !ex.note.is_empty() {
                 let _ = write!(t, "{}\n\n", ex.note);
             }
-            let _ = write!(
-                t,
-                "```sh\n{}\n```\n\nMCP `{}` arguments:\n\n",
-                example_cli(c, ex),
-                c.mcp_tool
-            );
-            let _ = write!(t, "```json\n{}\n```\n", ex.args);
+            let _ = write!(t, "```sh\n{}\n```\n", example_cli(c, ex));
+            if on_mcp(c) {
+                let _ = write!(
+                    t,
+                    "\nMCP `{}` arguments:\n\n```json\n{}\n```\n",
+                    c.mcp_tool, ex.args
+                );
+            }
         }
     }
     t
@@ -318,9 +365,9 @@ pub fn render_skill_block(catalog: &Catalog, skill: &str) -> String {
     for c in caps {
         let _ = writeln!(
             t,
-            "| `{}` | `{}` | {}{} | {} |",
-            usage(c),
-            c.mcp_tool,
+            "| `{}` | {} | {}{} | {} |",
+            cell(&usage(c)),
+            mcp_cell(c),
             c.risk.as_str(),
             if dry_run_capable(c) { ", dry-run" } else { "" },
             cell(&c.summary)
@@ -454,6 +501,70 @@ mod tests {
         assert!(block.contains("`nas share create <NAME>"), "{block}");
         assert!(!block.contains("system info"), "{block}");
         assert!(!block.contains("No capabilities"), "{block}");
+    }
+
+    #[test]
+    fn secret_flags_render_without_a_value_and_with_a_path() {
+        let c = build_catalog().expect("catalog");
+        let cap = c
+            .capabilities
+            .iter()
+            .find(|c| c.id == "user.password.set")
+            .expect("user.password.set");
+        assert_eq!(
+            usage(cap),
+            "nas user password set <NAME> (--password-stdin | --password-file <path>)"
+        );
+        for text in [
+            render_capabilities(&c),
+            render_skill_block(&c, "nasone-basics"),
+        ] {
+            assert!(!text.contains("--password-stdin <"), "{text}");
+            assert!(text.contains("--password-file <path>"), "{text}");
+        }
+        assert!(
+            render_capabilities(&c)
+                .contains("| `password` | `--password-stdin`, `--password-file <path>` |")
+        );
+        // Inside a table the alternative bar is escaped, so the row keeps
+        // its five cells.
+        assert!(
+            render_skill_block(&c, "nasone-basics")
+                .contains(r"(--password-stdin \| --password-file <path>)")
+        );
+    }
+
+    #[test]
+    fn secret_capabilities_are_not_listed_as_mcp_tools() {
+        let c = build_catalog().expect("catalog");
+        let secret: Vec<_> = c
+            .capabilities
+            .iter()
+            .filter(|c| c.fields.iter().any(|f| f.secret))
+            .collect();
+        assert!(!secret.is_empty(), "the catalog has a secret capability");
+        let docs = render_capabilities(&c);
+        let skill = render_skill_block(&c, "nasone-basics");
+        for cap in secret {
+            for text in [&docs, &skill] {
+                assert!(!text.contains(&cap.mcp_tool), "{}: {text}", cap.mcp_tool);
+            }
+            let row = format!(
+                "| [`{}`](#{}) | `{}` | {NOT_ON_MCP} |",
+                cap.id,
+                cap.id.replace('.', ""),
+                cap.cli
+            );
+            assert!(docs.contains(&row), "{row}");
+            assert!(
+                skill.contains(&format!("`{}` | {NOT_ON_MCP} |", cell(&usage(cap)))),
+                "{skill}"
+            );
+        }
+        assert!(docs.contains("- MCP tool: not available over MCP"));
+        // Other capabilities keep their tool name.
+        assert!(skill.contains("| `nas_share_create` |"), "{skill}");
+        assert!(docs.contains("- MCP tool: `nas_user_create`"));
     }
 
     #[test]
