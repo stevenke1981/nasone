@@ -114,7 +114,7 @@ max_risk = "destructive"
 
    Read `plan.affected`, `plan.data_loss` (`certain`) and `plan.confirmation`. Give the user the plan and `plan.confirmation.approve_command`.
 
-2. **Redeem before approval.** The envelope says the approval is still pending; wait for the person:
+2. **Optional: check for approval, once.** Redeeming before the person approves is refused and is written to the audit trail, so do not poll. The envelope says the approval is still pending; wait for the person:
 
    ```sh
    nas share delete media --confirm-token <token> --json
@@ -146,7 +146,7 @@ max_risk = "destructive"
    nas audit verify --json         # tail valid, approval and commit lines present
    ```
 
-Tests only: the repository's `cargo xtask approve-for-test` stands in for the person at a terminal on a temporary mock root (`NASONE_TEST_ROOT` must equal the state dir, under the system temp dir). It exists for acceptance tests. Never use it on a real state, and never as an agent.
+Not for agents: `cargo xtask approve-for-test` is a maintainers' test tool in the NASone source repository. It only works on a throwaway mock root under the system temp dir (`NASONE_TEST_ROOT` equal to the state dir) and exists for the acceptance tests. Do not use it to approve anything you plan; approval always comes from the person.
 
 ## Stale and invalid plans
 
