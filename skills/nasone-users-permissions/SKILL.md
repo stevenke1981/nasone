@@ -84,7 +84,7 @@ Real outputs on a seeded state (shortened):
 ```json
 {"ok":true,"capability":"user.list","data":{"users":[{"description":null,"name":"admin","password_changed_at":null,"password_set":false,"uid":1}]},...}
 {"ok":true,"capability":"group.list","data":{"groups":[{"description":null,"members":[],"name":"administrators","uid":2},{"description":null,"members":[],"name":"users","uid":3}]},...}
-{"ok":true,"capability":"share.permission.effective","data":{"access":"none","basis":[],"name":"media","reason":"no_matching_entry","share_uid":6,"user":"alice","user_uid":4},...}
+{"ok":true,"capability":"share.permission.effective","data":{"access":"none","basis":[],"name":"media","reason":"no_matching_entry","share_uid":12,"user":"alice","user_uid":10},...}
 ```
 
 Unknown names return `E_NOT_FOUND` (exit 3): ``User ghost does not exist.``, ``Group nosuch does not exist.``, ``Share `nosuch` does not exist.`` (the message quotes the name in backticks for shares and for the `--user` of the effective and permission calls).
@@ -123,10 +123,10 @@ Real results:
 | Command | Exit | Code | Meaning |
 |---|---|---|---|
 | first `user create alice` dry-run | 0 | (`ok: true`, `dry_run: true`) | `plan.affected = [{"id":"alice","kind":"user"}]`, `data_loss: "none"`, `confirmation: null` |
-| `user create alice --description Alice` | 0 | | `data.uid = 4`, `meta.revision` goes from 0 to 1 |
+| `user create alice --description Alice` | 0 | | `data.uid = 10`, `meta.revision` goes from 0 to 1 |
 | second `user create alice` | 4 | `E_ALREADY_EXISTS` | Do not retry; use `user get` |
 | `user create CON --dry-run` | 2 | `E_VALIDATION` (`reason: invalid_value`) | Reserved Windows device name; choose another |
-| `group create editors --description Editors` | 0 | | `data.uid = 5` |
+| `group create editors --description Editors` | 0 | | `data.uid = 11` |
 
 A new user has `password_set: false` and no group. A new group has no members and no permission entries.
 
@@ -167,7 +167,7 @@ Delete is destructive or admin, so it always takes the three steps. Example: use
    ```
 
    ```json
-   {"ok":true,"capability":"user.delete","data":{"name":"alice","uid":4},...}
+   {"ok":true,"capability":"user.delete","data":{"name":"alice","uid":10},...}
    ```
 
    Afterwards `user get alice` returns `E_NOT_FOUND` (exit 3), `group get editors` shows `members: []`, and `share permission get media` shows `permissions: []`.
@@ -208,7 +208,7 @@ plan.affected = [{"id":"media/user/alice","kind":"permission"}]   data_loss = "n
 steps[0] = "Set user alice on media from none to rw."
 ```
 
-Then approve and redeem with the same arguments and `--confirm-token <token>`. The redeem returns `data: {"access":"rw","name":"media","principal":"alice","principal_kind":"user","principal_uid":4,"share_uid":6}`.
+Then approve and redeem with the same arguments and `--confirm-token <token>`. The redeem returns `data: {"access":"rw","name":"media","principal":"alice","principal_kind":"user","principal_uid":10,"share_uid":12}`.
 
 **No-change plans still need approval.** Setting a principal to the access it already has produces a plan with `affected: []` and `steps: []`, and it still issues `plan.confirmation`. Check first with `share permission get` and skip the call when the entry already matches. If you do run it, the person still has to approve; the approval prompt names the capability id (`share.permission.set`) and shows `removes (none)`.
 
@@ -228,7 +228,7 @@ Idempotency: setting the same access again is a no-change plan (above). `share.p
 
 ## Group membership
 
-`group.member.add` and `group.member.remove` take the group and then the user, both as positional arguments, one user per call. They are admin, with the same plan, approve, redeem flow. Example: add `alice` (uid 4) to `editors` (uid 5).
+`group.member.add` and `group.member.remove` take the group and then the user, both as positional arguments, one user per call. They are admin, with the same plan, approve, redeem flow. Example: add `alice` (uid 10) to `editors` (uid 11).
 
 ```sh
 nas group member add editors alice --dry-run --json
@@ -246,7 +246,7 @@ nas group member add editors alice --confirm-token <token> --json
 ```
 
 ```json
-{"ok":true,"capability":"group.member.add","data":{"group_uid":5,"present":true,"user_uid":4},...}
+{"ok":true,"capability":"group.member.add","data":{"group_uid":11,"present":true,"user_uid":10},...}
 ```
 
 `group get editors` now shows `members: [4]`. A replay of the token gives `E_PLAN_INVALID` (`replayed`). Adding a user who is already a member is a no-change plan (`affected: []`) that still needs approval and still spends its token (see "No-change plans" above).
@@ -263,7 +263,7 @@ steps[0] = "Remove alice from editors. Leaving a group with a deny entry can gra
 ```
 
 ```json
-{"ok":true,"capability":"group.member.remove","data":{"group_uid":5,"present":false,"user_uid":4},...}
+{"ok":true,"capability":"group.member.remove","data":{"group_uid":11,"present":false,"user_uid":10},...}
 ```
 
 An unknown user or group is `E_NOT_FOUND` (exit 3, for example ``User ghost does not exist.``); leaving out the user is `E_VALIDATION` (exit 2, `reason: missing_field`, `field: "user"`).
@@ -313,13 +313,13 @@ Notes on the secret flags:
 Start the server with a ceiling that includes what you need:
 
 ```sh
-nas-mcp --state-dir ./nas-state --max-risk read          # 11 tools: user.list/get, group.list/get, share.permission.get/effective and the basics read tools
-nas-mcp --state-dir ./nas-state --max-risk write         # 15 tools: also user.create, group.create (default)
-nas-mcp --state-dir ./nas-state --max-risk destructive   # 17 tools: also user.delete; a person decides this
-nas-mcp --state-dir ./nas-state --max-risk admin         # 21 tools: also group.delete, group.member.add/remove, share.permission.set; a person decides this
+nas-mcp --state-dir ./nas-state --max-risk read          # 20 tools: user.list/get, group.list/get, share.permission.get/effective and the other read tools (see nasone-basics)
+nas-mcp --state-dir ./nas-state --max-risk write         # 27 tools: also user.create, group.create and the other write tools (default)
+nas-mcp --state-dir ./nas-state --max-risk destructive   # 29 tools: also user.delete; a person decides this
+nas-mcp --state-dir ./nas-state --max-risk admin         # 33 tools: also group.delete, group.member.add/remove, share.permission.set; a person decides this
 ```
 
-At the default ceiling (`write`) the server lists 15 tools and no admin or destructive tool. `nas_user_password_set` is not listed at any ceiling. The ceiling is per process; the profile in `config.toml` must allow the risk as well.
+At the default ceiling (`write`) the server lists 27 tools and no admin or destructive tool. `nas_user_password_set` is not listed at any ceiling. The ceiling is per process; the profile in `config.toml` must allow the risk as well.
 
 High-risk tools (`nas_user_delete`, `nas_group_delete`, `nas_group_member_add`, `nas_group_member_remove`, `nas_share_permission_set`) take `dry_run` and `confirm_token`, and are annotated `destructiveHint: true`. Argument names: `name`; for membership `group` and `user`; for permissions `name`, `access`, `principal`, `principal_kind`; for effective access `name` and `user`. The envelope is in `structuredContent`, and `isError` is set on a failed call.
 

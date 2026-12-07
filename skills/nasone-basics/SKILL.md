@@ -1,6 +1,6 @@
 ---
 name: nasone-basics
-description: Use when operating NASone for the first time, when unsure which `nas` commands exist, when reading the `nas` JSON envelope, error codes or exit codes, when following the dry-run-then-apply flow, when a destructive or admin change needs a plan token and a human approval, when a profile must be migrated to state v2, when auditing the audit chain, or when connecting `nas-mcp`. Read this before any other nasone skill.
+description: Use when operating NASone for the first time, when unsure which `nas` commands exist, when reading the `nas` JSON envelope, error codes or exit codes, when following the dry-run-then-apply flow, when a destructive or admin change needs a plan token and a human approval, when a profile must be migrated to state v3, when auditing the audit chain, or when connecting `nas-mcp`. Read this before any other nasone skill.
 ---
 
 # NASone basics
@@ -42,7 +42,7 @@ Point every command at one state directory, either with `--state-dir <path>` or 
 export NASONE_STATE_DIR=./nas-state          # PowerShell: $env:NASONE_STATE_DIR = "./nas-state"
 ```
 
-Only `nas init` creates state. Until then, read commands return `E_NOT_INITIALIZED` (exit 8), except `nas system info`, which works anyway. A profile made by `nas init` is state schema v2 (`api_version` `nasone/v2-draft`).
+Only `nas init` creates state. Until then, read commands return `E_NOT_INITIALIZED` (exit 8), except `nas system info`, which works anyway. A profile made by `nas init` is state schema v3 (`api_version` `nasone/v2-draft`).
 
 Policy lives in `<state-dir>/config.toml`. Without a file the profile `default` has `max_risk = "write"`: it can run read and write capabilities but not destructive or admin ones. Only the user edits that file.
 
@@ -160,26 +160,28 @@ Human-only commands (run at a terminal by a person, never by an agent):
 - `nas key rotate`: replaces the plan-token key. Every pending token and approval stops working. Needed when the key is missing after `E_PARTIAL` or `key_missing`.
 - `nas audit reanchor`: accepts a broken audit chain and starts a new anchor.
 
-## State v2 and `nas migrate`
+## State versions and `nas migrate`
 
-State schema v2 adds users, groups, permission entries, a stable `uid` per resource, the approval ledger, the plan-token key and the audit hash chain. `nas init` creates v2 directly.
+State schema v2 added users, groups, permission entries, a stable `uid` per resource, the approval ledger, the plan-token key and the audit hash chain. Schema v3 adds the simulated disks, pools, volumes and Jobs. `nas init` creates v3 directly.
 
 A profile created by the first batch is v1. On a v1 profile:
 
 - `share.list`, `share.get`, `nas system info` and `nas doctor` still work.
 - Every write, and every v2-only query, returns `E_STATE_VERSION` (exit 8) with `details.direction = "older"`. It is not an empty result. Run `nas migrate`.
 
-`nas migrate` needs no terminal. It adds data and never deletes any: shares keep their content and receive a `uid`, the audit file keeps its old bytes and gets a chain start. Running it again on a healthy v2 profile succeeds and changes nothing:
+A profile created by the second batch is v2. On a v2 profile the v1 reads and the second-batch queries (`user.*`, `group.*`, `share.permission.*`, `audit verify`) still work; `storage.*` and `job.*` queries, every write and its dry-run, `nas approve`, `nas key rotate` and `nas audit repair` return the same `older` error. Run `nas migrate`.
+
+`nas migrate` needs no terminal. It upgrades one version at a time (v1 to v2, then v2 to v3), and each step is committed on its own. It adds data and never deletes any: shares keep their content and receive a `uid`, the audit file keeps its old bytes, gets a chain start (from v1) and one `migrate` line (from v2 to v3). Running it again on a healthy v3 profile succeeds and changes nothing:
 
 ```sh
 nas migrate --json
 ```
 
 ```json
-{"ok":true,"capability":"cli.migrate","data":{"profile":"default","revision":0,"schema_version":2},"error":null,...}
+{"ok":true,"capability":"cli.migrate","data":{"profile":"default","revision":0,"schema_version":3},"error":null,...}
 ```
 
-If `nas migrate` ends with `E_PARTIAL` (exit 10), the upgrade is already committed. Do not run any other write. Run `nas doctor --json` and tell the user. If the plan-token key is missing (`E_PRECONDITION`, `key_missing`), no further migrate fixes it: a person runs `nas key rotate` at a terminal.
+If `nas migrate` ends with `E_PARTIAL` (exit 10), the upgrade is already committed up to `error.details.schema_version`. Do not run any other write. Run `nas doctor --json` and tell the user. If the plan-token key is missing (`E_PRECONDITION`, `key_missing`), no further migrate fixes it: a person runs `nas key rotate` at a terminal.
 
 ## Audit trail
 
@@ -198,20 +200,20 @@ nas audit verify --json
 `nas-mcp` serves the same capabilities over stdio. Create state first with `nas init`, then start it with a state dir and a risk ceiling:
 
 ```sh
-nas-mcp --state-dir ./nas-state --max-risk read          # 11 read-only tools
-nas-mcp --state-dir ./nas-state --max-risk write         # 15 tools (default)
-nas-mcp --state-dir ./nas-state --max-risk destructive   # 17 tools; a person decides this
-nas-mcp --state-dir ./nas-state --max-risk admin         # 21 tools; a person decides this
+nas-mcp --state-dir ./nas-state --max-risk read          # 20 read-only tools
+nas-mcp --state-dir ./nas-state --max-risk write         # 27 tools (default)
+nas-mcp --state-dir ./nas-state --max-risk destructive   # 29 tools; a person decides this
+nas-mcp --state-dir ./nas-state --max-risk admin         # 33 tools; a person decides this
 ```
 
 Each ceiling lists the tools of every lower one plus:
 
 | Ceiling | Tools | Adds |
 |---|---|---|
-| `read` | 11 | `system.info`, `share.list`, `share.get`, `user.list`, `user.get`, `group.list`, `group.get`, `share.permission.get`, `share.permission.effective`, `audit.verify`, `doctor.run` |
-| `write` | 15 | `share.create`, `share.update`, `user.create`, `group.create` |
-| `destructive` | 17 | `share.delete`, `user.delete` |
-| `admin` | 21 | `group.delete`, `group.member.add`, `group.member.remove`, `share.permission.set` |
+| `read` | 20 | `system.info`, `share.list`, `share.get`, `user.list`, `user.get`, `group.list`, `group.get`, `share.permission.get`, `share.permission.effective`, `audit.verify`, `doctor.run`, `storage.disk.list`, `storage.disk.get`, `storage.smart.get`, `storage.pool.list`, `storage.pool.get`, `storage.volume.list`, `storage.volume.get`, `job.list`, `job.get` |
+| `write` | 27 | `share.create`, `share.update`, `user.create`, `group.create`, `storage.smart.test`, `job.settle`, `job.cancel` |
+| `destructive` | 29 | `share.delete`, `user.delete` |
+| `admin` | 33 | `group.delete`, `group.member.add`, `group.member.remove`, `share.permission.set` |
 
 The tool name is the capability id with `nas_` in front and `_` for `.` (`share.permission.set` is `nas_share_permission_set`). `user.password.set` is not an MCP tool at any ceiling: it takes a secret, so it is CLI only (see `nasone-users-permissions`). `nas init`, `nas migrate`, `nas approve`, `nas audit repair` and `nas audit reanchor` have no MCP tool either.
 
@@ -253,6 +255,10 @@ Generated by `cargo xtask gen`; do not edit by hand. Full reference: `docs/refer
 | `nas group list` | `nas_group_list` | read | List groups |
 | `nas group member add <GROUP> <USER>` | `nas_group_member_add` | admin, dry-run | Add a group member |
 | `nas group member remove <GROUP> <USER>` | `nas_group_member_remove` | admin, dry-run | Remove a group member |
+| `nas job cancel <ID>` | `nas_job_cancel` | write, dry-run | Cancel a running Job before it is due |
+| `nas job get <ID>` | `nas_job_get` | read | Show a Job and its observed progress |
+| `nas job list [--capability <string>] [--state <active\|all>]` | `nas_job_list` | read | List active or retained Jobs |
+| `nas job settle <ID>` | `nas_job_settle` | write, dry-run | Settle a due Job |
 | `nas share create <NAME> [--description <string>] --volume <string>` | `nas_share_create` | write, dry-run | Create a share |
 | `nas share delete <NAME>` | `nas_share_delete` | destructive, dry-run | Delete a share and its permissions |
 | `nas share get <NAME>` | `nas_share_get` | read | Show a share and its permission summary |
@@ -261,6 +267,14 @@ Generated by `cargo xtask gen`; do not edit by hand. Full reference: `docs/refer
 | `nas share permission get <NAME>` | `nas_share_permission_get` | read | List explicit share permissions |
 | `nas share permission set <NAME> --access <rw\|ro\|deny\|none> --principal <string> --principal-kind <user\|group>` | `nas_share_permission_set` | admin, dry-run | Set or remove a share permission |
 | `nas share update <NAME> --description <string>` | `nas_share_update` | write, dry-run | Update a share description |
+| `nas storage disk get <ID>` | `nas_storage_disk_get` | read | Show a simulated disk |
+| `nas storage disk list` | `nas_storage_disk_list` | read | List simulated disks |
+| `nas storage pool get <NAME>` | `nas_storage_pool_get` | read | Show a simulated storage pool |
+| `nas storage pool list` | `nas_storage_pool_list` | read | List simulated storage pools |
+| `nas storage smart get <DISK>` | `nas_storage_smart_get` | read | Show a disk's SMART metadata |
+| `nas storage smart test <DISK> --kind <short\|long>` | `nas_storage_smart_test` | write, dry-run | Start a SMART test |
+| `nas storage volume get <NAME>` | `nas_storage_volume_get` | read | Show a simulated volume |
+| `nas storage volume list` | `nas_storage_volume_list` | read | List simulated volumes |
 | `nas system info` | `nas_system_info` | read | Show system and backend information |
 | `nas user create <NAME> [--description <string>]` | `nas_user_create` | write, dry-run | Create a user |
 | `nas user delete <NAME>` | `nas_user_delete` | destructive, dry-run | Delete a user |

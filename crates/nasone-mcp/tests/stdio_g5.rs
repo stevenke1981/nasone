@@ -47,8 +47,8 @@ impl TempState {
     fn initialised(tag: &str) -> Self {
         let s = Self::new(tag);
         let backend = MockBackend::new(&s.0, "default").expect("mock backend");
-        // What `nas init` creates: a v2 profile (ADR-002 §7).
-        assert_eq!(backend.init_v2("home-4bay").expect("init_v2"), 0);
+        // What `nas init` creates: a v3 profile (ADR-003 §4.4).
+        assert_eq!(backend.init_v3("home-4bay").expect("init_v3"), 0);
         s
     }
 
@@ -128,28 +128,10 @@ fn g5_protocol_and_tool_calls_over_stdio() {
 
     let list = p.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools").clone();
-    let mut names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    names.sort_unstable();
-    assert_eq!(
-        names,
-        [
-            "nas_audit_verify",
-            "nas_doctor_run",
-            "nas_group_create",
-            "nas_group_get",
-            "nas_group_list",
-            "nas_share_create",
-            "nas_share_get",
-            "nas_share_list",
-            "nas_share_permission_effective",
-            "nas_share_permission_get",
-            "nas_share_update",
-            "nas_system_info",
-            "nas_user_create",
-            "nas_user_get",
-            "nas_user_list"
-        ]
-    );
+    // ADR-003 §8: batch-2 tools plus the M3-1 storage and job tools (27 at
+    // the default `--max-risk write`), no M3-2 tool.
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    common::assert_m31_tools(&names, "write");
     for t in &tools {
         assert!(t["outputSchema"].is_object(), "{t}");
         assert_eq!(t["annotations"]["openWorldHint"], json!(false), "{t}");
@@ -294,8 +276,9 @@ fn g9_max_risk_read_refuses_direct_write_calls() {
     let names = tool_names(&mut p);
     assert!(!names.iter().any(|n| n == "nas_share_create"), "{names:?}");
     assert!(names.iter().any(|n| n == "nas_share_list"), "{names:?}");
-    // Native verification of c50526d (BOARD 0277362): 11 tools at --max-risk read.
-    assert_eq!(names.len(), 11, "{names:?}");
+    // Batch 2 listed 11 tools at --max-risk read (BOARD 0277362); M3-1 adds
+    // the seven storage queries, `job.list` and `job.get` (ADR-003 §8): 20.
+    common::assert_m31_tools(&names, "read");
 
     for args in [
         json!({"name": "media", "volume": "volume1"}),
@@ -460,8 +443,9 @@ fn high_risk_and_approval_startup_and_projection() {
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         // --max-risk destructive lists destructive tools only; admin lists both.
         let admin = extra.contains(&"admin");
-        // Native verification of c50526d (BOARD 0277362): 17 / 21 tools.
-        assert_eq!(names.len(), if admin { 21 } else { 17 }, "{extra:?}");
+        // Batch 2 listed 17 / 21 tools (BOARD 0277362); M3-1 adds twelve
+        // (ADR-003 §8): 29 / 33, no M3-2 tool.
+        common::assert_m31_tools(&names, if admin { "admin" } else { "destructive" });
         for (tool, is_admin) in [
             ("nas_share_delete", false),
             ("nas_user_delete", false),

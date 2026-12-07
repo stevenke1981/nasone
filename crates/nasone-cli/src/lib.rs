@@ -133,7 +133,7 @@ pub fn note_fault_injection(env: &mut Envelope) {
     {
         env.warnings.push(Warning::new(
             W_FAULT_INJECTION_ACTIVE,
-            "NASONE_MOCK_FAULT is set: the mock backend injects failures",
+            "NASONE_MOCK_FAULT or NASONE_MOCK_JOB_SECS is set: the mock backend injects failures or simulated Job durations",
         ));
     }
 }

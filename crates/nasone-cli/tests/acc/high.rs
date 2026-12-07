@@ -2,9 +2,12 @@
 //! plan tokens through the real CLI and MCP, the test approver as a real
 //! process, byte-exact file comparison and the audit chain read-out.
 //!
-//! Where a helper has to bridge today's product and the finished one, it
-//! says so: `nas init` still creates a v1 profile until C2-02 lands, so
-//! [`Root::v2`] migrates when it sees schema 1.
+//! The gates run on the profile `nas init` creates today. Since ADR-003 that
+//! is schema 3: the batch-2 contracts the gates check (tokens, approvals,
+//! the audit chain, secrets) are unchanged on v3, and ADR-003 §8 lists
+//! `schema_version = 3` as an allowed difference. Behaviour that is specific
+//! to an unmigrated v2 profile is tested on a real v2 state instead
+//! (`h_compat`, `l202_e2e`, and the batch-2 writer under `cargo xtask accept`).
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
@@ -15,6 +18,9 @@ use nasone_core::token::{self, TokenKey};
 use serde_json::{Value, json};
 
 use super::{McpProc, Root, Run, envelope, nas, nas_exe};
+
+/// The state schema `nas init` creates and every write needs (ADR-003 K27).
+pub const CURRENT_SCHEMA: u64 = 3;
 
 /// `config.toml` that lets the default profile run admin capabilities.
 pub const ADMIN: &str = "[profiles.default]\nmax_risk = \"admin\"\n";
@@ -120,19 +126,14 @@ impl Root {
             .collect()
     }
 
-    /// An initialised, v2, admin-capable root holding `shares`
-    /// (`volume1`). `nas init` still creates v1 until C2-02: then the
-    /// profile is migrated, which is also how a first-batch profile
-    /// becomes v2 in production.
-    pub fn v2(tag: &str, shares: &[&str]) -> Self {
+    /// An initialised, admin-capable root of the current schema
+    /// ([`CURRENT_SCHEMA`], what `nas init` creates) holding `shares` on
+    /// `volume1`.
+    pub fn current(tag: &str, shares: &[&str]) -> Self {
         let r = Root::new(tag);
         r.config(ADMIN);
         r.init();
-        if r.schema() == 1 {
-            let m = nas(&r.state(), &["migrate"]);
-            assert_eq!(m.code, 0, "migrate failed: {}", m.env);
-        }
-        assert_eq!(r.schema(), 2);
+        assert_eq!(r.schema(), CURRENT_SCHEMA, "`nas init` creates v3");
         for s in shares {
             let c = nas(
                 &r.state(),
@@ -265,7 +266,8 @@ pub fn nas_io(state: &Path, args: &[&str], env: &[(&str, &str)], stdin: Option<&
         .args(args)
         .env_remove("NASONE_PROFILE")
         .env_remove("NASONE_STATE_DIR")
-        .env_remove("NASONE_YES")
+        .env_remove("NASONE_YES");
+    super::without_mock_env(&mut c)
         .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -653,4 +655,76 @@ pub fn b1_spawn(state: &Path, args: &[&str]) -> Child {
 
 pub fn wait(child: Child) -> Run {
     run_of(child.wait_with_output().expect("wait"))
+}
+
+// ---------------------------------------------------------------------------
+// The batch-2 binaries (ADR-003 J12/J13, L3-05)
+// ---------------------------------------------------------------------------
+
+/// `NASONE_ACC_B2_NAS`: the `nas` built from batch-2 `main` 2ccfc3f, and
+/// `NASONE_ACC_B2_APPROVER`: that commit's `approve_for_test` example. `cargo
+/// xtask accept` builds both into a per-run directory outside the
+/// repository, hands them over and deletes the directory afterwards.
+pub const ENV_B2_NAS: &str = "NASONE_ACC_B2_NAS";
+pub const ENV_B2_APPROVER: &str = "NASONE_ACC_B2_APPROVER";
+
+fn old_exe(var: &str) -> PathBuf {
+    let p = std::env::var_os(var)
+        .unwrap_or_else(|| panic!("{var} is not set; run `cargo xtask accept`"));
+    let p = PathBuf::from(p);
+    assert!(p.is_file(), "{var} names {} (not a file)", p.display());
+    p
+}
+
+fn b2_command(state: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(old_exe(ENV_B2_NAS));
+    c.arg("--state-dir")
+        .arg(state)
+        .args(args)
+        .env_remove("NASONE_PROFILE")
+        .env_remove("NASONE_STATE_DIR")
+        .env_remove("NASONE_YES");
+    super::without_mock_env(&mut c)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    c
+}
+
+/// The batch-2 `nas` to completion.
+pub fn b2(state: &Path, args: &[&str]) -> Run {
+    run_of(b2_command(state, args).output().expect("spawn batch-2 nas"))
+}
+
+/// The batch-2 `nas` with `env` for this child only (`NASONE_MOCK_FAULT`).
+pub fn b2_env(state: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
+    run_of(
+        b2_command(state, args)
+            .envs(env.iter().copied())
+            .output()
+            .expect("spawn batch-2 nas"),
+    )
+}
+
+/// The batch-2 test approver approves `tok` (a ledger line written by the
+/// batch-2 code, on a v2 profile).
+pub fn b2_approve(state: &Path, tok: &str) -> Approved {
+    let mut c = Command::new(old_exe(ENV_B2_APPROVER));
+    c.arg("--state-dir")
+        .arg(state)
+        .arg(tok)
+        .env("NASONE_TEST_ROOT", state)
+        .env_remove("NASONE_PROFILE")
+        .env_remove("NASONE_STATE_DIR")
+        .env_remove("NASONE_YES");
+    super::without_mock_env(&mut c)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    approved_of(c.output().expect("spawn batch-2 approver"))
+}
+
+/// Starts the batch-2 `nas` without waiting (lock-ordering tests).
+pub fn b2_spawn(state: &Path, args: &[&str]) -> Child {
+    b2_command(state, args).spawn().expect("spawn batch-2 nas")
 }

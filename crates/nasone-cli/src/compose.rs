@@ -208,6 +208,57 @@ impl Maintenance for BackendMaintenance {
     }
 }
 
+/// [`Maintenance`] over the mock: the batch-3 entry points that require v3
+/// inside the exclusive lock (ADR-003 §5.1: `nas key rotate` and
+/// `nas audit repair` answer `older` on a v1/v2 profile and write nothing).
+/// The `Backend` trait's `rotate_key`/`repair_audit` are the v2 entry points
+/// and refuse a v3 profile as newer.
+struct MockMaintenance(BackendMaintenance, Arc<MockBackend>);
+
+impl MockMaintenance {
+    fn new(backend: MockBackend) -> Self {
+        let backend = Arc::new(backend);
+        MockMaintenance(BackendMaintenance(backend.clone()), backend)
+    }
+}
+
+impl Maintenance for MockMaintenance {
+    fn init_v2(&self, seed: &str) -> Result<Revision, WriteError> {
+        self.0.init_v2(seed)
+    }
+
+    fn init_v3(&self, seed: &str) -> Result<Revision, WriteError> {
+        self.0.init_v3(seed)
+    }
+
+    fn migrate(&self) -> Result<Revision, WriteError> {
+        self.0.migrate()
+    }
+
+    fn migrate_v3(&self) -> Result<Revision, MigrationError> {
+        self.0.migrate_v3()
+    }
+
+    fn rotate_key(&self) -> Result<Revision, WriteError> {
+        self.1.rotate_key_v3()
+    }
+
+    fn repair_audit(&self) -> Result<RepairOutcome, WriteError> {
+        self.1.repair_audit_v3()
+    }
+
+    fn reanchor_audit(&self) -> Result<ReanchorOutcome, WriteError> {
+        self.0.reanchor_audit()
+    }
+
+    fn reanchor_audit_checked(
+        &self,
+        preview: &AuditReanchorPreview,
+    ) -> Result<ReanchorOutcome, WriteError> {
+        self.0.reanchor_audit_checked(preview)
+    }
+}
+
 /// The composition used by the `nas` binary.
 #[derive(Debug, Default)]
 pub struct Production {
@@ -266,7 +317,7 @@ impl Compose for Production {
         let backend = MockBackend::new(state_dir, profile)?
             .with_maintenance_request(request.request_id.clone(), request.actor.clone());
         self.note_backend(&backend);
-        Ok(Box::new(BackendMaintenance(Arc::new(backend))))
+        Ok(Box::new(MockMaintenance::new(backend)))
     }
 }
 

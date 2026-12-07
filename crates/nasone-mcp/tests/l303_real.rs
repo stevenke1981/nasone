@@ -29,7 +29,6 @@ fn envelope(resp: &Value) -> Value {
 }
 
 #[test]
-#[ignore = "needs C3-03/C3-04"]
 fn job_start_over_stdio_returns_at_once_and_the_connection_keeps_working() {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -38,8 +37,8 @@ fn job_start_over_stdio_returns_at_once_and_the_connection_keeps_working() {
     let state =
         TempState(std::env::temp_dir().join(format!("nasone-l303-{}-{nanos}", std::process::id())));
     let backend = MockBackend::new(&state.0, "default").expect("mock backend");
-    backend.init_v2("home-4bay").expect("init_v2");
-    backend.migrate().expect("migrate to v3");
+    // What `nas init` creates since ADR-003 §4.4: v3.
+    backend.init_v3("home-4bay").expect("init_v3");
 
     let dir = state.0.to_str().expect("utf-8 path");
     let mut p = McpProc::spawn(

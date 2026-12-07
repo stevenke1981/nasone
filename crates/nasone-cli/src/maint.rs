@@ -641,6 +641,9 @@ fn rotate_inner(
         .map_err(|why| terminal_required("key rotate", why))?;
     let profile = resolved.profile.name.clone();
     let backend = s.rt.compose.backend(&state_dir, &profile)?;
+    // ADR-003 §5.1: a v1/v2 profile is `older` before anything is asked;
+    // the rotation itself rechecks the version under the exclusive lock.
+    writes_v3(&*backend)?;
     let mut generation = None;
     backend.read_locked(&mut |view: &dyn View| {
         generation = Some(view.key_generation()?);

@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 #[test]
 fn h22_not_applicable_resources_are_not_delivered() {
-    let root = Root::v2("h22", &["media"]);
+    let root = Root::current("h22", &["media"]);
     for ceiling in [&[][..], &["--max-risk", "admin"][..]] {
         // Spawned by hand (not `Root::mcp`, which already initializes) so
         // the one and only handshake is the one inspected.

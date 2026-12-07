@@ -312,11 +312,14 @@ fn h24_first_batch_v1_profiles_are_read_as_batch_one_wrote_them() {
 
 /// ADR-002 section 9: `nas init` now creates a chain-start audit file (the
 /// first batch created none); everything else about init is unchanged.
+/// ADR-003 §4.4: the state it creates is v3 (§8 allows `schema_version = 3`
+/// and the `home-4bay` seed content as differences); revision 0, only
+/// `chain_start`, then the key, as in batch 2.
 #[test]
 fn h24_init_creates_only_the_documented_new_file_content() {
     let root = Root::new("h24i");
     root.init();
-    assert_eq!(root.schema(), 2);
+    assert_eq!(root.schema(), CURRENT_SCHEMA);
     assert_eq!(root.revision(), 0);
     assert_eq!(root.kinds(), ["chain_start"]);
     assert!(root.key_path().is_file());
@@ -550,7 +553,7 @@ fn h20_elicitation_needs_a_high_risk_process_limit() {
 
 #[test]
 fn h20_max_risk_destructive_lists_the_tool_with_dry_run_and_confirm_token() {
-    let root = Root::v2("h20x", &["media"]);
+    let root = Root::current("h20x", &["media"]);
     let mut p = root.mcp(&["--max-risk", "destructive"]);
     let tools = tools_list(&mut p);
     let t = tools
@@ -579,7 +582,7 @@ fn h20_max_risk_destructive_lists_the_tool_with_dry_run_and_confirm_token() {
 
 #[test]
 fn h20_unlisted_unallowed_and_denied_tools_are_refused_when_named_directly() {
-    let root = Root::v2("h20r", &["media"]);
+    let root = Root::current("h20r", &["media"]);
     // Default process limit: not listed, refused by `process.max_risk`.
     let mut p = root.mcp(&[]);
     let before = root.files();
@@ -646,7 +649,7 @@ fn h20_unlisted_unallowed_and_denied_tools_are_refused_when_named_directly() {
 #[test]
 fn h20_a_secret_capability_named_directly_is_refused_before_decoding() {
     const MARKER: &str = "MARKER-pw-41aa";
-    let root = Root::v2("h20s", &[]);
+    let root = Root::current("h20s", &[]);
     root.config(ADMIN);
     let before = root.snapshot();
     let mut p = root.mcp(&["--max-risk", "admin"]);

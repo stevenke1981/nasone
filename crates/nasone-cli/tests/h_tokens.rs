@@ -24,7 +24,7 @@ const CAP: &str = "share.delete";
 
 #[test]
 fn h1_dry_run_approve_redeem_and_mcp_lists() {
-    let root = Root::v2("h1", &["media", "keep"]);
+    let root = Root::current("h1", &["media", "keep"]);
     let rev0 = root.revision();
     let audit0 = root.audit_lines().len();
 
@@ -79,7 +79,7 @@ fn h1_dry_run_approve_redeem_and_mcp_lists() {
 
 #[test]
 fn h1_two_approvers_started_together_write_one_approval() {
-    let root = Root::v2("h1b", &["media"]);
+    let root = Root::current("h1b", &["media"]);
     let rev0 = root.revision();
     let audit0 = root.audit_lines().len();
     let tok = issue(&root.state(), "media");
@@ -119,7 +119,7 @@ fn h1_two_approvers_started_together_write_one_approval() {
 
 #[test]
 fn h2_a_redeemed_token_is_replayed_and_only_one_refusal_line_is_added() {
-    let root = Root::v2("h2", &["media", "keep"]);
+    let root = Root::current("h2", &["media", "keep"]);
     let tok = ready_token(&root.state(), "media");
     let c = redeem(&root.state(), "media", &tok);
     assert_eq!(c.code, 0, "{}", c.env);
@@ -155,7 +155,7 @@ const TTL5: &str = "[profiles.default]\nmax_risk = \"admin\"\ntoken_ttl_secs = 5
 
 #[test]
 fn h3_an_expired_token_is_stale() {
-    let root = Root::v2("h3", &["media"]);
+    let root = Root::current("h3", &["media"]);
     root.config(TTL5);
     let tok = issue(&root.state(), "media");
     let exp = payload_of(&tok)["exp"].as_u64().expect("exp");
@@ -176,7 +176,7 @@ fn h3_an_expired_token_is_stale() {
 #[test]
 fn h3_a_token_that_expires_while_queued_for_the_lock_is_stale() {
     use std::time::{Duration, Instant};
-    let root = Root::v2("h3q", &["media"]);
+    let root = Root::current("h3q", &["media"]);
     root.config(TTL5);
     // The scenario only means something if the redeemer is already queued on
     // the lock before the token expires. On a starved machine it may not get
@@ -315,7 +315,7 @@ fn h4_fixed_vectors_equivalent_inputs_equal_others_different() {
 
 #[test]
 fn h4_equivalent_invocations_give_equal_input_mac_and_fingerprint_across_entries() {
-    let root = Root::v2("h4e", &["media", "other"]);
+    let root = Root::current("h4e", &["media", "other"]);
     let file = root.state().join("input.json");
     std::fs::write(&file, "{\n  \"name\" : \"media\"\n}\n").expect("input file");
     let state = root.state();
@@ -390,7 +390,7 @@ fn h4_equivalent_invocations_give_equal_input_mac_and_fingerprint_across_entries
 
 #[test]
 fn h4_a_changed_parameter_is_input() {
-    let root = Root::v2("h4i", &["media", "other"]);
+    let root = Root::current("h4i", &["media", "other"]);
     let tok = ready_token(&root.state(), "media");
     let before = root.files();
     let r = redeem(&root.state(), "other", &tok);
@@ -407,7 +407,7 @@ fn h4_a_changed_parameter_is_input() {
 
 #[test]
 fn h5_cli_token_is_refused_by_mcp_and_mcp_token_by_cli_as_caller() {
-    let root = Root::v2("h5e", &["media"]);
+    let root = Root::current("h5e", &["media"]);
     let cli_tok = ready_token(&root.state(), "media");
     let mut p = mcp_destructive(&root);
     let mcp_tok = mcp_issue(&mut p, "media");
@@ -446,7 +446,7 @@ fn h5_cli_token_is_refused_by_mcp_and_mcp_token_by_cli_as_caller() {
 
 #[test]
 fn h5_another_profile_has_another_key_so_the_signature_fails() {
-    let root = Root::v2("h5p", &["media"]);
+    let root = Root::current("h5p", &["media"]);
     root.config(&format!("{ADMIN}[profiles.other]\nmax_risk = \"admin\"\n"));
     let state = root.state();
     let init = nas(
@@ -494,7 +494,7 @@ fn h5_another_profile_has_another_key_so_the_signature_fails() {
 
 #[test]
 fn h5_a_token_is_bound_to_its_capability() {
-    let root = Root::v2("h5c", &["media"]);
+    let root = Root::current("h5c", &["media"]);
     let tok = ready_token(&root.state(), "media");
     // A user of the same name; the capability check precedes any lookup.
     let before = root.files();
@@ -566,7 +566,7 @@ fn h12_the_approver_refuses_damaged_tokens_and_writes_nothing() {
 
 #[test]
 fn h12_damaged_tokens_are_refused_at_redemption_and_the_genuine_one_still_works() {
-    let root = Root::v2("h12", &["media"]);
+    let root = Root::current("h12", &["media"]);
     let key = root.key();
     let tok = ready_token(&root.state(), "media");
     let mac_at = tok.rfind('.').expect("dot") + 3;
@@ -599,7 +599,7 @@ fn h12_damaged_tokens_are_refused_at_redemption_and_the_genuine_one_still_works(
 
 #[test]
 fn h12_mcp_damaged_token_is_signature() {
-    let root = Root::v2("h12m", &["media"]);
+    let root = Root::current("h12m", &["media"]);
     let mut p = mcp_destructive(&root);
     let tok = mcp_issue(&mut p, "media");
     approve_ok(&root.state(), &tok);

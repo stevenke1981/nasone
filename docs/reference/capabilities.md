@@ -16,6 +16,10 @@ Every capability is available as a `nas` CLI command and as an MCP tool with the
 | [`group.list`](#grouplist) | `nas group list` | `nas_group_list` | read |
 | [`group.member.add`](#groupmemberadd) | `nas group member add` | `nas_group_member_add` | admin |
 | [`group.member.remove`](#groupmemberremove) | `nas group member remove` | `nas_group_member_remove` | admin |
+| [`job.cancel`](#jobcancel) | `nas job cancel` | `nas_job_cancel` | write |
+| [`job.get`](#jobget) | `nas job get` | `nas_job_get` | read |
+| [`job.list`](#joblist) | `nas job list` | `nas_job_list` | read |
+| [`job.settle`](#jobsettle) | `nas job settle` | `nas_job_settle` | write |
 | [`share.create`](#sharecreate) | `nas share create` | `nas_share_create` | write |
 | [`share.delete`](#sharedelete) | `nas share delete` | `nas_share_delete` | destructive |
 | [`share.get`](#shareget) | `nas share get` | `nas_share_get` | read |
@@ -24,6 +28,14 @@ Every capability is available as a `nas` CLI command and as an MCP tool with the
 | [`share.permission.get`](#sharepermissionget) | `nas share permission get` | `nas_share_permission_get` | read |
 | [`share.permission.set`](#sharepermissionset) | `nas share permission set` | `nas_share_permission_set` | admin |
 | [`share.update`](#shareupdate) | `nas share update` | `nas_share_update` | write |
+| [`storage.disk.get`](#storagediskget) | `nas storage disk get` | `nas_storage_disk_get` | read |
+| [`storage.disk.list`](#storagedisklist) | `nas storage disk list` | `nas_storage_disk_list` | read |
+| [`storage.pool.get`](#storagepoolget) | `nas storage pool get` | `nas_storage_pool_get` | read |
+| [`storage.pool.list`](#storagepoollist) | `nas storage pool list` | `nas_storage_pool_list` | read |
+| [`storage.smart.get`](#storagesmartget) | `nas storage smart get` | `nas_storage_smart_get` | read |
+| [`storage.smart.test`](#storagesmarttest) | `nas storage smart test` | `nas_storage_smart_test` | write |
+| [`storage.volume.get`](#storagevolumeget) | `nas storage volume get` | `nas_storage_volume_get` | read |
+| [`storage.volume.list`](#storagevolumelist) | `nas storage volume list` | `nas_storage_volume_list` | read |
 | [`system.info`](#systeminfo) | `nas system info` | `nas_system_info` | read |
 | [`user.create`](#usercreate) | `nas user create` | `nas_user_create` | write |
 | [`user.delete`](#userdelete) | `nas user delete` | `nas_user_delete` | destructive |
@@ -277,6 +289,129 @@ MCP `nas_group_member_remove` arguments:
 
 ```json
 {"dry_run":true,"group":"editors","user":"alice"}
+```
+
+## job.cancel
+
+Cancel a running Job before it is due
+
+Cancels a Job before it is due and releases its claims. Requires permission for both cancellation and the Job's source capability.
+
+- CLI: `nas job cancel <ID>`
+- MCP tool: `nas_job_cancel`
+- Risk: write
+- Idempotent: yes
+- Dry-run: supported
+- Errors: `E_NOT_FOUND`, `E_PERMISSION_DENIED`, `E_PRECONDITION`, `E_STATE_VERSION`, `E_UNSUPPORTED`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `id` | `--id` (positional) | integer | yes |  |
+
+Example: Cancel Job 12
+
+Use job.settle once the Job is due.
+
+```sh
+nas job cancel 12
+```
+
+MCP `nas_job_cancel` arguments:
+
+```json
+{"id":12}
+```
+
+## job.get
+
+Show a Job and its observed progress
+
+Shows the committed Job record with progress, deadline, and ETA observed at the snapshot time.
+
+- CLI: `nas job get <ID>`
+- MCP tool: `nas_job_get`
+- Risk: read
+- Idempotent: yes
+- Dry-run: not applicable (read-only)
+- Errors: `E_STATE_VERSION`, `E_NOT_FOUND`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `id` | `--id` (positional) | integer | yes | Numeric ID from a Job record. |
+
+Example: Inspect a Job by numeric ID
+
+Use the ID from the start response or job.list.
+
+```sh
+nas job get 1010
+```
+
+MCP `nas_job_get` arguments:
+
+```json
+{"id":1010}
+```
+
+## job.list
+
+List active or retained Jobs
+
+Lists running Jobs by descending start revision, then retained terminal Jobs by descending finish revision when requested. Observations use the same snapshot time.
+
+- CLI: `nas job list [--capability <string>] [--state <active|all>]`
+- MCP tool: `nas_job_list`
+- Risk: read
+- Idempotent: yes
+- Dry-run: not applicable (read-only)
+- Errors: `E_STATE_VERSION`, `E_VALIDATION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `capability` | `--capability` | string | no | Exact capability ID that started the Job. |
+| `state` | `--state` | enum(active|all) | no | Active includes all running Jobs, even those due for settlement. |
+
+Example: Find retained SMART tests
+
+```sh
+nas job list --capability storage.smart.test --state all
+```
+
+MCP `nas_job_list` arguments:
+
+```json
+{"capability":"storage.smart.test","state":"all"}
+```
+
+## job.settle
+
+Settle a due Job
+
+Records a due Job's outcome, applies its effects, and releases its claims. For a terminal Job, returns the existing record.
+
+- CLI: `nas job settle <ID>`
+- MCP tool: `nas_job_settle`
+- Risk: write
+- Idempotent: yes
+- Dry-run: supported
+- Errors: `E_NOT_FOUND`, `E_PRECONDITION`, `E_STATE_VERSION`, `E_UNSUPPORTED`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `id` | `--id` (positional) | integer | yes |  |
+
+Example: Preview settlement of Job 12
+
+The preview lists possible outcomes for a due Job.
+
+```sh
+nas job settle 12 --dry-run
+```
+
+MCP `nas_job_settle` arguments:
+
+```json
+{"dry_run":true,"id":12}
 ```
 
 ## share.create
@@ -536,6 +671,229 @@ MCP `nas_share_update` arguments:
 
 ```json
 {"description":"Family photos and videos","name":"media"}
+```
+
+## storage.disk.get
+
+Show a simulated disk
+
+Shows committed disk metadata, including membership and SMART health.
+
+- CLI: `nas storage disk get <ID>`
+- MCP tool: `nas_storage_disk_get`
+- Risk: read
+- Idempotent: yes
+- Dry-run: not applicable (read-only)
+- Errors: `E_STATE_VERSION`, `E_NOT_FOUND`, `E_VALIDATION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `id` | `--id` (positional) | string | yes | Identifier assigned by the backend, such as disk1. |
+
+Example: Inspect disk1
+
+```sh
+nas storage disk get disk1
+```
+
+MCP `nas_storage_disk_get` arguments:
+
+```json
+{"id":"disk1"}
+```
+
+## storage.disk.list
+
+List simulated disks
+
+Lists committed disk metadata in enclosure slot order.
+
+- CLI: `nas storage disk list`
+- MCP tool: `nas_storage_disk_list`
+- Risk: read
+- Idempotent: yes
+- Dry-run: not applicable (read-only)
+- Errors: `E_STATE_VERSION`
+
+Example: List disks in the active profile
+
+```sh
+nas storage disk list
+```
+
+MCP `nas_storage_disk_list` arguments:
+
+```json
+{}
+```
+
+## storage.pool.get
+
+Show a simulated storage pool
+
+Shows a pool's RAID slot membership, state, capacity, and running Job ID when present.
+
+- CLI: `nas storage pool get <NAME>`
+- MCP tool: `nas_storage_pool_get`
+- Risk: read
+- Idempotent: yes
+- Dry-run: not applicable (read-only)
+- Errors: `E_STATE_VERSION`, `E_NOT_FOUND`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `name` | `--name` (positional) | string | yes | Case-insensitive storage resource name. |
+
+Example: Inspect pool1
+
+```sh
+nas storage pool get pool1
+```
+
+MCP `nas_storage_pool_get` arguments:
+
+```json
+{"name":"pool1"}
+```
+
+## storage.pool.list
+
+List simulated storage pools
+
+Lists pools by UID with committed capacities, RAID slot membership, and running Job IDs.
+
+- CLI: `nas storage pool list`
+- MCP tool: `nas_storage_pool_list`
+- Risk: read
+- Idempotent: yes
+- Dry-run: not applicable (read-only)
+- Errors: `E_STATE_VERSION`
+
+Example: List pools in the active profile
+
+```sh
+nas storage pool list
+```
+
+MCP `nas_storage_pool_list` arguments:
+
+```json
+{}
+```
+
+## storage.smart.get
+
+Show a disk's SMART metadata
+
+Shows committed SMART counters and the last recorded test result.
+
+- CLI: `nas storage smart get <DISK>`
+- MCP tool: `nas_storage_smart_get`
+- Risk: read
+- Idempotent: yes
+- Dry-run: not applicable (read-only)
+- Errors: `E_STATE_VERSION`, `E_NOT_FOUND`, `E_VALIDATION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `disk` | `--disk` (positional) | string | yes | Identifier assigned by the backend, such as disk1. |
+
+Example: Inspect SMART metadata for disk1
+
+```sh
+nas storage smart get disk1
+```
+
+MCP `nas_storage_smart_get` arguments:
+
+```json
+{"disk":"disk1"}
+```
+
+## storage.smart.test
+
+Start a SMART test
+
+Starts a simulated SMART test and claims the disk until the Job is settled or cancelled. Use job.settle to record the result.
+
+- CLI: `nas storage smart test <DISK> --kind <short|long>`
+- MCP tool: `nas_storage_smart_test`
+- Risk: write
+- Idempotent: no
+- Dry-run: supported
+- Errors: `E_NOT_FOUND`, `E_CONFLICT`, `E_PRECONDITION`, `E_STATE_VERSION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `disk` | `--disk` (positional) | string | yes |  |
+| `kind` | `--kind` | enum(short|long) | yes |  |
+
+Example: Start a short test on disk1
+
+Keep the Job ID. If the response is lost, inspect job.list with state=all before trying again.
+
+```sh
+nas storage smart test disk1 --kind short
+```
+
+MCP `nas_storage_smart_test` arguments:
+
+```json
+{"disk":"disk1","kind":"short"}
+```
+
+## storage.volume.get
+
+Show a simulated volume
+
+Shows a volume's pool, filesystem, capacity, usage, status, and share count.
+
+- CLI: `nas storage volume get <NAME>`
+- MCP tool: `nas_storage_volume_get`
+- Risk: read
+- Idempotent: yes
+- Dry-run: not applicable (read-only)
+- Errors: `E_STATE_VERSION`, `E_NOT_FOUND`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `name` | `--name` (positional) | string | yes | Case-insensitive storage resource name. |
+
+Example: Inspect volume1
+
+```sh
+nas storage volume get volume1
+```
+
+MCP `nas_storage_volume_get` arguments:
+
+```json
+{"name":"volume1"}
+```
+
+## storage.volume.list
+
+List simulated volumes
+
+Lists volumes by UID with usage, status derived from the committed pool, and share counts.
+
+- CLI: `nas storage volume list`
+- MCP tool: `nas_storage_volume_list`
+- Risk: read
+- Idempotent: yes
+- Dry-run: not applicable (read-only)
+- Errors: `E_STATE_VERSION`
+
+Example: List volumes in the active profile
+
+```sh
+nas storage volume list
+```
+
+MCP `nas_storage_volume_list` arguments:
+
+```json
+{}
 ```
 
 ## system.info

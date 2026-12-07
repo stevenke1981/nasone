@@ -459,7 +459,7 @@ fn h19_group_delete_with_only_destructive_permission_is_denied() {
 
 #[test]
 fn h19_lifecycle_users_and_groups_start_empty_and_names_are_unique() {
-    let root = Root::v2("h19f", &["media"]);
+    let root = Root::current("h19f", &["media"]);
     let st = s(&root);
     let rev0 = root.revision();
 

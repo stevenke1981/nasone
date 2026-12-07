@@ -56,7 +56,7 @@ nas share create media --volume volume1 --description "Family photos" --json
 nas share get media --json
 ```
 
-The dry-run returns `ok: true`, `dry_run: true`, `plan.data_loss: "none"`, and `plan.confirmation: null` (a write needs no token). Nothing is written. The create returns `data: {"name":"media","volume":"volume1","description":"Family photos","uid":4}` and `meta.revision` goes up by one. `uid` is stable for the life of the share and is never reused.
+The dry-run returns `ok: true`, `dry_run: true`, `plan.data_loss: "none"`, and `plan.confirmation: null` (a write needs no token). Nothing is written. The create returns `data: {"name":"media","volume":"volume1","description":"Family photos","uid":10}` and `meta.revision` goes up by one. `uid` is stable for the life of the share and is never reused.
 
 Errors you will meet on create:
 
@@ -134,7 +134,7 @@ max_risk = "destructive"
    ```
 
    ```json
-   {"ok":true,"capability":"share.delete","data":{"name":"media","uid":4},"dry_run":false,"error":null,"meta":{"revision":3,...}}
+   {"ok":true,"capability":"share.delete","data":{"name":"media","uid":10},"dry_run":false,"error":null,"meta":{"revision":3,...}}
    ```
 
    The revision goes up by two: one for the approval and one for the delete. The token is now spent.

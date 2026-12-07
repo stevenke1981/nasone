@@ -2,11 +2,10 @@
 //! real composition root (`compose::build_registry`), the same registry the
 //! `nas-mcp` binary serves.
 //!
-//! The batch-2 base (11/15/17/21) is checked today. The M3-1 and M3-2 tables
-//! are written out in full and run as soon as the storage and job
-//! capabilities (C3-03/C3-04, C3-05..) are registered; until then they are
-//! `#[ignore]`d. The stage-aware test below picks the table that matches what
-//! the registry holds, so it passes before and after those tasks land.
+//! The batch-2 base (11/15/17/21) and the M3-1 table (20/27/29/33, C3-03 and
+//! C3-04 registered, the five M3-2 capabilities absent) are checked. The
+//! stage-aware test below picks the table that matches what the registry
+//! holds, so it also passes once M3-2 (C3-05/C3-06) registers its five.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -223,7 +222,6 @@ fn batch2_base_is_unchanged_at_every_stage() {
 }
 
 #[test]
-#[ignore = "needs C3-03/C3-04"]
 fn m31_tools_list_counts_ids_risk_and_tags() {
     let r = registry();
     assert!(has_m31(&r), "storage/job capabilities are not registered");
@@ -232,7 +230,6 @@ fn m31_tools_list_counts_ids_risk_and_tags() {
 }
 
 #[test]
-#[ignore = "needs C3-03/C3-04"]
 fn m31_has_no_m32_capability() {
     let r = registry();
     assert!(has_m31(&r), "storage/job capabilities are not registered");

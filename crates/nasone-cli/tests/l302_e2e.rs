@@ -1,10 +1,9 @@
 //! L3-02 end to end through the built `nas` binary on the real mock backend.
 //!
-//! Every test here needs mock work that is not on this branch yet and is
-//! `#[ignore]`d with the task that provides it (X3-01a enables them):
-//! `C3-01` (v3 state, seeds, migration), `C3-02` (Job transactions and
-//! `NASONE_MOCK_JOB_SECS`), `C3-04` (`storage.smart.test`, `job.settle`,
-//! `job.cancel`). Piped stdio, so no terminal conditions hold.
+//! Runs on the mock of `C3-01` (v3 state, seeds, migration), `C3-02` (Job
+//! transactions and `NASONE_MOCK_JOB_SECS`) and `C3-04`
+//! (`storage.smart.test`, `job.settle`, `job.cancel`). Piped stdio, so no
+//! terminal conditions hold.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -47,6 +46,7 @@ fn nas_with(state: &Path, job_secs: Option<&str>, args: &[&str]) -> Run {
         .env("NASONE_STATE_DIR", state)
         .env_remove("NASONE_PROFILE")
         .env_remove("NASONE_MOCK_JOB_SECS")
+        .env_remove("NASONE_MOCK_FAULT")
         .stdin(Stdio::null());
     if let Some(s) = job_secs {
         cmd.env("NASONE_MOCK_JOB_SECS", s);
@@ -99,7 +99,6 @@ fn start_smart_test(state: &Path, job_secs: &str) -> u64 {
 
 /// J4/J5: the seeds of ADR-003 §4.4 initialize as v3 at revision 0.
 #[test]
-#[ignore = "needs C3-01"]
 fn init_creates_every_seed_as_v3() {
     for seed in ["empty", "bare-4bay", "home-4bay", "home-4bay-degraded"] {
         let t = Tmp::new(seed);
@@ -114,7 +113,6 @@ fn init_creates_every_seed_as_v3() {
 /// J12: v2 -> v3 in one call; a rerun changes no byte and adds no second
 /// `migrate` line.
 #[test]
-#[ignore = "needs C3-01"]
 fn migrate_takes_a_v2_profile_to_v3_and_a_rerun_is_a_no_op() {
     use nasone_core::backend::Backend as _;
     let t = Tmp::new("migrate-v2");
@@ -136,7 +134,6 @@ fn migrate_takes_a_v2_profile_to_v3_and_a_rerun_is_a_no_op() {
 /// J5: `nas job wait --timeout 1` on a 3600 s Job: `E_TIMEOUT`, exit 9, the
 /// Job still running and not one byte changed.
 #[test]
-#[ignore = "needs C3-02 and C3-04"]
 fn job_wait_times_out_without_touching_the_job() {
     let t = Tmp::new("wait-timeout");
     assert_eq!(nas(&t.state(), &["init", "--seed", "bare-4bay"]).code, 0);
@@ -161,7 +158,6 @@ fn job_wait_times_out_without_touching_the_job() {
 /// J5: waiting on a Job that is due settles it; waiting on a finished Job
 /// answers at once and writes nothing.
 #[test]
-#[ignore = "needs C3-02 and C3-04"]
 fn job_wait_settles_a_due_job_and_returns_a_finished_one_unchanged() {
     let t = Tmp::new("wait-settle");
     assert_eq!(nas(&t.state(), &["init", "--seed", "bare-4bay"]).code, 0);
@@ -182,7 +178,6 @@ fn job_wait_settles_a_due_job_and_returns_a_finished_one_unchanged() {
 
 /// J5: an unknown Job.
 #[test]
-#[ignore = "needs C3-04"]
 fn job_wait_on_an_unknown_job_is_not_found() {
     let t = Tmp::new("wait-unknown");
     assert_eq!(nas(&t.state(), &["init", "--seed", "bare-4bay"]).code, 0);
@@ -193,7 +188,6 @@ fn job_wait_on_an_unknown_job_is_not_found() {
 /// J13: on an unmigrated v2 profile `nas job wait` says `older` and the
 /// state is not touched.
 #[test]
-#[ignore = "needs C3-01"]
 fn job_wait_on_v2_is_older() {
     use nasone_core::backend::Backend as _;
     let t = Tmp::new("wait-v2");

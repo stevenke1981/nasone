@@ -58,7 +58,7 @@ fn names(prefix: &str, n: usize) -> Vec<String> {
 fn chain_root(tag: &str, n: usize) -> Root {
     let shares = names("s", n);
     let refs: Vec<&str> = shares.iter().map(String::as_str).collect();
-    Root::v2(tag, &refs)
+    Root::current(tag, &refs)
 }
 
 fn assert_complete(root: &Root) {
@@ -165,12 +165,18 @@ fn legacy_root(c: &Case) -> (Root, Vec<u8>) {
 }
 
 /// What a completed migration must have written for `legacy`.
+///
+/// ADR-003 §5.2: one `nas migrate` now takes a v1 profile through two
+/// commit points. v1→v2 is ADR-002 §7 unchanged (revision kept, legacy bytes
+/// kept, `chain_start`, key created); v2→v3 adds `revision + 1` and one
+/// `migrate` line (`from: 2`, `to: 3`). §8 lists `schema_version = 3` and the
+/// `migrate` line as the allowed differences from the batch-2 gate.
 fn assert_migrated(root: &Root, legacy: &[u8], revision: u64, gaps: &Value) {
-    assert_eq!(root.schema(), 2);
+    assert_eq!(root.schema(), CURRENT_SCHEMA);
     assert_eq!(
         root.revision(),
-        revision,
-        "migrate does not change the revision"
+        revision + 1,
+        "v1→v2 keeps the revision, v2→v3 adds one"
     );
     let key = std::fs::read(root.key_path()).expect("migrate creates the key");
     assert_eq!(key.len(), 40);
@@ -190,15 +196,21 @@ fn assert_migrated(root: &Root, legacy: &[u8], revision: u64, gaps: &Value) {
         assert_eq!(rest.first(), Some(&b'\n'), "the missing LF is added");
         rest = &rest[1..];
     }
-    assert!(rest.ends_with(b"\n"), "chain_start ends with LF");
+    assert!(rest.ends_with(b"\n"), "the new lines end with LF");
     let lines = json_lines(rest);
-    assert_eq!(lines.len(), 1, "exactly one new line: {lines:?}");
+    assert_eq!(lines.len(), 2, "exactly chain_start and migrate: {lines:?}");
     let start = &lines[0];
     assert_eq!(start["kind"], json!("chain_start"), "{start}");
     assert_eq!(start["seq"], json!(1), "{start}");
     assert_eq!(start["revision"], json!(revision), "{start}");
     assert_eq!(start["legacy_bytes"], json!(legacy.len()), "{start}");
     assert_eq!(start["prev"], json!(canon::sha256_hex(legacy)), "{start}");
+    let step = &lines[1];
+    assert_eq!(step["kind"], json!("migrate"), "{step}");
+    assert_eq!(step["seq"], json!(2), "{step}");
+    assert_eq!(step["from"], json!(2), "{step}");
+    assert_eq!(step["to"], json!(3), "{step}");
+    assert_eq!(step["revision"], json!(revision + 1), "{step}");
 
     let v = verify(root);
     assert_eq!(v.code, 0, "{}", v.env);
@@ -338,7 +350,7 @@ fn h17_migrate_racing_a_candidate_writer_is_ordered_by_the_one_lock() {
             assert_eq!(write.err_code(), "E_STATE_VERSION", "{}", write.env);
         }
         assert_eq!(root.share_names().contains(&"late".to_owned()), wrote);
-        assert_eq!(root.schema(), 2);
+        assert_eq!(root.schema(), CURRENT_SCHEMA);
         let report = verify_report(&verify(&root));
         assert_eq!(
             report["status"],
@@ -373,7 +385,13 @@ fn keep_case(tag: &'static str) -> Case {
 
 fn assert_b1_newer(r: &acc::Run) {
     assert_eq!(r.err_code(), "E_STATE_VERSION", "{}", r.env);
-    assert_eq!(r.env["error"]["details"]["found"], json!(2), "{}", r.env);
+    // ADR-003 §8: the migrated profile is v3 (it was 2 in batch 2).
+    assert_eq!(
+        r.env["error"]["details"]["found"],
+        json!(CURRENT_SCHEMA),
+        "{}",
+        r.env
+    );
     assert_eq!(
         r.env["error"]["details"]["supported"],
         json!(1),
@@ -466,9 +484,10 @@ fn h17_queued_batch1_writer_and_migrate_share_one_lock_and_never_complete_revers
             wrote,
             "round {round}"
         );
-        assert_eq!(root.schema(), 2);
+        assert_eq!(root.schema(), CURRENT_SCHEMA);
         let file = std::fs::read(root.audit()).unwrap();
         assert!(file.starts_with(&before), "round {round}: legacy prefix");
+        // v2→v3 adds one revision (ADR-003 §5.2) on top of the v1 write.
         if wrote {
             // v1 committed first: its line sits in the legacy section,
             // before chain_start, and its revision is the migrated one.
@@ -478,9 +497,9 @@ fn h17_queued_batch1_writer_and_migrate_share_one_lock_and_never_complete_revers
                 .position(|l| l["kind"] == json!("chain_start"))
                 .expect("chain_start");
             assert_eq!(start, json_lines(&before).len() + 1, "round {round}");
-            assert_eq!(root.revision(), revision + 1);
+            assert_eq!(root.revision(), revision + 2);
         } else {
-            assert_eq!(root.revision(), revision);
+            assert_eq!(root.revision(), revision + 1);
         }
         let v = verify_report(&verify(&root));
         assert_eq!(v["status"], json!("complete"), "round {round}: {v}");
@@ -576,7 +595,14 @@ fn h17_ii_a_audit_append_failure_after_commit_is_partial_and_the_rerun_appends_o
             "{}",
             r.env
         );
+        // ADR-003 §5.2: the failing v1→v2 step stops the call at v2.
         assert_eq!(root.schema(), 2, "v2 is in effect");
+        assert_eq!(
+            r.env["error"]["details"]["schema_version"],
+            json!(2),
+            "{}",
+            r.env
+        );
         let stored = unconfirmed(&root);
         assert!(
             !stored.is_empty(),
@@ -591,20 +617,26 @@ fn h17_ii_a_audit_append_failure_after_commit_is_partial_and_the_rerun_appends_o
         );
         let state_before = file_before.state.clone();
 
+        // The re-run completes the v1→v2 step with the stored bytes only,
+        // then takes the v2→v3 step (its own commit point, one `migrate`
+        // line). Batch 2 stopped there with no state byte changed; the
+        // v2→v3 commit is the §8 difference.
         let m = nas(&root.state(), &["migrate"]);
         assert_eq!(m.code, 0, "{}: {}", c.tag, m.env);
         let after = root.files();
-        assert_eq!(
-            after.state, state_before,
-            "{}: the re-run changes no state byte",
-            c.tag
-        );
+        assert_ne!(after.state, state_before, "{}: the v2→v3 commit", c.tag);
         let appended = after.appended_since(&file_before);
+        let body = &appended[..appended.len() - 1];
+        let cut = body.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let (replayed, step) = appended.split_at(cut);
         assert!(
-            !appended.is_empty() && stored.ends_with(&appended),
-            "{}: only bytes saved in the state are appended: {appended:?} of {stored:?}",
+            !replayed.is_empty() && stored.ends_with(replayed),
+            "{}: only bytes saved in the state are replayed: {replayed:?} of {stored:?}",
             c.tag
         );
+        let step = json_lines(step);
+        assert_eq!(step.len(), 1, "{}", c.tag);
+        assert_eq!(step[0]["kind"], json!("migrate"), "{}", c.tag);
         assert_migrated(&root, &legacy, revision, &c.gaps);
     }
 }
@@ -616,6 +648,7 @@ fn h17_ii_b_a_key_failure_after_commit_needs_rotate_and_migrate_never_makes_a_ke
         root.config(ADMIN);
         let r = fault(&root.state(), &["migrate"], "key_create");
         assert_eq!(r.err_code(), "E_PARTIAL", "{}: {}", c.tag, r.env);
+        // ADR-003 §5.2: the call stops at the v2 it committed.
         assert_eq!(root.schema(), 2);
         assert!(
             !root.key_path().exists(),
@@ -629,6 +662,20 @@ fn h17_ii_b_a_key_failure_after_commit_needs_rotate_and_migrate_never_makes_a_ke
             .collect();
         assert!(leftovers.is_empty(), "{}: {leftovers:?}", c.tag);
 
+        // ADR-003 §5.2: the second call takes the v2→v3 step (a commit) and
+        // then finds the key missing: `E_PARTIAL`, `key_missing`, no key.
+        let m = nas(&root.state(), &["migrate"]);
+        assert_eq!(m.err_code(), "E_PARTIAL", "{}: {}", c.tag, m.env);
+        assert_eq!(m.reason(), "key_missing", "{}: {}", c.tag, m.env);
+        assert_eq!(
+            m.env["error"]["details"]["schema_version"],
+            json!(3),
+            "{}",
+            m.env
+        );
+        assert_eq!(root.schema(), CURRENT_SCHEMA);
+        assert!(!root.key_path().exists(), "{}: migrate made a key", c.tag);
+        // §5.3: a re-run on v3 is the batch-2 answer and creates nothing.
         let snap = root.snapshot();
         let m = nas(&root.state(), &["migrate"]);
         m.assert_refused("E_PRECONDITION", "key_missing");
@@ -1219,7 +1266,7 @@ fn h14_h15_while_the_tail_is_pending_four_kinds_of_request_change_no_byte() {
 
 #[test]
 fn h15_a_high_risk_dry_run_changes_no_byte() {
-    let root = Root::v2("h15d", &["media"]);
+    let root = Root::current("h15d", &["media"]);
     let snap = root.snapshot();
     let d = delete_dry_run(&root.state(), "media");
     assert_eq!(d.code, 0, "{}", d.env);
@@ -1252,7 +1299,7 @@ fn h15_g9_read_limit_refusing_a_write_changes_no_byte_on_v2() {
 
 #[test]
 fn h15_a_refused_high_risk_request_adds_one_refusal_line_on_a_valid_tail() {
-    let root = Root::v2("h15v", &["media"]);
+    let root = Root::current("h15v", &["media"]);
     // (a) no token, (b) permission denied by policy.
     let before = root.files();
     let r = nas(&root.state(), &["share", "delete", "media"]);
@@ -1311,7 +1358,7 @@ fn h15_a_refused_request_on_a_pending_tail_is_not_recorded_and_says_so() {
 
 #[test]
 fn h15_a_refused_request_without_an_audit_file_creates_none_and_warns() {
-    let root = Root::v2("h15a", &["media"]);
+    let root = Root::current("h15a", &["media"]);
     std::fs::remove_file(root.audit()).unwrap();
     let state_before = std::fs::read(root.state_json()).unwrap();
     // A malformed token is refused before any lock; the refusal cannot be

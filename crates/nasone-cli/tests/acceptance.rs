@@ -260,28 +260,10 @@ fn g5_smoke_through_acceptance_harness() {
     let root = Root::new("g5");
     root.init();
     let mut p = root.mcp(&[]);
-    let mut names = tool_names(&mut p);
-    names.sort_unstable();
-    assert_eq!(
-        names,
-        [
-            "nas_audit_verify",
-            "nas_doctor_run",
-            "nas_group_create",
-            "nas_group_get",
-            "nas_group_list",
-            "nas_share_create",
-            "nas_share_get",
-            "nas_share_list",
-            "nas_share_permission_effective",
-            "nas_share_permission_get",
-            "nas_share_update",
-            "nas_system_info",
-            "nas_user_create",
-            "nas_user_get",
-            "nas_user_list"
-        ]
-    );
+    // ADR-003 §8: the default `--max-risk write` lists the batch-2 tools plus
+    // the M3-1 storage and job tools (27), no M3-2 tool.
+    let names = tool_names(&mut p);
+    acc::mcp_common::assert_m31_tools(&names, "write");
     let info = mcp_call(&mut p, "nas_system_info", json!({}));
     assert_eq!(info["data"]["state"]["status"], json!("healthy"), "{info}");
     mcp_finish(p);
@@ -567,9 +549,11 @@ fn g8_corrupt_state_json() {
 
 #[test]
 fn g8_newer_schema_version() {
+    // "Newer" is one past the schema this binary writes: 3 is supported
+    // since ADR-003 (§8: `schema_version = 3` is an allowed difference).
     g8_run(
         "g8n",
-        br#"{"schema_version":3,"revision":0,"volumes":[],"shares":[],"future":true}"#,
+        br#"{"schema_version":4,"revision":0,"volumes":[],"shares":[],"future":true}"#,
         "E_STATE_VERSION",
         8,
     );
