@@ -19,7 +19,7 @@
 
 use std::fmt;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -132,6 +132,247 @@ pub fn fingerprint(cap: &str, target: &Value, dependents: &Value) -> Result<Stri
     m.insert("target".to_owned(), target.clone());
     m.insert("dependents".to_owned(), dependents.clone());
     Ok(sha256_hex(&to_canonical_bytes(&Value::Object(m))?))
+}
+
+// ---------------------------------------------------------------------------
+// Plan basis (ADR-003 §7.1)
+// ---------------------------------------------------------------------------
+
+/// One line of a plan summary: `k` from the capability's closed key list,
+/// `v` the displayed value (ADR-003 §7.1). The same `k` may repeat: it then
+/// lists the items of a list, in order.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fact {
+    /// ASCII key, e.g. `"dependents.disks.serial"`.
+    pub k: String,
+    /// Value as text.
+    pub v: String,
+}
+
+impl Fact {
+    /// A fact `k = v`.
+    pub fn new(k: impl Into<String>, v: impl Into<String>) -> Self {
+        Self {
+            k: k.into(),
+            v: v.into(),
+        }
+    }
+}
+
+/// The single plan basis of a high-risk storage capability (ADR-003 K26,
+/// §7.1): fixed keys, collections sorted by `uid` (pool members by slot),
+/// every part canonicalizable with `c1`. Both the fingerprint and
+/// `summary.facts` are derived from it by [`seal_basis`]; nothing that is
+/// not shown goes into it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Basis {
+    /// The resource acted on.
+    pub target: Value,
+    /// What the plan depends on, one member per kind of dependent. May not
+    /// contain a `semantics` member (that name carries [`Basis::semantics`]
+    /// in the fingerprint).
+    pub dependents: Map<String, Value>,
+    /// What the plan means: capacity, data loss, outcomes, duration.
+    pub semantics: Value,
+}
+
+/// Fact value of an empty array or object (shown, so its change is visible).
+pub const FACT_NONE: &str = "(none)";
+
+/// Name of the member that only accompanies a fact (ADR-003 §7.1): it takes
+/// part in the fingerprint but is never shown.
+pub const BASIS_UID: &str = "uid";
+
+/// Why a basis cannot be sealed. Always a bug in the capability, never in the
+/// caller's input: the invoker reports it as `E_INTERNAL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BasisError {
+    /// The basis does not canonicalize (`c1`).
+    Canon(CanonError),
+    /// `dependents` has a `semantics` member.
+    SemanticsInDependents,
+    /// The capability's key list is empty, repeats a key or has a key that
+    /// is not a non-empty dotted ASCII path.
+    InvalidKeyList(String),
+    /// A derived fact key is not in the capability's closed key list.
+    UnknownFactKey(String),
+    /// An object holds a `uid` but no fact for it to accompany (JSON
+    /// pointer of the object inside the basis).
+    BareUid(String),
+}
+
+impl fmt::Display for BasisError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BasisError::Canon(e) => write!(f, "plan basis: {e}"),
+            BasisError::SemanticsInDependents => {
+                f.write_str("plan basis: `dependents` may not have a `semantics` member")
+            }
+            BasisError::InvalidKeyList(why) => write!(f, "plan basis key list: {why}"),
+            BasisError::UnknownFactKey(k) => {
+                write!(
+                    f,
+                    "plan basis: fact key `{k}` is not in the capability's key list"
+                )
+            }
+            BasisError::BareUid(at) => {
+                write!(f, "plan basis: the `uid` at `{at}` accompanies no fact")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BasisError {}
+
+impl From<CanonError> for BasisError {
+    fn from(e: CanonError) -> Self {
+        BasisError::Canon(e)
+    }
+}
+
+/// Fingerprint and facts of one basis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedBasis {
+    /// `SHA-256(c1 { "c": "c1", cap, target, dependents: { ...dependents,
+    /// semantics } })`, lowercase hex: the shape of [`fingerprint`].
+    pub fingerprint: String,
+    /// Ordered `summary.facts`.
+    pub facts: Vec<Fact>,
+}
+
+/// Checks a capability's closed fact-key list: non-empty, no repeats, each
+/// key a dot-separated path of non-empty ASCII segments `[a-z0-9_]` whose
+/// first segment is `target`, `dependents` or `semantics`.
+pub fn check_fact_keys(keys: &[&str]) -> Result<(), BasisError> {
+    if keys.is_empty() {
+        return Err(BasisError::InvalidKeyList("it is empty".to_owned()));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for k in keys {
+        let segs: Vec<&str> = k.split('.').collect();
+        let ok_seg = |s: &&str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        };
+        if !segs.iter().all(ok_seg) || !matches!(segs[0], "target" | "dependents" | "semantics") {
+            return Err(BasisError::InvalidKeyList(format!(
+                "`{k}` is not a `target`/`dependents`/`semantics` path"
+            )));
+        }
+        if !seen.insert(*k) {
+            return Err(BasisError::InvalidKeyList(format!("`{k}` repeats")));
+        }
+    }
+    Ok(())
+}
+
+fn fact_text(v: &Value) -> Option<String> {
+    match v {
+        Value::Null => Some("null".to_owned()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => Some(s.clone()),
+        Value::Array(a) if a.is_empty() => Some(FACT_NONE.to_owned()),
+        Value::Object(o) if o.is_empty() => Some(FACT_NONE.to_owned()),
+        Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
+/// Appends the facts of `v` at key `k` (JSON pointer `at`) and returns how
+/// many it appended.
+fn walk_facts(k: &str, at: &str, v: &Value, out: &mut Vec<Fact>) -> Result<usize, BasisError> {
+    if let Some(text) = fact_text(v) {
+        out.push(Fact::new(k, text));
+        return Ok(1);
+    }
+    let before = out.len();
+    match v {
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                walk_facts(k, &format!("{at}/{i}"), item, out)?;
+            }
+        }
+        Value::Object(members) => {
+            // Bytewise key order, as in `c1`; null members are absent.
+            let mut keys: Vec<&String> = members.keys().collect();
+            keys.sort();
+            let mut has_uid = false;
+            for key in keys {
+                let member = &members[key];
+                if member.is_null() {
+                    continue;
+                }
+                if key == BASIS_UID {
+                    has_uid = true;
+                    continue;
+                }
+                let child_at = format!("{at}/{}", key.replace('~', "~0").replace('/', "~1"));
+                walk_facts(&format!("{k}.{key}"), &child_at, member, out)?;
+            }
+            if has_uid && out.len() == before {
+                return Err(BasisError::BareUid(at.to_owned()));
+            }
+        }
+        _ => {}
+    }
+    Ok(out.len() - before)
+}
+
+/// The ordered facts of `basis`, a pure function of the basis alone
+/// (ADR-003 §7.1, K26): `target`, then each `dependents` member in bytewise
+/// key order, then `semantics`. Every non-null leaf becomes one fact whose
+/// key is its dotted path without array indices (so list items repeat a
+/// key, in list order) and whose value is its text (strings verbatim,
+/// integers in decimal, `true`/`false`, `null` inside arrays); an empty array
+/// or object is one fact [`FACT_NONE`]. Object members are visited in
+/// bytewise key order; members named [`BASIS_UID`] are never shown but must
+/// sit in an object that shows at least one other fact.
+pub fn basis_facts(basis: &Basis) -> Result<Vec<Fact>, BasisError> {
+    let mut out = Vec::new();
+    walk_facts("target", "/target", &basis.target, &mut out)?;
+    let mut keys: Vec<&String> = basis.dependents.keys().collect();
+    keys.sort();
+    for key in keys {
+        let member = &basis.dependents[key];
+        if member.is_null() {
+            continue;
+        }
+        walk_facts(
+            &format!("dependents.{key}"),
+            &format!("/dependents/{key}"),
+            member,
+            &mut out,
+        )?;
+    }
+    walk_facts("semantics", "/semantics", &basis.semantics, &mut out)?;
+    Ok(out)
+}
+
+/// The fingerprint of `basis` for capability `cap` (ADR-003 §7.1): the
+/// ADR-002 §4.3 shape with `semantics` folded into `dependents`.
+pub fn basis_fingerprint(cap: &str, basis: &Basis) -> Result<String, BasisError> {
+    if basis.dependents.contains_key("semantics") {
+        return Err(BasisError::SemanticsInDependents);
+    }
+    let mut dependents = basis.dependents.clone();
+    dependents.insert("semantics".to_owned(), basis.semantics.clone());
+    Ok(fingerprint(cap, &basis.target, &Value::Object(dependents))?)
+}
+
+/// The only way to turn a basis into a fingerprint and `summary.facts`
+/// (ADR-003 K26, §7.1): canonicalizes the basis, computes
+/// [`basis_fingerprint`] and [`basis_facts`], and checks every fact key
+/// against the capability's closed list `keys`.
+pub fn seal_basis(cap: &str, basis: &Basis, keys: &[&str]) -> Result<SealedBasis, BasisError> {
+    check_fact_keys(keys)?;
+    let fingerprint = basis_fingerprint(cap, basis)?;
+    let facts = basis_facts(basis)?;
+    if let Some(f) = facts.iter().find(|f| !keys.contains(&f.k.as_str())) {
+        return Err(BasisError::UnknownFactKey(f.k.clone()));
+    }
+    Ok(SealedBasis { fingerprint, facts })
 }
 
 fn pointer(path: &[String]) -> String {
@@ -712,5 +953,238 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    // ---- plan basis (ADR-003 §7.1) ----
+
+    fn disk(uid: u64, id: &str, slot: u64, serial: &str) -> Value {
+        json!({
+            "uid": uid, "id": id, "slot": slot, "model": "WD40EFRX", "serial": serial,
+            "size_bytes": 4_000_000_000_000_u64, "status": "in_pool", "health": "healthy",
+            "last_test": null
+        })
+    }
+
+    fn repair_basis() -> Basis {
+        let mut dependents = Map::new();
+        dependents.insert(
+            "disks".into(),
+            json!([disk(3, "disk1", 1, "S1"), disk(4, "disk2", 2, "S2")]),
+        );
+        dependents.insert("failed".into(), json!({ "uid": 4, "slot": 1 }));
+        dependents.insert("volumes".into(), json!([{ "uid": 9, "name": "volume1" }]));
+        dependents.insert("shares".into(), json!([]));
+        Basis {
+            target: json!({ "uid": 7, "name": "pool1", "raid": "raid5", "status": "degraded",
+                            "size_bytes": 8_000_000_000_000_u64 }),
+            dependents,
+            semantics: json!({ "wiped": ["disk4"], "duration_secs": 120,
+                               "outcomes": ["succeeded", "failed", "cancelled"],
+                               "capacity_unchanged": true }),
+        }
+    }
+
+    const REPAIR_KEYS: &[&str] = &[
+        "target.name",
+        "target.raid",
+        "target.status",
+        "target.size_bytes",
+        "dependents.disks.id",
+        "dependents.disks.slot",
+        "dependents.disks.model",
+        "dependents.disks.serial",
+        "dependents.disks.size_bytes",
+        "dependents.disks.status",
+        "dependents.disks.health",
+        "dependents.disks.last_test",
+        "dependents.failed.slot",
+        "dependents.volumes.name",
+        "dependents.shares",
+        "dependents.shares.name",
+        "semantics.wiped",
+        "semantics.duration_secs",
+        "semantics.outcomes",
+        "semantics.capacity_unchanged",
+    ];
+
+    #[test]
+    fn basis_fingerprint_has_the_adr_002_shape() {
+        let b = repair_basis();
+        let sealed = seal_basis("storage.pool.repair", &b, REPAIR_KEYS).expect("seal");
+        let mut deps = b.dependents.clone();
+        deps.insert("semantics".into(), b.semantics.clone());
+        let expected =
+            fingerprint("storage.pool.repair", &b.target, &Value::Object(deps)).expect("fp");
+        assert_eq!(sealed.fingerprint, expected);
+        assert_eq!(sealed.fingerprint.len(), 64);
+        // The capability id is bound.
+        let other = seal_basis("storage.pool.delete", &b, REPAIR_KEYS).expect("seal");
+        assert_ne!(other.fingerprint, sealed.fingerprint);
+        assert_eq!(other.facts, sealed.facts);
+    }
+
+    #[test]
+    fn basis_facts_are_ordered_and_hide_uids() {
+        let facts = basis_facts(&repair_basis()).expect("facts");
+        let flat: Vec<(&str, &str)> = facts.iter().map(|f| (f.k.as_str(), f.v.as_str())).collect();
+        assert_eq!(
+            flat,
+            vec![
+                ("target.name", "pool1"),
+                ("target.raid", "raid5"),
+                ("target.size_bytes", "8000000000000"),
+                ("target.status", "degraded"),
+                ("dependents.disks.health", "healthy"),
+                ("dependents.disks.id", "disk1"),
+                ("dependents.disks.model", "WD40EFRX"),
+                ("dependents.disks.serial", "S1"),
+                ("dependents.disks.size_bytes", "4000000000000"),
+                ("dependents.disks.slot", "1"),
+                ("dependents.disks.status", "in_pool"),
+                ("dependents.disks.health", "healthy"),
+                ("dependents.disks.id", "disk2"),
+                ("dependents.disks.model", "WD40EFRX"),
+                ("dependents.disks.serial", "S2"),
+                ("dependents.disks.size_bytes", "4000000000000"),
+                ("dependents.disks.slot", "2"),
+                ("dependents.disks.status", "in_pool"),
+                ("dependents.failed.slot", "1"),
+                ("dependents.shares", FACT_NONE),
+                ("dependents.volumes.name", "volume1"),
+                ("semantics.capacity_unchanged", "true"),
+                ("semantics.duration_secs", "120"),
+                ("semantics.outcomes", "succeeded"),
+                ("semantics.outcomes", "failed"),
+                ("semantics.outcomes", "cancelled"),
+                ("semantics.wiped", "disk4"),
+            ]
+        );
+        assert!(flat.iter().all(|(k, _)| !k.ends_with(".uid")));
+        // Pure: same basis, same facts.
+        assert_eq!(basis_facts(&repair_basis()).expect("facts"), facts);
+    }
+
+    #[test]
+    fn every_basis_leaf_changes_the_fingerprint() {
+        let base = seal_basis("storage.pool.repair", &repair_basis(), REPAIR_KEYS)
+            .expect("seal")
+            .fingerprint;
+        type Edit = Box<dyn Fn(&mut Basis)>;
+        let edits: Vec<(&str, Edit)> = vec![
+            ("target.uid", Box::new(|b| b.target["uid"] = json!(8))),
+            (
+                "target.name",
+                Box::new(|b| b.target["name"] = json!("pool2")),
+            ),
+            (
+                "disk serial",
+                Box::new(|b| b.dependents.get_mut("disks").unwrap()[1]["serial"] = json!("X")),
+            ),
+            (
+                "disk uid",
+                Box::new(|b| b.dependents.get_mut("disks").unwrap()[0]["uid"] = json!(30)),
+            ),
+            (
+                "disk order",
+                Box::new(|b| {
+                    if let Some(Value::Array(a)) = b.dependents.get_mut("disks") {
+                        a.swap(0, 1)
+                    }
+                }),
+            ),
+            (
+                "share added",
+                Box::new(|b| {
+                    b.dependents.insert(
+                        "shares".into(),
+                        json!([{ "uid": 11, "name": "media", "volume": "volume1" }]),
+                    );
+                }),
+            ),
+            (
+                "volume recreated",
+                Box::new(|b| b.dependents.get_mut("volumes").unwrap()[0]["uid"] = json!(12)),
+            ),
+            (
+                "duration",
+                Box::new(|b| b.semantics["duration_secs"] = json!(121)),
+            ),
+        ];
+        for (what, edit) in edits {
+            let mut b = repair_basis();
+            edit(&mut b);
+            let fp = basis_fingerprint("storage.pool.repair", &b).expect("fp");
+            assert_ne!(fp, base, "{what}");
+        }
+        // Key order inside an object does not matter (c1).
+        let mut b = repair_basis();
+        let t = b.target.as_object().unwrap().clone();
+        let mut rev = Map::new();
+        for (k, v) in t.into_iter().rev() {
+            rev.insert(k, v);
+        }
+        b.target = Value::Object(rev);
+        assert_eq!(
+            basis_fingerprint("storage.pool.repair", &b).expect("fp"),
+            base
+        );
+    }
+
+    #[test]
+    fn basis_contract_violations() {
+        let mut b = repair_basis();
+        b.dependents.insert("semantics".into(), json!(1));
+        assert_eq!(
+            seal_basis("c.x", &b, REPAIR_KEYS),
+            Err(BasisError::SemanticsInDependents)
+        );
+        // A key outside the closed list.
+        let mut b = repair_basis();
+        b.target["owner"] = json!("me");
+        assert_eq!(
+            seal_basis("c.x", &b, REPAIR_KEYS),
+            Err(BasisError::UnknownFactKey("target.owner".into()))
+        );
+        // A uid that accompanies nothing.
+        let mut b = repair_basis();
+        b.dependents.insert("ghosts".into(), json!([{ "uid": 5 }]));
+        assert_eq!(
+            basis_facts(&b),
+            Err(BasisError::BareUid("/dependents/ghosts/0".into()))
+        );
+        // c1 rules apply (non-integer).
+        let mut b = repair_basis();
+        b.semantics["ratio"] = json!(0.5);
+        assert!(matches!(
+            seal_basis("c.x", &b, REPAIR_KEYS),
+            Err(BasisError::Canon(CanonError {
+                kind: CanonErrorKind::NonInteger,
+                ..
+            }))
+        ));
+        // Key lists.
+        for bad in [
+            &[][..],
+            &["target.name", "target.name"][..],
+            &["other.name"][..],
+            &["target..name"][..],
+            &["target.Name"][..],
+        ] {
+            assert!(
+                matches!(check_fact_keys(bad), Err(BasisError::InvalidKeyList(_))),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(check_fact_keys(REPAIR_KEYS), Ok(()));
+    }
+
+    #[test]
+    fn fact_serde_is_strict() {
+        let f = Fact::new("target.name", "pool1");
+        assert_eq!(
+            serde_json::to_value(&f).unwrap(),
+            json!({ "k": "target.name", "v": "pool1" })
+        );
+        assert!(serde_json::from_value::<Fact>(json!({ "k": "a", "v": "b", "x": 1 })).is_err());
     }
 }
