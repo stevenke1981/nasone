@@ -15,7 +15,21 @@ use nasone_backend_mock::MockBackend;
 use nasone_core::backend::Backend;
 use serde_json::{Value, json};
 
-const EXE: &str = env!("CARGO_BIN_EXE_nas-mcp");
+const CARGO_EXE: &str = env!("CARGO_BIN_EXE_nas-mcp");
+
+/// `cargo xtask accept` passes the binary under test in `NASONE_ACC_NAS_MCP`.
+fn exe() -> String {
+    match std::env::var("NASONE_ACC_NAS_MCP") {
+        Ok(p) => {
+            assert!(
+                Path::new(&p).is_file(),
+                "NASONE_ACC_NAS_MCP={p} is not a file"
+            );
+            p
+        }
+        Err(_) => CARGO_EXE.to_owned(),
+    }
+}
 
 /// A temp state root, removed on drop. Not created by `new`.
 struct TempState(PathBuf);
@@ -52,7 +66,7 @@ fn spawn(state: &TempState, extra: &[&str]) -> McpProc {
     let dir = state.path().to_str().expect("utf-8 temp path");
     let mut args = vec!["--profile", "default", "--state-dir", dir];
     args.extend_from_slice(extra);
-    McpProc::spawn(EXE, &args)
+    McpProc::spawn(&exe(), &args)
 }
 
 /// Checks the tool-result contract and returns the envelope.
@@ -326,7 +340,7 @@ fn bad_startup_flags_exit_2_without_stdout() {
         vec!["--profile", "nosuchprofile", "--state-dir", dir],
         vec!["--profile", "../x", "--state-dir", dir],
     ] {
-        let out = Command::new(EXE).args(&args).output().expect("run");
+        let out = Command::new(exe()).args(&args).output().expect("run");
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(out.stdout.is_empty(), "{args:?}: stdout must stay empty");
         assert!(!out.stderr.is_empty(), "{args:?}");
@@ -340,7 +354,7 @@ fn bad_startup_flags_exit_2_without_stdout() {
 
 #[test]
 fn help_documents_max_risk_levels_and_approval_modes() {
-    let out = Command::new(EXE).arg("--help").output().expect("run");
+    let out = Command::new(exe()).arg("--help").output().expect("run");
     assert!(out.status.success());
     assert!(out.stdout.is_empty(), "help goes to stderr");
     let help = String::from_utf8(out.stderr).expect("utf-8");
@@ -363,7 +377,7 @@ fn help_documents_max_risk_levels_and_approval_modes() {
 
 #[test]
 fn elicitation_error_message_names_the_fix() {
-    let out = Command::new(EXE)
+    let out = Command::new(exe())
         .args(["--approval", "elicitation"])
         .output()
         .expect("run");

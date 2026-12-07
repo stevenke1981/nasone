@@ -95,7 +95,10 @@ where
         other => (other, None),
     };
     match result {
-        Output::Envelope(env) => {
+        Output::Envelope(mut env) => {
+            if rt.compose.fault_injection_active() {
+                note_fault_injection(&mut env);
+            }
             let written = if json_mode {
                 output::write_json(&env, out)
             } else {
@@ -116,6 +119,21 @@ where
             let _ = err.write_all(text.as_bytes());
             code
         }
+    }
+}
+
+/// Adds `W_FAULT_INJECTION_ACTIVE` once (ADR-002 §9).
+pub fn note_fault_injection(env: &mut Envelope) {
+    use nasone_core::envelope::{Warning, warning::W_FAULT_INJECTION_ACTIVE};
+    if !env
+        .warnings
+        .iter()
+        .any(|w| w.code == W_FAULT_INJECTION_ACTIVE)
+    {
+        env.warnings.push(Warning::new(
+            W_FAULT_INJECTION_ACTIVE,
+            "NASONE_MOCK_FAULT is set: the mock backend injects failures",
+        ));
     }
 }
 

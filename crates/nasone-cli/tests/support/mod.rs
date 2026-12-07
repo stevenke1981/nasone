@@ -418,6 +418,47 @@ pub struct Harness {
     pub opened: Arc<AtomicU64>,
     /// v2 composition (MemV2 + fake maintenance) instead of the file backend.
     pub v2: Option<v2::V2Compose>,
+    /// Pretend the backend reports `fault_injection_active` once it has been
+    /// opened (the C2-02 seam).
+    pub fault_injection: bool,
+}
+
+/// Wraps a composition so that `fault_injection_active` turns true once
+/// `backend()` succeeded, like `Production` with the C2-02 mock.
+pub struct Faulty<'a> {
+    pub inner: &'a dyn Compose,
+    pub opened: std::sync::atomic::AtomicBool,
+}
+
+impl Compose for Faulty<'_> {
+    fn backend_info(&self) -> BackendInfo {
+        self.inner.backend_info()
+    }
+    fn registry(
+        &self,
+        env: Option<&nasone_cli::compose::RegistryEnv>,
+    ) -> Result<Registry, NasError> {
+        self.inner.registry(env)
+    }
+    fn registry_shared(&self, registry: &Arc<Registry>) {
+        self.inner.registry_shared(registry);
+    }
+    fn backend(&self, state_dir: &Path, profile: &str) -> Result<Arc<dyn Backend>, NasError> {
+        let b = self.inner.backend(state_dir, profile)?;
+        self.opened.store(true, Ordering::SeqCst);
+        Ok(b)
+    }
+    fn maintenance(
+        &self,
+        state_dir: &Path,
+        profile: &str,
+        request: &nasone_cli::compose::MaintenanceRequest,
+    ) -> Result<Box<dyn nasone_cli::compose::Maintenance>, NasError> {
+        self.inner.maintenance(state_dir, profile, request)
+    }
+    fn fault_injection_active(&self) -> bool {
+        self.opened.load(Ordering::SeqCst)
+    }
 }
 
 /// A scripted controlled terminal.
@@ -478,6 +519,7 @@ impl Harness {
             transcript: Arc::new(Mutex::new(String::new())),
             opened: Arc::new(AtomicU64::new(0)),
             v2: None,
+            fault_injection: false,
         }
     }
 
@@ -544,10 +586,15 @@ impl Harness {
             secret: self.secret,
             registry_error: self.registry_error.clone(),
         };
-        let compose: &dyn Compose = match &self.v2 {
+        let base: &dyn Compose = match &self.v2 {
             Some(c) => c,
             None => &file_compose,
         };
+        let faulty = Faulty {
+            inner: base,
+            opened: std::sync::atomic::AtomicBool::new(false),
+        };
+        let compose: &dyn Compose = if self.fault_injection { &faulty } else { base };
         let mut stdin: &[u8] = &self.stdin;
         let answers = self.terminal.clone();
         let transcript = self.transcript.clone();

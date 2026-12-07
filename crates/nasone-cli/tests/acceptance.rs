@@ -159,8 +159,15 @@ fn g3_concurrent_different_names_both_kept() {
         let before = nas(&root.state(), &["share", "list"]).env["meta"]["revision"]
             .as_u64()
             .expect("revision");
-        let cx = nas_create_spawn(&root.state(), &x);
-        let cy = nas_create_spawn(&root.state(), &y);
+        // Sync point: the test holds the real state.lock, so both children
+        // are queued on it before either can commit.
+        let held = root.hold_state_lock();
+        let mut kids = [
+            nas_create_spawn(&root.state(), &x),
+            nas_create_spawn(&root.state(), &y),
+        ];
+        held.release_after_children_queue(&mut kids, std::time::Duration::from_millis(300));
+        let [cx, cy] = kids;
         let (rx, ry) = (nas_wait(cx), nas_wait(cy));
         assert_eq!(rx.code, 0, "pair {i}: {}", rx.env);
         assert_eq!(ry.code, 0, "pair {i}: {}", ry.env);
@@ -202,9 +209,12 @@ fn g4_concurrent_same_name_exactly_one_wins() {
     let rounds = 3;
     for round in 0..rounds {
         let name = format!("dup{round}");
-        let children: Vec<_> = (0..procs)
+        // Sync point: the real state.lock is held until all are queued.
+        let held = root.hold_state_lock();
+        let mut children: Vec<_> = (0..procs)
             .map(|_| nas_create_spawn(&root.state(), &name))
             .collect();
+        held.release_after_children_queue(&mut children, std::time::Duration::from_millis(300));
         let runs: Vec<Run> = children.into_iter().map(nas_wait).collect();
         let ok = runs.iter().filter(|r| r.code == 0).count();
         assert_eq!(ok, 1, "round {round}: exactly one success");
@@ -710,4 +720,129 @@ fn g11_audit_append_failure_is_e_partial_via_mcp() {
     let l = mcp_call(&mut p, "nas_share_list", json!({}));
     mcp_finish(p);
     assert_eq!(shares_of(&l), ["s1", "half"]);
+}
+
+// ---------------------------------------------------------------------------
+// Fault injection (ADR-002 §9): NASONE_MOCK_FAULT=<point>[:once]. These are
+// the NASONE_MOCK_FAULT versions of the hand-made failures above (audit.jsonl
+// as a directory). The mock's reader is C2-02; until it lands they are
+// ignored and the hand-made tests keep the coverage.
+// ---------------------------------------------------------------------------
+
+const FAULT: &str = "NASONE_MOCK_FAULT";
+
+fn has_warning(env: &Value, code: &str) -> bool {
+    env["warnings"]
+        .as_array()
+        .is_some_and(|w| w.iter().any(|x| x["code"] == json!(code)))
+}
+
+#[test]
+#[ignore = "needs C2-02"]
+fn fault_audit_append_is_e_partial_via_cli() {
+    let root = Root::with_shares("fpc", 1);
+    let r = nas_env(
+        &root.state(),
+        &create_args_ref("half"),
+        &[(FAULT, "audit_append")],
+    );
+    assert_eq!(r.code, 10, "{}", r.env);
+    assert_partial(&r.env, 2);
+    assert!(has_warning(&r.env, "W_FAULT_INJECTION_ACTIVE"), "{}", r.env);
+    // Without the variable the share exists and the revision advanced.
+    let l = nas(&root.state(), &["share", "list"]);
+    assert_eq!(shares_of(&l.env), ["s1", "half"]);
+    assert!(!has_warning(&l.env, "W_FAULT_INJECTION_ACTIVE"));
+}
+
+#[test]
+#[ignore = "needs C2-02"]
+fn fault_audit_append_is_e_partial_via_mcp() {
+    let root = Root::with_shares("fpm", 1);
+    let mut p = spawn_mcp_env(&root.state(), &[], &[(FAULT, "audit_append")]);
+    let e = mcp_create(&mut p, "half");
+    assert_partial(&e, 2);
+    assert!(has_warning(&e, "W_FAULT_INJECTION_ACTIVE"), "{e}");
+    mcp_finish(p);
+}
+
+#[test]
+#[ignore = "needs C2-02"]
+fn fault_once_fires_only_for_the_first_matching_point() {
+    let root = Root::with_shares("fonce", 0);
+    let mut p = spawn_mcp_env(&root.state(), &[], &[(FAULT, "audit_append:once")]);
+    assert_partial(&mcp_create(&mut p, "a"), 1);
+    let second = mcp_create(&mut p, "b");
+    assert_eq!(second["ok"], json!(true), "{second}");
+    mcp_finish(p);
+}
+
+#[test]
+#[ignore = "needs C2-02"]
+fn fault_state_persist_leaves_state_bytes_unchanged() {
+    let root = Root::with_shares("fsp", 1);
+    let before = std::fs::read(root.state_json()).expect("state");
+    let r = nas_env(
+        &root.state(),
+        &create_args_ref("x"),
+        &[(FAULT, "state_persist")],
+    );
+    assert_ne!(r.code, 0, "{}", r.env);
+    assert_ne!(r.err_code(), "E_PARTIAL", "{}", r.env);
+    assert_eq!(std::fs::read(root.state_json()).expect("state"), before);
+}
+
+#[test]
+#[ignore = "needs C2-02"]
+fn fault_lock_busy_reports_e_busy() {
+    let root = Root::with_shares("flb", 1);
+    let r = nas_env(
+        &root.state(),
+        &create_args_ref("x"),
+        &[(FAULT, "lock_busy")],
+    );
+    assert_eq!(r.err_code(), "E_BUSY", "{}", r.env);
+}
+
+#[test]
+#[ignore = "needs C2-02"]
+fn fault_unknown_point_is_e_validation() {
+    let root = Root::with_shares("funk", 0);
+    let r = nas_env(
+        &root.state(),
+        &["share", "list"],
+        &[(FAULT, "no_such_point")],
+    );
+    assert_eq!(r.err_code(), "E_VALIDATION", "{}", r.env);
+}
+
+fn create_args_ref(name: &str) -> Vec<&str> {
+    // Leaked on purpose: tiny, test-only, keeps the helper signature simple.
+    let owned: Vec<&'static str> = create_args(name)
+        .into_iter()
+        .map(|s| &*Box::leak(s.into_boxed_str()))
+        .collect();
+    owned
+}
+
+#[test]
+#[ignore = "needs C2-02"]
+fn fault_warning_is_on_every_envelope_via_both_entries() {
+    let root = Root::with_shares("fwarn", 1);
+    let env = [(FAULT, "state_persist")];
+    // A read that triggers no fault still carries the warning.
+    let r = nas_env(&root.state(), &["share", "list"], &env);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert!(has_warning(&r.env, "W_FAULT_INJECTION_ACTIVE"), "{}", r.env);
+    let mut p = spawn_mcp_env(&root.state(), &[], &env);
+    let l = mcp_call(&mut p, "nas_share_list", json!({}));
+    assert!(has_warning(&l, "W_FAULT_INJECTION_ACTIVE"), "{l}");
+    mcp_finish(p);
+    // A usage error never reaches the backend: no warning.
+    let u = nas_env(&root.state(), &["no-such-command"], &env);
+    assert!(
+        !has_warning(&u.env, "W_FAULT_INJECTION_ACTIVE"),
+        "{}",
+        u.env
+    );
 }

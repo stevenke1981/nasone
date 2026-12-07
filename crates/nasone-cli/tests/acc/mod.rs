@@ -113,6 +113,55 @@ impl Root {
     }
 }
 
+/// The real `state.lock` of the default profile, held exclusively by the test
+/// (ADR-002 §9: G3/G4 use it as the synchronisation point). Released on drop.
+pub struct HeldLock(std::fs::File);
+
+impl Root {
+    /// Takes the exclusive lock on `<profile>/state.lock` (the file `init`
+    /// created), waiting up to 5 s for another holder.
+    pub fn hold_state_lock(&self) -> HeldLock {
+        let path = self.profile_dir().join("state.lock");
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return HeldLock(file),
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("lock {}: {e}", path.display()),
+            }
+        }
+    }
+}
+
+impl HeldLock {
+    /// While the lock is held, none of `children` may succeed (each needs the
+    /// lock): they are given
+    /// `settle` to start and queue on the lock, then the lock is released.
+    pub fn release_after_children_queue(self, children: &mut [Child], settle: Duration) {
+        let end = std::time::Instant::now() + settle;
+        while std::time::Instant::now() < end {
+            for (i, c) in children.iter_mut().enumerate() {
+                let st = c.try_wait().expect("try_wait");
+                // A child may only fail while we hold the lock (E_BUSY after
+                // its 1 s wait, on a starved machine); it can never succeed.
+                assert!(
+                    !st.is_some_and(|s| s.success()),
+                    "child {i} succeeded although the test holds state.lock"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(self.0);
+    }
+}
+
 impl Drop for Root {
     fn drop(&mut self) {
         // Windows may briefly keep handles of just-exited children.
@@ -143,7 +192,7 @@ impl Run {
 }
 
 fn command(state: &Path, args: &[&str]) -> Command {
-    let mut c = Command::new(NAS);
+    let mut c = Command::new(nas_exe());
     c.arg("--state-dir")
         .arg(state)
         .args(args)
@@ -203,36 +252,71 @@ pub fn nas_create_spawn(state: &Path, name: &str) -> Child {
 // MCP
 // ---------------------------------------------------------------------------
 
-/// `nas-mcp` lives next to `nas` (same target dir). It belongs to another
-/// package, so under `cargo test -p nasone-cli` it may not be built yet; build
-/// it once on demand (`cargo test --workspace` always has it).
+/// Env vars `cargo xtask accept` uses to hand the built binaries to the
+/// acceptance tests (ADR-002 §9).
+pub const ENV_NAS: &str = "NASONE_ACC_NAS";
+pub const ENV_NAS_MCP: &str = "NASONE_ACC_NAS_MCP";
+
+fn env_exe(var: &str) -> Option<PathBuf> {
+    let v = std::env::var_os(var)?;
+    let p = PathBuf::from(v);
+    assert!(
+        p.is_file(),
+        "{var} names {} which is not a file; run `cargo xtask accept`",
+        p.display()
+    );
+    Some(p)
+}
+
+/// The `nas` under test: `NASONE_ACC_NAS` when `cargo xtask accept` set it,
+/// else the binary cargo built for this test target.
+pub fn nas_exe() -> &'static Path {
+    static EXE: OnceLock<PathBuf> = OnceLock::new();
+    EXE.get_or_init(|| env_exe(ENV_NAS).unwrap_or_else(|| PathBuf::from(NAS)))
+}
+
+/// The `nas-mcp` under test. It belongs to another package, so a lone
+/// `cargo test -p nasone-cli` has no path for it: that FAILS (never a nested
+/// build). `cargo xtask accept` sets `NASONE_ACC_NAS_MCP`; under
+/// `cargo test --workspace` the sibling binary of `nas` is used.
 pub fn mcp_exe() -> &'static Path {
     static EXE: OnceLock<PathBuf> = OnceLock::new();
     EXE.get_or_init(|| {
-        let nas = Path::new(NAS);
-        let dir = nas.parent().expect("nas dir");
+        let from_env = env_exe(ENV_NAS_MCP);
+        assert_eq!(
+            from_env.is_some(),
+            std::env::var_os(ENV_NAS).is_some(),
+            "{ENV_NAS} and {ENV_NAS_MCP} must be set together (use `cargo xtask accept`)"
+        );
+        if let Some(p) = from_env {
+            return p;
+        }
+        let dir = Path::new(NAS).parent().expect("nas dir");
         let exe = dir.join(format!("nas-mcp{}", std::env::consts::EXE_SUFFIX));
-        if exe.is_file() {
-            return exe;
-        }
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let mut cmd = Command::new(cargo);
-        cmd.args(["build", "-p", "nasone-mcp", "--bin", "nas-mcp"]);
-        if dir.file_name().is_some_and(|n| n == "release") {
-            cmd.arg("--release");
-        }
-        if let Some(target) = dir.parent() {
-            cmd.arg("--target-dir").arg(target);
-        }
-        let status = cmd.status().expect("run cargo build -p nasone-mcp");
         assert!(
-            status.success() && exe.is_file(),
-            "nas-mcp is missing at {} and `cargo build -p nasone-mcp` failed; \
-             run `cargo build --workspace` first",
+            exe.is_file(),
+            "no path to nas-mcp: {} does not exist and {ENV_NAS_MCP} is unset;              run `cargo xtask accept` (or `cargo test --workspace`)",
             exe.display()
         );
         exe
     })
+}
+
+/// `nas` with variables set for this child only (fault injection).
+pub fn nas_env(state: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
+    let mut c = command(state, args);
+    c.envs(env.iter().copied());
+    collect(c.output().expect("spawn nas"))
+}
+
+/// `nas-mcp` with variables set for this child only (fault injection).
+pub fn spawn_mcp_env(state: &Path, extra: &[&str], env: &[(&str, &str)]) -> McpProc {
+    let dir = state.to_str().expect("utf-8 temp path");
+    let mut args = vec!["--profile", "default", "--state-dir", dir];
+    args.extend_from_slice(extra);
+    let mut p = McpProc::spawn_env(mcp_exe().to_str().expect("utf-8 exe"), &args, env);
+    p.initialize();
+    p
 }
 
 pub fn spawn_mcp(state: &Path, extra: &[&str]) -> McpProc {
