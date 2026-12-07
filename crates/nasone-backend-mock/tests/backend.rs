@@ -240,7 +240,7 @@ fn damaged_and_newer_state_are_distinct_and_preserved_with_or_without_a_lock() {
         br#"{"schema_version":1,"revision":3,"volumes":["volume1"],"shares":[{"name":"NUL","volume":"volume1"}]}"#,
         br#"{"schema_version":1,"revision":3,"volumes":["volume1"],"shares":[{"name":"Photos","volume":"volume1"},{"name":"photos","volume":"volume1"}]}"#,
     ];
-    let newer = br#"{"schema_version":2,"future_layout":{"data":[1,2,3]}}"#;
+    let newer = br#"{"schema_version":3,"future_layout":{"data":[1,2,3]}}"#;
     for with_lock in [true, false] {
         if !with_lock {
             fs::remove_file(temp.profile().join("state.lock")).unwrap();
@@ -255,8 +255,8 @@ fn damaged_and_newer_state_are_distinct_and_preserved_with_or_without_a_lock() {
             match backend.probe() {
                 StateProbe::Corrupt { .. } => assert_eq!(code, ErrorCode::StateCorrupt),
                 StateProbe::NewerVersion {
-                    found: 2,
-                    supported: 1,
+                    found: 3,
+                    supported: 2,
                 } => assert_eq!(code, ErrorCode::StateVersion),
                 probe => panic!("Unexpected state probe: {probe:?}"),
             }
@@ -617,4 +617,189 @@ fn mock_child_process() {
         }
     };
     fs::write(directory.join(format!("{id}.result")), result).unwrap();
+}
+
+#[cfg(windows)]
+mod v2_maintenance {
+    use super::*;
+    use nasone_core::backend::AuditTailStatus;
+    use nasone_core::domain::Principal;
+    use nasone_core::error::reason;
+    use nasone_core::invoke::{Actor, ActorKind, Via};
+
+    #[test]
+    fn v2_init_attaches_the_cli_identity_and_offers_a_locked_snapshot() {
+        let temp = TempDir::new();
+        let actor = Actor::new(ActorKind::Agent, "fixture-cli", Via::Cli);
+        let backend = temp
+            .backend()
+            .with_maintenance_request("init-fixture", actor.clone());
+        assert_eq!(backend.init_v2("home-4bay").unwrap(), 0);
+        assert_eq!(backend.probe(), StateProbe::Healthy { revision: 0 });
+
+        let line: Value = serde_json::from_slice(&fs::read(temp.audit_path()).unwrap()).unwrap();
+        assert_eq!(line["kind"], "chain_start");
+        assert_eq!(line["revision"], 0);
+        assert_eq!(line["request_id"], "init-fixture");
+        assert_eq!(line["actor"], serde_json::to_value(actor).unwrap());
+
+        backend
+            .read(&mut |view| {
+                assert_eq!(view.schema_version(), 2);
+                assert_eq!(view.token_key().unwrap_err().code, ErrorCode::Precondition);
+                assert_eq!(
+                    view.audit_bytes().unwrap_err().code,
+                    ErrorCode::Precondition
+                );
+                Ok(())
+            })
+            .unwrap();
+        let state_before = fs::read(temp.state_path()).unwrap();
+        let audit_before = fs::read(temp.audit_path()).unwrap();
+        backend
+            .read_locked(&mut |view| {
+                assert_eq!(view.audit_tail_status()?, AuditTailStatus::Valid);
+                assert_eq!(view.audit_head()?.offset, 0);
+                assert_eq!(view.token_key()?.generation(), 1);
+                let admin = &view.users()?[0];
+                assert!(view.principal_is_builtin(Principal::User(admin.uid)));
+                assert_eq!(
+                    view.share_acl(u64::MAX).unwrap_err().code,
+                    ErrorCode::NotFound
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(fs::read(temp.state_path()).unwrap(), state_before);
+        assert_eq!(fs::read(temp.audit_path()).unwrap(), audit_before);
+
+        fs::remove_file(temp.audit_path()).unwrap();
+        backend
+            .read_locked(&mut |view| {
+                assert_eq!(view.audit_bytes().unwrap_err().code, ErrorCode::NotFound);
+                assert_eq!(view.audit_tail_status()?, AuditTailStatus::Broken);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!temp.audit_path().exists());
+    }
+
+    #[test]
+    fn partial_init_keeps_the_cli_identity_in_the_committed_anchor() {
+        let temp = TempDir::new();
+        fs::create_dir_all(temp.profile()).unwrap();
+        let audit_path = temp.audit_path();
+        fs::write(&audit_path, []).unwrap();
+        let original_permissions = fs::metadata(&audit_path).unwrap().permissions();
+        let mut permissions = original_permissions.clone();
+        permissions.set_readonly(true);
+        fs::set_permissions(&audit_path, permissions.clone()).unwrap();
+
+        let actor = Actor::new(ActorKind::Human, "fixture-cli", Via::Cli);
+        let backend = temp
+            .backend()
+            .with_maintenance_request("partial-fixture", actor.clone());
+        let outcome = backend.init_v2("empty");
+        fs::set_permissions(&audit_path, original_permissions).unwrap();
+
+        assert!(matches!(
+            outcome,
+            Err(WriteError::Committed { revision: 0, .. })
+        ));
+        assert!(fs::read(&audit_path).unwrap().is_empty());
+        backend
+            .read_locked(&mut |view| {
+                assert_eq!(view.audit_tail_status()?, AuditTailStatus::Pending);
+                let saved: Value = serde_json::from_str(&view.audit_head()?.unconfirmed).unwrap();
+                assert_eq!(saved["request_id"], "partial-fixture");
+                assert_eq!(saved["actor"], serde_json::to_value(actor.clone()).unwrap());
+                assert_eq!(saved["revision"], 0);
+                assert_eq!(view.token_key()?.generation(), 1);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn v1_migration_preserves_utf8_history_and_leaves_a_missing_key_for_rotation() {
+        let temp = TempDir::new();
+        let legacy = temp.initialized();
+        assert!(matches!(
+            create(&legacy, "Media"),
+            Ok(WriteOutcome::Committed(1))
+        ));
+        let old_audit = "{\"revision\":1,\"note\":\"舊資料\"}".as_bytes();
+        fs::write(temp.audit_path(), old_audit).unwrap();
+
+        let legacy_files = temp.files();
+        let error = legacy
+            .read_locked(&mut |_| panic!("v1 reached the v2 snapshot"))
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::StateVersion);
+        assert_eq!(error.details["direction"], "older");
+        assert_eq!(temp.files(), legacy_files);
+
+        let backend = temp.backend().with_maintenance_request(
+            "migrate-fixture",
+            Actor::new(ActorKind::Agent, "fixture-cli", Via::Cli),
+        );
+        assert_eq!(backend.migrate().unwrap(), 1);
+        backend
+            .read_locked(&mut |view| {
+                assert_eq!(view.audit_tail_status()?, AuditTailStatus::Valid);
+                assert_eq!(view.audit_head()?.offset, old_audit.len() as u64);
+                assert_eq!(view.shares()[0], share("Media"));
+                let current = &view.shares_v2()?[0];
+                assert_eq!(current.name.as_str(), "Media");
+                assert!(current.uid > 0);
+                assert!(view.share_acl(current.uid)?.is_empty());
+                assert_eq!(view.token_key()?.generation(), 1);
+                Ok(())
+            })
+            .unwrap();
+
+        let migrated_audit = fs::read(temp.audit_path()).unwrap();
+        assert!(migrated_audit.starts_with(old_audit));
+        assert_eq!(migrated_audit[old_audit.len()], b'\n');
+        let genesis: Value =
+            serde_json::from_slice(&migrated_audit[old_audit.len() + 1..]).unwrap();
+        assert_eq!(genesis["request_id"], "migrate-fixture");
+        assert_eq!(genesis["revision"], 1);
+        let migrated_state = fs::read(temp.state_path()).unwrap();
+        assert_eq!(backend.migrate().unwrap(), 1);
+        assert_eq!(fs::read(temp.state_path()).unwrap(), migrated_state);
+        assert_eq!(fs::read(temp.audit_path()).unwrap(), migrated_audit);
+
+        let key_path = temp.profile().join("token.key");
+        fs::remove_file(&key_path).unwrap();
+        match backend.migrate() {
+            Err(WriteError::Uncommitted(error)) => {
+                assert_eq!(error.code, ErrorCode::Precondition);
+                assert_eq!(error.reason(), Some(reason::KEY_MISSING));
+            }
+            result => panic!("Expected missing key from a migration retry: {result:?}"),
+        }
+        assert!(!key_path.exists());
+        assert_eq!(fs::read(temp.state_path()).unwrap(), migrated_state);
+        assert_eq!(fs::read(temp.audit_path()).unwrap(), migrated_audit);
+
+        let actor = Actor::new(ActorKind::Human, "fixture-approver", Via::Cli);
+        let backend = temp
+            .backend()
+            .with_maintenance_request("rotate-fixture", actor.clone());
+        assert_eq!(backend.rotate_key().unwrap(), 2);
+        let new_audit = fs::read(temp.audit_path()).unwrap();
+        assert!(new_audit.starts_with(&migrated_audit));
+        let rekey: Value = serde_json::from_slice(&new_audit[migrated_audit.len()..]).unwrap();
+        assert_eq!(rekey["kind"], "rekey");
+        assert_eq!(rekey["request_id"], "rotate-fixture");
+        assert_eq!(rekey["actor"], serde_json::to_value(actor).unwrap());
+        assert_eq!(rekey["revision"], 2);
+        backend
+            .read_locked(&mut |view| {
+                assert_eq!(view.token_key()?.generation(), 2);
+                Ok(())
+            })
+            .unwrap();
+    }
 }

@@ -21,7 +21,13 @@ use nasone_core::registry::Registry;
 pub const BACKEND_INFO: BackendInfo = BackendInfo {
     kind: "mock",
     simulated: true,
-    supported: &["system.info", "share.list", "share.create", "doctor.run"],
+    supported: &[
+        "system.info",
+        "share.list",
+        "share.create",
+        "doctor.run",
+        "audit.verify",
+    ],
 };
 
 /// Runtime context for building the invoker's registry.
