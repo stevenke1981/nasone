@@ -300,9 +300,23 @@ fn job_deadline_cancellation_and_noop_preserve_bytes() {
         Some(reason::JOB_RUNNING),
     );
     assert_eq!(case.files(), initial);
-    let (outcome, finished) = transition(&case.backend, job.id, 105, Action::Settle);
-    assert!(matches!(outcome, Ok(V3WriteOutcome::Committed(2))));
-    let finished = finished.unwrap();
+    let barrier = Barrier::new(2);
+    let settle_at_deadline = || {
+        barrier.wait();
+        transition(&case.backend, job.id, 105, Action::Settle)
+    };
+    let [first, second] = thread::scope(|scope| {
+        let one = scope.spawn(settle_at_deadline);
+        let two = scope.spawn(settle_at_deadline);
+        [one.join().unwrap(), two.join().unwrap()]
+    });
+    match (first.0, second.0) {
+        (Ok(V3WriteOutcome::Committed(2)), Ok(V3WriteOutcome::Unchanged(2)))
+        | (Ok(V3WriteOutcome::Unchanged(2)), Ok(V3WriteOutcome::Committed(2))) => {}
+        outcomes => panic!("Expected one settlement, got {outcomes:?}"),
+    }
+    assert_eq!(first.1, second.1);
+    let finished = first.1.unwrap();
     assert_eq!(finished.phase, JobPhase::Succeeded);
     assert_eq!(finished.finished_rev, Some(2));
     assert_eq!(finished.finished_at, Some(105));

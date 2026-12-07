@@ -4,7 +4,7 @@ use nasone_core::domain::{Job, JobPhase};
 use nasone_core::error::{NasError, reason};
 use serde_json::{Map, Value};
 
-const TERMINAL_JOB_LIMIT: usize = 256;
+use crate::state::MAX_TERMINAL_JOBS;
 
 #[derive(Clone, Copy)]
 pub(crate) struct StagedJobEvent {
@@ -66,13 +66,17 @@ pub(crate) fn terminal_event(
 }
 
 pub(crate) fn trim_terminal_jobs(jobs: &mut Vec<Job>) {
-    let revisions = jobs.iter().filter_map(|job| job.finished_rev);
-    if revisions.clone().count() <= TERMINAL_JOB_LIMIT {
+    if jobs.len() <= MAX_TERMINAL_JOBS {
         return;
     }
-    let mut revisions: Vec<_> = revisions.collect();
-    let oldest_retained = revisions.len() - TERMINAL_JOB_LIMIT;
-    let (_, first, _) = revisions.select_nth_unstable(oldest_retained);
-    let first = *first;
-    jobs.retain(|job| job.finished_rev.is_none_or(|revision| revision >= first));
+    let terminal = jobs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, job)| job.finished_rev.map(|revision| (index, revision)));
+    // The loaded state satisfies the cap and each commit finishes one Job.
+    if terminal.clone().count() > MAX_TERMINAL_JOBS
+        && let Some((oldest, _)) = terminal.min_by_key(|&(_, revision)| revision)
+    {
+        jobs.remove(oldest);
+    }
 }
