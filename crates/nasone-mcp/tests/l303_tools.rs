@@ -2,10 +2,10 @@
 //! real composition root (`compose::build_registry`), the same registry the
 //! `nas-mcp` binary serves.
 //!
-//! The batch-2 base (11/15/17/21) and the M3-1 table (20/27/29/33, C3-03 and
-//! C3-04 registered, the five M3-2 capabilities absent) are checked. The
+//! The batch-2 base (11/15/17/21), the M3-1 table (20/27/29/33) and the M3-2
+//! table (20/28/34/38, the five M3-2 capabilities registered) are known. The
 //! stage-aware test below picks the table that matches what the registry
-//! holds, so it also passes once M3-2 (C3-05/C3-06) registers its five.
+//! holds; `m32_*` pin the M3-2 table.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -222,21 +222,25 @@ fn batch2_base_is_unchanged_at_every_stage() {
 }
 
 #[test]
-fn m31_tools_list_counts_ids_risk_and_tags() {
+fn m32_tools_list_counts_ids_risk_and_tags() {
     let r = registry();
     assert!(has_m31(&r), "storage/job capabilities are not registered");
-    assert!(!has_m32(&r), "M3-2 capabilities must not exist at M3-1");
-    check_stage(&r, &[M31_ADDED], COUNTS_M31);
+    assert!(has_m32(&r), "M3-2 capabilities are not registered");
+    // 20 / 28 / 34 / 38: M3-2 adds `storage.volume.create` (write) and the
+    // four destructive tools; `storage.pool.repair` alone carries `job`.
+    check_stage(&r, &[M31_ADDED, M32_ADDED], COUNTS_M32);
 }
 
+/// J11b: at each `--max-risk` exactly the M3-2 capabilities of that risk are
+/// listed, no more.
 #[test]
-fn m31_has_no_m32_capability() {
+fn m32_capabilities_are_listed_by_their_risk() {
     let r = registry();
-    assert!(has_m31(&r), "storage/job capabilities are not registered");
-    for (id, _) in M32_ADDED {
-        assert!(r.get(id).is_none(), "{id} is registered at M3-1");
-        for max_risk in RISKS {
-            assert!(!listed(&r, max_risk).contains(*id), "{id} listed");
+    assert!(has_m32(&r), "M3-2 capabilities are not registered");
+    for max_risk in RISKS {
+        let got = listed(&r, max_risk);
+        for (id, risk) in M32_ADDED {
+            assert_eq!(got.contains(*id), *risk <= max_risk, "{id} at {max_risk}");
         }
     }
 }
@@ -282,28 +286,6 @@ async fn assert_unknown_tool(server: &NasMcpServer, id: &str) {
         .await
         .expect_err("with arguments too");
     assert_eq!(with_args.code, ErrorCode::INVALID_PARAMS, "{name}");
-}
-
-/// The five M3-2-only capabilities are never served at M3-1 (and are not
-/// served by the batch-2 registry either): naming them directly is the
-/// existing unknown-tool error, at every `--max-risk`.
-#[tokio::test]
-async fn m32_capabilities_are_absent_and_unknown_when_named() {
-    let r = registry();
-    if has_m32(&r) {
-        return; // M3-2 has landed: this test no longer applies.
-    }
-    for (id, _) in M32_ADDED {
-        assert!(r.get(id).is_none(), "{id} is registered before M3-2");
-    }
-    for max_risk in RISKS {
-        let s = server(registry(), max_risk);
-        let tools: BTreeSet<String> = s.tools().iter().map(|t| t.name.to_string()).collect();
-        for (id, _) in M32_ADDED {
-            assert!(!tools.contains(&tool_name(id)), "{id} listed");
-            assert_unknown_tool(&s, id).await;
-        }
-    }
 }
 
 /// `job.wait` is a reserved leaf (ADR-003 section 3: MCP has no wait tool):
