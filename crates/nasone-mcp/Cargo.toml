@@ -10,7 +10,7 @@ name = "nas-mcp"
 path = "src/main.rs"
 
 [dependencies]
-rmcp.workspace = true
+rmcp = { workspace = true, features = ["elicitation"] }
 tokio.workspace = true
 nasone-core.workspace = true
 nasone-ops.workspace = true
