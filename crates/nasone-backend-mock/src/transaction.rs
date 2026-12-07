@@ -251,11 +251,9 @@ impl MockBackend {
                     .with_hint("Run `nas audit reanchor` again to review the current break."),
             ));
         }
-        let history = snapshot.bytes();
-        let report = audit::verify_chain(history, &anchor);
-        // Replay owed committed bytes first. A torn refusal alone is not
-        // repairable, so it must not prevent acknowledging an older break.
-        if report.status == VerifyStatus::PendingTail || !snapshot.tail.missing.is_empty() {
+        let report = audit::verify_chain(snapshot.bytes(), &anchor);
+        let owed = !snapshot.tail.missing.is_empty();
+        if report.status == VerifyStatus::PendingTail || (owed && preview.is_none()) {
             return Err(before(
                 NasError::precondition("The audit tail is pending.")
                     .with_reason(reason::AUDIT_TAIL_PENDING)
@@ -270,10 +268,21 @@ impl MockBackend {
                 "The audit chain has no break to acknowledge.",
             )));
         };
-        let legacy_lines = report.legacy.map_or(0, |legacy| legacy.lines);
-        let physical_seq = report.physical_lines.saturating_sub(legacy_lines);
-        let seq = files::next_counter(state.audit_head.seq.max(physical_seq), "Audit sequence")
-            .map_err(before)?;
+        let completed = if owed {
+            // A checked recovery can acknowledge an older break and replay
+            // exact committed bytes together. Bind the row to that complete
+            // prefix, and verify that it contains the break the operator saw.
+            let bytes = [snapshot.bytes(), &snapshot.tail.missing].concat();
+            if audit::verify_chain(&bytes, &anchor).first_break.as_ref() != Some(&broken) {
+                return Err(before(NasError::precondition(
+                    "The audit break changed after completing the pending history.",
+                )));
+            }
+            Some(bytes)
+        } else {
+            None
+        };
+        let history = completed.as_deref().unwrap_or_else(|| snapshot.bytes());
         let history_len = history.len() as u64;
         let history_hash = sha256_hex(history);
         let break_seq = broken.seq.map(|seq| {
@@ -297,36 +306,51 @@ impl MockBackend {
                 "offset": broken.offset,
             }),
         );
-        let body = history.strip_suffix(b"\n").unwrap_or(history);
-        let last_line = body
-            .rsplit(|byte| *byte == b'\n')
-            .next()
-            .unwrap_or_default();
-        let line = audit::seal_line(
-            LineKind::Reanchor,
-            seq,
-            &audit::line_hash(last_line),
-            record,
-        )
-        .map_err(|error| {
-            before(NasError::precondition(format!(
-                "Cannot seal the audit reanchor: {error}"
-            )))
-        })?;
-        let mut append = Vec::new();
-        if !history.is_empty() && !history.ends_with(b"\n") {
+        let (head, append) = if owed {
+            // The stored tail ends at the old anchor. Continue from its
+            // sequence and hash so the old block and new row replay together.
+            files::next_counter(anchor.seq, "Audit sequence").map_err(before)?;
+            let sealed =
+                audit::commit_append(snapshot.bytes(), &anchor, LineKind::Reanchor, record)
+                    .map_err(|error| before(error.to_error()))?;
+            (sealed.head, sealed.append)
+        } else {
+            let legacy_lines = report.legacy.map_or(0, |legacy| legacy.lines);
+            let physical_seq = report.physical_lines.saturating_sub(legacy_lines);
+            let seq = files::next_counter(state.audit_head.seq.max(physical_seq), "Audit sequence")
+                .map_err(before)?;
+            let body = history.strip_suffix(b"\n").unwrap_or(history);
+            let last_line = body
+                .rsplit(|byte| *byte == b'\n')
+                .next()
+                .unwrap_or_default();
+            let line = audit::seal_line(
+                LineKind::Reanchor,
+                seq,
+                &audit::line_hash(last_line),
+                record,
+            )
+            .map_err(|error| {
+                before(NasError::precondition(format!(
+                    "Cannot seal the audit reanchor: {error}"
+                )))
+            })?;
+            let mut append = Vec::new();
+            if !history.is_empty() && !history.ends_with(b"\n") {
+                append.push(b'\n');
+            }
+            append.extend_from_slice(line.as_bytes());
             append.push(b'\n');
-        }
-        append.extend_from_slice(line.as_bytes());
-        append.push(b'\n');
-        state
-            .set_audit_anchor(Anchor {
+            let head = Anchor {
                 seq,
                 offset: history_len,
                 hash: audit::line_hash(line.as_bytes()),
                 unconfirmed: append.clone(),
-            })
-            .map_err(before)?;
+            };
+            (head, append)
+        };
+        let seq = head.seq;
+        state.set_audit_anchor(head).map_err(before)?;
         files::persist_state(&self.profile_dir.join(STATE_FILE), &state, self.faults)
             .map_err(before)?;
         files::append_audit_bytes(&audit_path, &append, snapshot.bytes.is_none(), self.faults)

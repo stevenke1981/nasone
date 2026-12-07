@@ -700,3 +700,134 @@ fn checked_reanchor_rejects_stale_history_and_leaves_schema_unchanged() {
     assert!(case.audit().starts_with(&v3_break));
     assert_eq!(case.chain_status(), VerifyStatus::Complete);
 }
+
+#[test]
+fn checked_reanchor_replays_a_pending_commit_without_losing_or_duplicating_bytes() {
+    for version in [2, 3] {
+        for fault in ["audit_append", "audit_flush"] {
+            let case = Case::new();
+            if version == 2 {
+                case.backend.init_v2("home-4bay").unwrap();
+            } else {
+                case.backend.init_v3("home-4bay").unwrap();
+            }
+            for name in ["First", "Second", "Pending"] {
+                change(&case.backend, version, |txn| {
+                    txn.create_share(share(name, "volume1"))
+                })
+                .unwrap();
+            }
+            let mut history = case.audit();
+            let cutoff = if version == 3 && fault == "audit_append" {
+                case.state()["audit_head"]["offset"].as_u64().unwrap() as usize
+            } else {
+                history.len() - 7
+            };
+
+            fs::write(case.path(AUDIT_FILE), &history[..cutoff]).unwrap();
+            let pending = case.files();
+            let error = uncommitted(
+                case.backend
+                    .reanchor_audit_checked(&case.preview())
+                    .unwrap_err(),
+            );
+            assert_eq!(error.reason(), Some(reason::AUDIT_TAIL_PENDING));
+            assert_eq!(case.files(), pending);
+
+            // The earlier line is outside the tail window. Its damage is
+            // visible only to full-chain verification, while bytes of the
+            // latest committed line are still owed.
+            let marker = b"c301-fixture";
+            let position = history
+                .windows(marker.len())
+                .position(|bytes| bytes == marker)
+                .unwrap();
+            history[position] = b'x';
+            fs::write(case.path(AUDIT_FILE), &history[..cutoff]).unwrap();
+            case.backend
+                .read_locked(&mut |view| {
+                    assert_eq!(view.audit_tail_status()?, AuditTailStatus::Pending);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(case.chain_status(), VerifyStatus::Broken);
+            let broken = case.files();
+            assert!(matches!(
+                case.backend.migrate_v3().unwrap_err(),
+                MigrationError::Uncommitted(error) if error.reason() == Some(reason::AUDIT_CHAIN_BROKEN),
+            ));
+            assert_eq!(case.files(), broken);
+            let preview = case.preview();
+            let mut altered = history[..cutoff].to_vec();
+            altered[position] = b'y';
+            fs::write(case.path(AUDIT_FILE), altered).unwrap();
+            let stale = case.files();
+            let error = uncommitted(case.backend.reanchor_audit_checked(&preview).unwrap_err());
+            assert_eq!(error.code, ErrorCode::Precondition);
+            assert_eq!(case.files(), stale);
+            fs::write(case.path(AUDIT_FILE), &history[..cutoff]).unwrap();
+
+            let error = uncommitted(
+                case.fault("state_persist")
+                    .reanchor_audit_checked(&preview)
+                    .unwrap_err(),
+            );
+            assert_eq!(error.reason(), Some("state_persist"));
+            assert_eq!(case.files(), broken);
+            assert!(matches!(
+                case.fault(fault).reanchor_audit_checked(&preview),
+                Err(WriteError::Committed { revision: 3, source }) if source.reason() == Some(fault),
+            ));
+            let state = case.state();
+            assert_eq!(state["schema_version"], version);
+            assert_eq!(state["revision"], 3);
+            assert_eq!(state["audit_head"]["seq"], 5);
+            let unconfirmed = state["audit_head"]["unconfirmed"].as_str().unwrap();
+            assert_eq!(audit_rows(unconfirmed.as_bytes()).len(), 2);
+            if fault == "audit_append" {
+                assert_eq!(case.audit(), &history[..cutoff]);
+                assert_eq!(case.chain_status(), VerifyStatus::PendingTail);
+            } else {
+                assert_eq!(case.chain_status(), VerifyStatus::Complete);
+            }
+            let saved = case.files();
+            let error = uncommitted(case.backend.reanchor_audit_checked(&preview).unwrap_err());
+            assert_eq!(error.code, ErrorCode::Precondition);
+            assert_eq!(case.files(), saved);
+
+            if version == 2 {
+                assert_eq!(case.backend.migrate_v3().unwrap(), 4);
+            } else {
+                let repair = case.backend.repair_audit_v3().unwrap();
+                if fault == "audit_append" {
+                    assert!(matches!(repair, AuditRepair::Repaired { .. }));
+                } else {
+                    assert_eq!(repair, AuditRepair::Unchanged);
+                }
+            }
+            let recovered = case.audit();
+            assert!(recovered.starts_with(&history));
+            let rows = audit_rows(&recovered);
+            assert_eq!(rows.len(), if version == 2 { 6 } else { 5 });
+            assert_eq!(rows[4]["kind"], "reanchor");
+            assert_eq!(rows[4]["break"]["seq"], 2);
+            assert_eq!(rows[4]["break"]["reason"], "prev_mismatch");
+            assert_eq!(rows[4]["history_bytes"], history.len());
+            assert_eq!(rows[4]["history_hash"], sha256_hex(&history));
+            let last = history
+                .strip_suffix(b"\n")
+                .unwrap()
+                .rsplit(|b| *b == b'\n')
+                .next()
+                .unwrap();
+            assert_eq!(rows[4]["prev"], sha256_hex(last));
+            assert_eq!(case.chain_status(), VerifyStatus::Complete);
+            let complete = case.files();
+            assert_eq!(
+                case.backend.migrate_v3().unwrap(),
+                if version == 2 { 4 } else { 3 }
+            );
+            assert_eq!(case.files(), complete);
+        }
+    }
+}
