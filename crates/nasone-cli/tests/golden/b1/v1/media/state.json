@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "volumes": [
+    "volume1"
+  ],
+  "shares": [
+    {
+      "name": "media",
+      "volume": "volume1",
+      "description": "Family photos"
+    }
+  ]
+}

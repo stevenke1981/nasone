@@ -1,0 +1,4 @@
+{
+ "exit": 0,
+ "stdout": "{\"api_version\":\"nasone/v1-draft\",\"capability\":\"cli.init\",\"data\":{\"profile\":\"default\",\"revision\":0,\"seed\":\"home-4bay\",\"state_dir\":\"<STATE>\"},\"dry_run\":false,\"error\":null,\"meta\":{\"backend\":\"mock\",\"duration_ms\":9,\"profile\":\"default\",\"revision\":0,\"simulated\":true},\"ok\":true,\"plan\":null,\"request_id\":\"cli-1a24e64172f-1842c\",\"warnings\":[]}"
+}

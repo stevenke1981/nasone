@@ -1,0 +1,1 @@
+{"actor":{"kind":"agent","name":"acc-user","via":"cli"},"capability":"share.create","dry_run":false,"input":{"description":"Family photos","name":"media","volume":"volume1"},"profile":"default","request_id":"req-1a24e64177b-16604-0","result":{"code":null,"ok":true},"revision":1,"risk":"write","ts":"2026-12-07T02:45:12.193Z"}

@@ -7,6 +7,10 @@
 #[path = "../../../nasone-mcp/tests/common/mod.rs"]
 pub mod mcp_common;
 
+pub mod high;
+#[cfg(windows)]
+pub mod pty;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
