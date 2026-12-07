@@ -15,6 +15,9 @@ use acc::{Root, nas, nas_spawn, nas_wait};
 use nasone_core::canon;
 use serde_json::{Value, json};
 
+/// (label, resulting file, expected first break: code, line, seq)
+type Tamper<'a> = (&'a str, Vec<u8>, Option<(&'a str, u64, u64)>);
+
 const CAP: &str = "share.delete";
 const FAULT: &str = "NASONE_MOCK_FAULT";
 
@@ -524,7 +527,7 @@ fn h14_tampering_with_anchored_history_names_the_right_line() {
         l.concat()
     };
     // (label, file, expected first break: (code, line, seq))
-    let cases: Vec<(&str, Vec<u8>, Option<(&str, u64, u64)>)> = vec![
+    let cases: Vec<Tamper> = vec![
         (
             "modified line seq 3 is found at its successor",
             modified,
