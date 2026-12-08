@@ -10,7 +10,8 @@
 //!   settle commit placed between known points (a shared lock held by the
 //!   test) shows every doctor snapshot as the six rows of one revision that
 //!   existed.
-//! - J11a: the five M3-2 capabilities do not exist on either entry.
+//! - J11a/J11b: the M3-1 listing, now the M3-2 one (20/28/34/38): the five
+//!   M3-2 capabilities exist on both entries and their dry-runs write nothing.
 //! - J14 (the subcases that need no repair): doctor on `home-4bay`,
 //!   `home-4bay-degraded`, a due unsettled Job, a corrupt fixture and the
 //!   80 % / 90 % and 100,000-line / 64 MiB thresholds on both sides.
@@ -43,7 +44,7 @@ const ROWS: [&str; 6] = [
     "audit.size",
 ];
 
-/// The M3-2 commands and tools (K34): absent at M3-1.
+/// The M3-2 commands and tools (K34), in the order of [`M32_IDS`].
 const M32_CLI: [&[&str]; 5] = [
     &[
         "storage",
@@ -61,6 +62,14 @@ const M32_CLI: [&[&str]; 5] = [
     &["storage", "pool", "delete", "pool1"],
     &["storage", "pool", "repair", "pool1", "--disk", "disk4"],
     &["storage", "volume", "delete", "volume1"],
+];
+
+const M32_IDS: [&str; 5] = [
+    "storage.volume.create",
+    "storage.pool.create",
+    "storage.pool.delete",
+    "storage.pool.repair",
+    "storage.volume.delete",
 ];
 
 fn seeded(tag: &str, seed: &str) -> Root {
@@ -556,29 +565,25 @@ fn j8a_doctor_around_a_settle_commit_reports_exactly_one_existing_revision() {
 }
 
 // ===========================================================================
-// J11a: the M3-2 capabilities do not exist
+// J11b: the M3-2 capabilities exist and their dry-runs write nothing
 // ===========================================================================
 
 #[test]
-fn j11a_the_m3_2_commands_and_tools_are_unknown_and_write_nothing() {
-    let root = seeded("m31-j11a", "home-4bay");
+fn j11b_the_m3_2_commands_and_tools_exist_and_their_dry_runs_write_nothing() {
+    let root = seeded("m31-j11b", "home-4bay");
     let snap = root.snapshot();
+    // An unknown storage command is still the usage error (exit 2).
     let unknown = nas(&root.state(), &["storage", "frobnicate"]);
     assert_eq!(unknown.code, 2, "{}", unknown.env);
-    for args in M32_CLI {
-        for dry in [false, true] {
-            let mut a = args.to_vec();
-            if dry {
-                a.push("--dry-run");
-            }
-            let r = nas(&root.state(), &a);
-            assert_eq!(r.code, unknown.code, "{a:?}: {}", r.env);
-            assert_eq!(r.err_code(), unknown.err_code(), "{a:?}: {}", r.env);
-            assert_eq!(
-                r.env["error"]["details"], unknown.env["error"]["details"],
-                "{a:?}"
-            );
-        }
+    // The five M3-2 commands are known: each dry-run gets as far as the
+    // capability (`capability` names it) and none writes a byte.
+    for (args, id) in M32_CLI.iter().zip(M32_IDS) {
+        let mut a = args.to_vec();
+        a.push("--dry-run");
+        let r = nas(&root.state(), &a);
+        assert_eq!(r.env["capability"], json!(id), "{a:?}: {}", r.env);
+        assert_ne!(r.err_code(), "E_NOT_FOUND", "{a:?} is unknown: {}", r.env);
+        assert!(root.snapshot() == snap, "{a:?} wrote");
     }
     let mut p = mcp_env(&root, &["--max-risk", "admin"], &[]);
     let names: Vec<String> = p.request("tools/list", json!({}))["result"]["tools"]
@@ -587,25 +592,12 @@ fn j11a_the_m3_2_commands_and_tools_are_unknown_and_write_nothing() {
         .iter()
         .map(|t| t["name"].as_str().expect("name").to_owned())
         .collect();
-    acc::mcp_common::assert_m31_tools(&names, "admin");
-    let shape = |v: &Value| {
-        (
-            v["error"]["code"].clone(),
-            v["result"]["isError"].clone(),
-            envelope_code(v),
-        )
-    };
-    let base = shape(&p.call_tool("nas_frobnicate", json!({})));
+    acc::mcp_common::assert_m32_tools(&names, "admin");
     for tool in acc::mcp_common::M32_TOOLS {
-        let r = p.call_tool(tool, json!({"name": "pool1", "dry_run": true}));
-        assert_eq!(shape(&r), base, "{tool}: {r}");
+        assert!(names.iter().any(|n| n == tool), "{tool} is not listed");
     }
     acc::mcp_finish(p);
     assert!(root.snapshot() == snap);
-}
-
-fn envelope_code(v: &Value) -> Value {
-    v["result"]["structuredContent"]["error"]["code"].clone()
 }
 
 // ===========================================================================
@@ -697,7 +689,8 @@ fn j14_doctor_thresholds_on_the_real_binary_both_sides() {
 }
 
 #[test]
-fn j14_doctor_on_home_4bay_degraded_fails_three_rows_exit_21_without_a_repair_command() {
+fn j14_doctor_on_home_4bay_degraded_fails_three_rows_exit_21_and_suggests_a_repair_dry_run_that_runs()
+ {
     let root = seeded("m31-j14deg", "home-4bay-degraded");
     let snap = root.snapshot();
     let d = nas(&root.state(), &["doctor"]);
@@ -712,12 +705,22 @@ fn j14_doctor_on_home_4bay_degraded_fails_three_rows_exit_21_without_a_repair_co
     for id in ["share.volume", "job.unsettled", "audit.size"] {
         assert_eq!(status(&d.env, id), "ok", "{id}: {}", d.env);
     }
-    // §9: the repair command is suggested only once `storage.pool.repair`
-    // is registered (M3-2); at M3-1 the row only says a disk is needed.
+    // §9 (M3-2): the registered repair is suggested with the one eligible
+    // disk, as a dry-run first; running that exact command succeeds.
     let pool = row(&d.env, "storage.pool.health");
-    assert_eq!(pool["suggestion"]["commands"], json!([]), "{pool}");
-    assert!(!pool.to_string().contains("pool repair"), "{pool}");
+    let cmds = pool["suggestion"]["commands"].clone();
+    assert_eq!(
+        cmds,
+        json!(["nas storage pool repair pool1 --disk disk4 --dry-run"]),
+        "{pool}"
+    );
     assert!(root.snapshot() == snap, "doctor wrote");
+    let line = cmds[0].as_str().expect("command");
+    let args: Vec<&str> = line.split(' ').skip(1).collect();
+    let dry = nas(&root.state(), &args);
+    assert_eq!(dry.code, 0, "{line}: {}", dry.env);
+    assert_eq!(dry.env["dry_run"], json!(true), "{}", dry.env);
+    assert!(root.snapshot() == snap, "the suggested dry-run wrote");
 }
 
 #[test]

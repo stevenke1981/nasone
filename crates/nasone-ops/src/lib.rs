@@ -3,7 +3,9 @@
 mod accounts;
 mod job_commands;
 mod permissions;
+mod pool_repair;
 mod shares;
+mod storage_commands;
 mod storage_queries;
 
 use nasone_core::domain::SystemInfo;
@@ -24,6 +26,8 @@ pub fn register_all(registry: &mut Registry) -> Result<(), RegistryError> {
     permissions::register(&mut candidate)?;
     storage_queries::register(&mut candidate)?;
     job_commands::register(&mut candidate)?;
+    storage_commands::register(&mut candidate)?;
+    candidate.register_write(pool_repair::RepairPool)?;
     *registry = candidate;
     Ok(())
 }

@@ -30,10 +30,15 @@ Every capability is available as a `nas` CLI command and as an MCP tool with the
 | [`share.update`](#shareupdate) | `nas share update` | `nas_share_update` | write |
 | [`storage.disk.get`](#storagediskget) | `nas storage disk get` | `nas_storage_disk_get` | read |
 | [`storage.disk.list`](#storagedisklist) | `nas storage disk list` | `nas_storage_disk_list` | read |
+| [`storage.pool.create`](#storagepoolcreate) | `nas storage pool create` | `nas_storage_pool_create` | destructive |
+| [`storage.pool.delete`](#storagepooldelete) | `nas storage pool delete` | `nas_storage_pool_delete` | destructive |
 | [`storage.pool.get`](#storagepoolget) | `nas storage pool get` | `nas_storage_pool_get` | read |
 | [`storage.pool.list`](#storagepoollist) | `nas storage pool list` | `nas_storage_pool_list` | read |
+| [`storage.pool.repair`](#storagepoolrepair) | `nas storage pool repair` | `nas_storage_pool_repair` | destructive |
 | [`storage.smart.get`](#storagesmartget) | `nas storage smart get` | `nas_storage_smart_get` | read |
 | [`storage.smart.test`](#storagesmarttest) | `nas storage smart test` | `nas_storage_smart_test` | write |
+| [`storage.volume.create`](#storagevolumecreate) | `nas storage volume create` | `nas_storage_volume_create` | write |
+| [`storage.volume.delete`](#storagevolumedelete) | `nas storage volume delete` | `nas_storage_volume_delete` | destructive |
 | [`storage.volume.get`](#storagevolumeget) | `nas storage volume get` | `nas_storage_volume_get` | read |
 | [`storage.volume.list`](#storagevolumelist) | `nas storage volume list` | `nas_storage_volume_list` | read |
 | [`system.info`](#systeminfo) | `nas system info` | `nas_system_info` | read |
@@ -425,7 +430,7 @@ Adds share metadata to an existing logical volume. On the mock backend this crea
 - Risk: write
 - Idempotent: no
 - Dry-run: supported
-- Errors: `E_ALREADY_EXISTS`, `E_NOT_FOUND`, `E_STATE_VERSION`
+- Errors: `E_ALREADY_EXISTS`, `E_NOT_FOUND`, `E_STATE_VERSION`, `E_PRECONDITION`
 
 | Field | CLI flag | Type | Required | Description |
 |---|---|---|---|---|
@@ -727,6 +732,70 @@ MCP `nas_storage_disk_list` arguments:
 {}
 ```
 
+## storage.pool.create
+
+Create a RAID storage pool
+
+Creates a storage pool from unused disks in the supplied RAID slot order. Approval covers erasing the selected disks.
+
+- CLI: `nas storage pool create <NAME> --disks <string>... --raid <basic|raid1|raid5|raid6|raid10>`
+- MCP tool: `nas_storage_pool_create`
+- Risk: destructive
+- Idempotent: no
+- Dry-run: supported
+- Errors: `E_VALIDATION`, `E_NOT_FOUND`, `E_CONFLICT`, `E_ALREADY_EXISTS`, `E_PRECONDITION`, `E_STATE_VERSION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `disks` | `--disks` | string[] | yes | Distinct backend disk IDs, in RAID slot order. |
+| `name` | `--name` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+| `raid` | `--raid` | enum(basic|raid1|raid5|raid6|raid10) | yes |  |
+
+Example: Preview a basic pool on disk4
+
+Disk4 must be unused. Review the approval summary before proceeding.
+
+```sh
+nas storage pool create archive --disks disk4 --raid basic --dry-run
+```
+
+MCP `nas_storage_pool_create` arguments:
+
+```json
+{"disks":["disk4"],"dry_run":true,"name":"archive","raid":"basic"}
+```
+
+## storage.pool.delete
+
+Delete a storage pool
+
+There are no volumes on this pool, so there is no volume data loss. Deletion permanently removes the RAID configuration and releases the member disks.
+
+- CLI: `nas storage pool delete <NAME>`
+- MCP tool: `nas_storage_pool_delete`
+- Risk: destructive
+- Idempotent: no
+- Dry-run: supported
+- Errors: `E_NOT_FOUND`, `E_CONFLICT`, `E_PRECONDITION`, `E_STATE_VERSION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `name` | `--name` (positional) | string | yes | Case-insensitive storage resource name. |
+
+Example: Preview deletion of the archive pool
+
+Remove the pool's volumes before requesting deletion.
+
+```sh
+nas storage pool delete archive --dry-run
+```
+
+MCP `nas_storage_pool_delete` arguments:
+
+```json
+{"dry_run":true,"name":"archive"}
+```
+
 ## storage.pool.get
 
 Show a simulated storage pool
@@ -779,6 +848,38 @@ MCP `nas_storage_pool_list` arguments:
 
 ```json
 {}
+```
+
+## storage.pool.repair
+
+Start repair of a degraded storage pool
+
+Starts a simulated repair using an unused replacement disk. The replacement disk's existing contents are erased. Use job.settle to record the outcome.
+
+- CLI: `nas storage pool repair <NAME> --disk <string>`
+- MCP tool: `nas_storage_pool_repair`
+- Risk: destructive
+- Idempotent: no
+- Dry-run: supported
+- Errors: `E_NOT_FOUND`, `E_CONFLICT`, `E_PRECONDITION`, `E_STATE_VERSION`, `E_VALIDATION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `disk` | `--disk` | string | yes | Disk ID of the unused replacement, such as disk4. |
+| `name` | `--name` (positional) | string | yes | Case-insensitive name of the degraded pool. |
+
+Example: Preview repair of pool1 using disk4
+
+Inspect the plan before approving it. Keep the Job ID after startup.
+
+```sh
+nas storage pool repair pool1 --disk disk4 --dry-run
+```
+
+MCP `nas_storage_pool_repair` arguments:
+
+```json
+{"disk":"disk4","dry_run":true,"name":"pool1"}
 ```
 
 ## storage.smart.get
@@ -840,6 +941,71 @@ MCP `nas_storage_smart_test` arguments:
 
 ```json
 {"disk":"disk1","kind":"short"}
+```
+
+## storage.volume.create
+
+Create a volume on a storage pool
+
+Reserves capacity on an available pool and creates an empty volume. The filesystem defaults to btrfs.
+
+- CLI: `nas storage volume create <NAME> [--fs <btrfs|ext4>] --pool <string> --size-bytes <integer>`
+- MCP tool: `nas_storage_volume_create`
+- Risk: write
+- Idempotent: no
+- Dry-run: supported
+- Errors: `E_VALIDATION`, `E_NOT_FOUND`, `E_CONFLICT`, `E_ALREADY_EXISTS`, `E_PRECONDITION`, `E_STATE_VERSION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `fs` | `--fs` | enum(btrfs|ext4) | no |  |
+| `name` | `--name` (positional) | string | yes | A resource or profile name that follows the portable name rules.  Equality compares the stored spelling. Use [`Self::comparison_key`] for case-insensitive uniqueness. Windows device names are rejected. |
+| `pool` | `--pool` | string | yes | Name of the pool whose capacity the volume will reserve. |
+| `size_bytes` | `--size-bytes` | integer | yes | Capacity in bytes, from 1 through 2^53-1. |
+
+Example: Preview a 1 GiB volume on pool1
+
+The pool must have at least 1 GiB of unallocated capacity.
+
+```sh
+nas storage volume create archive --pool pool1 --size-bytes 1073741824 --dry-run
+```
+
+MCP `nas_storage_volume_create` arguments:
+
+```json
+{"dry_run":true,"name":"archive","pool":"pool1","size_bytes":1073741824}
+```
+
+## storage.volume.delete
+
+Delete a volume
+
+Permanently removes an unreferenced volume and releases its allocation to the parent pool.
+
+- CLI: `nas storage volume delete <NAME>`
+- MCP tool: `nas_storage_volume_delete`
+- Risk: destructive
+- Idempotent: no
+- Dry-run: supported
+- Errors: `E_NOT_FOUND`, `E_CONFLICT`, `E_PRECONDITION`, `E_STATE_VERSION`
+
+| Field | CLI flag | Type | Required | Description |
+|---|---|---|---|---|
+| `name` | `--name` (positional) | string | yes | Case-insensitive storage resource name. |
+
+Example: Preview deletion of the archive volume
+
+The volume must have no shares. Deletion discards its data.
+
+```sh
+nas storage volume delete archive --dry-run
+```
+
+MCP `nas_storage_volume_delete` arguments:
+
+```json
+{"dry_run":true,"name":"archive"}
 ```
 
 ## storage.volume.get

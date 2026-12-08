@@ -128,10 +128,11 @@ fn g5_protocol_and_tool_calls_over_stdio() {
 
     let list = p.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools").clone();
-    // ADR-003 §8: batch-2 tools plus the M3-1 storage and job tools (27 at
-    // the default `--max-risk write`), no M3-2 tool.
+    // ADR-003 §8: batch-2 tools plus the M3-1 storage and job tools and
+    // `storage.volume.create` (28 at the default `--max-risk write`); the
+    // four destructive M3-2 tools are not listed.
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    common::assert_m31_tools(&names, "write");
+    common::assert_m32_tools(&names, "write");
     for t in &tools {
         assert!(t["outputSchema"].is_object(), "{t}");
         assert_eq!(t["annotations"]["openWorldHint"], json!(false), "{t}");
@@ -277,8 +278,9 @@ fn g9_max_risk_read_refuses_direct_write_calls() {
     assert!(!names.iter().any(|n| n == "nas_share_create"), "{names:?}");
     assert!(names.iter().any(|n| n == "nas_share_list"), "{names:?}");
     // Batch 2 listed 11 tools at --max-risk read (BOARD 0277362); M3-1 adds
-    // the seven storage queries, `job.list` and `job.get` (ADR-003 §8): 20.
-    common::assert_m31_tools(&names, "read");
+    // the seven storage queries, `job.list` and `job.get` (ADR-003 §8): 20;
+    // M3-2 adds no read tool.
+    common::assert_m32_tools(&names, "read");
 
     for args in [
         json!({"name": "media", "volume": "volume1"}),
@@ -443,9 +445,9 @@ fn high_risk_and_approval_startup_and_projection() {
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         // --max-risk destructive lists destructive tools only; admin lists both.
         let admin = extra.contains(&"admin");
-        // Batch 2 listed 17 / 21 tools (BOARD 0277362); M3-1 adds twelve
-        // (ADR-003 §8): 29 / 33, no M3-2 tool.
-        common::assert_m31_tools(&names, if admin { "admin" } else { "destructive" });
+        // Batch 2 listed 17 / 21 tools (BOARD 0277362); M3-1 adds twelve and
+        // M3-2 five (ADR-003 §8): 34 / 38.
+        common::assert_m32_tools(&names, if admin { "admin" } else { "destructive" });
         for (tool, is_admin) in [
             ("nas_share_delete", false),
             ("nas_user_delete", false),

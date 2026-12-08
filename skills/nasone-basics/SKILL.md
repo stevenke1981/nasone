@@ -1,6 +1,6 @@
 ---
 name: nasone-basics
-description: Use when operating NASone for the first time, when unsure which `nas` commands exist, when reading the `nas` JSON envelope, error codes or exit codes, when following the dry-run-then-apply flow, when a destructive or admin change needs a plan token and a human approval, when a profile must be migrated to state v3, when auditing the audit chain, or when connecting `nas-mcp`. Read this before any other nasone skill.
+description: Use when operating NASone for the first time, when unsure which `nas` commands exist, when reading the `nas` JSON envelope, error codes or exit codes, when following the dry-run-then-apply flow, when a destructive or admin change needs a plan token and a human approval, when a profile must be migrated to state v3, when a Job (`nas job`) must be waited for, settled or cancelled, when auditing the audit chain, or when connecting `nas-mcp`. Read this before any other nasone skill; for disks, pools and volumes read `nasone-storage`.
 ---
 
 # NASone basics
@@ -22,6 +22,11 @@ These limits are part of the design. Read them before you rely on an approval.
 - 本批的 backend 是 mock：`share.delete` 只移除模擬的 share metadata 與權限項目。
 
 使用者已核定（2026-12-07）：在上述限制下於第二批公開 `share.delete`，並在 ADR、`nas help`、skill 明載。
+
+ADR-002 §1 全文繼續有效：沒有 daemon；保證範圍是受控的 `nas`／`nas-mcp` 入口上的計畫、權限與核准檢查；同一 OS 帳號下能直接操作檔案或終端的程式不在保護範圍。本批新增兩條：
+
+- `storage.*` 只讀寫模擬的 metadata。不開啟、不探測、不寫入任何實體磁碟或磁碟區；`data_loss` 描述的是操作語意，`meta.simulated` 標示它是模擬。
+- Job 沒有背景行程。Job 的進度是 mock 依時間模擬出來的；Job 的結果只在有人執行 `job.settle`（或 `nas job wait`）時才寫入狀態。
 
 ## Golden rules
 
@@ -115,7 +120,7 @@ nas share create --input '{"name":"docs","volume":"volume1"}' --json
 
 ## Destructive and admin work: plan, approve, redeem
 
-Capabilities with risk `destructive` or `admin` need two independent things: a valid plan token, and a human approval. Missing either one is refused. Today the only such capability is `share.delete`; more arrive in later batches. The flow is the same for all of them.
+Capabilities with risk `destructive` or `admin` need two independent things: a valid plan token, and a human approval. Missing either one is refused. Today these are, destructive: `share.delete`, `user.delete`, `storage.pool.create`, `storage.pool.delete`, `storage.pool.repair` and `storage.volume.delete`; admin: `group.delete`, `group.member.add`, `group.member.remove`, `share.permission.set` and `user.password.set`. `nas --json help` is the authoritative list (each entry has a `risk`). The flow is the same for all of them.
 
 1. **Issue a token.** Run the command with `--dry-run`. Nothing is written. The envelope carries `plan.confirmation`:
 
@@ -160,6 +165,27 @@ Human-only commands (run at a terminal by a person, never by an agent):
 - `nas key rotate`: replaces the plan-token key. Every pending token and approval stops working. Needed when the key is missing after `E_PARTIAL` or `key_missing`.
 - `nas audit reanchor`: accepts a broken audit chain and starts a new anchor.
 
+## Jobs: start, observe, settle, cancel
+
+Some storage work takes time on the mock: a SMART test (`storage.smart.test`, write) and a pool repair (`storage.pool.repair`, destructive). Starting one returns a Job. Its result is written to state only when someone settles it, and a Job has no background process.
+
+```sh
+nas job list --json                    # active Jobs (phase running)
+nas job list --state all --json        # also finished ones, newest 256
+nas job get 10 --json                  # phase and observed.due / eta_secs
+nas job wait 10 --timeout 60 --json    # poll once a second, then settle
+```
+
+- `job wait` (default 60 s, 1 to 3600) polls and, once the Job is due, settles it and prints the settle envelope. A timeout gives `E_TIMEOUT` (exit 9) and changes nothing; the Job keeps running.
+- `nas job settle <ID>` settles a due Job by hand. Before it is due: `E_PRECONDITION`, `details.reason = "job_running"` (exit 7), with `details.eta_secs`. A finished Job is returned as it is, with no write.
+- `ok: true` on a settle does not mean success. Read `data.job.phase`: `succeeded`, `failed` (the outcome was a failure; `error` says why) or `cancelled`.
+- `nas job cancel <ID>` works only before the Job is due. After that, or once it succeeded or failed: `E_PRECONDITION`, `details.reason = "job_finished"`; settle it instead. Cancelling a Job that is already `cancelled` is idempotent: `ok: true`, the stored record is returned, and nothing is written (the revision and the audit trail do not move).
+- Cancelling needs the permission to start the Job's capability under the current profile. Otherwise: `E_PERMISSION_DENIED` (exit 5), `details.reason = "job_origin_not_permitted"`. Stop and tell the user.
+- A resource that a running Job claims refuses other work: `E_CONFLICT` (exit 4), `details.reason = "resource_busy"`, `details.job_id`. This code is not retryable, so do not loop on it. Wait for that Job (`nas job wait <job_id>`), then try again, or ask the user.
+- If a reply to a Job start is lost, you cannot tell whether the Job started. Do not assume it did not: look in `nas job list --state all --json`, matching the capability, the target and `start_request_id` when you have it. Do not resend a SMART test. `nasone-storage` has the repair case.
+
+`nasone-storage` covers the storage capabilities, their Job flows and the storage error reasons.
+
 ## State versions and `nas migrate`
 
 State schema v2 added users, groups, permission entries, a stable `uid` per resource, the approval ledger, the plan-token key and the audit hash chain. Schema v3 adds the simulated disks, pools, volumes and Jobs. `nas init` creates v3 directly.
@@ -201,9 +227,9 @@ nas audit verify --json
 
 ```sh
 nas-mcp --state-dir ./nas-state --max-risk read          # 20 read-only tools
-nas-mcp --state-dir ./nas-state --max-risk write         # 27 tools (default)
-nas-mcp --state-dir ./nas-state --max-risk destructive   # 29 tools; a person decides this
-nas-mcp --state-dir ./nas-state --max-risk admin         # 33 tools; a person decides this
+nas-mcp --state-dir ./nas-state --max-risk write         # 28 tools (default)
+nas-mcp --state-dir ./nas-state --max-risk destructive   # 34 tools; a person decides this
+nas-mcp --state-dir ./nas-state --max-risk admin         # 38 tools; a person decides this
 ```
 
 Each ceiling lists the tools of every lower one plus:
@@ -211,9 +237,9 @@ Each ceiling lists the tools of every lower one plus:
 | Ceiling | Tools | Adds |
 |---|---|---|
 | `read` | 20 | `system.info`, `share.list`, `share.get`, `user.list`, `user.get`, `group.list`, `group.get`, `share.permission.get`, `share.permission.effective`, `audit.verify`, `doctor.run`, `storage.disk.list`, `storage.disk.get`, `storage.smart.get`, `storage.pool.list`, `storage.pool.get`, `storage.volume.list`, `storage.volume.get`, `job.list`, `job.get` |
-| `write` | 27 | `share.create`, `share.update`, `user.create`, `group.create`, `storage.smart.test`, `job.settle`, `job.cancel` |
-| `destructive` | 29 | `share.delete`, `user.delete` |
-| `admin` | 33 | `group.delete`, `group.member.add`, `group.member.remove`, `share.permission.set` |
+| `write` | 28 | `share.create`, `share.update`, `user.create`, `group.create`, `storage.smart.test`, `storage.volume.create`, `job.settle`, `job.cancel` |
+| `destructive` | 34 | `share.delete`, `user.delete`, `storage.pool.create`, `storage.pool.delete`, `storage.pool.repair`, `storage.volume.delete` |
+| `admin` | 38 | `group.delete`, `group.member.add`, `group.member.remove`, `share.permission.set` |
 
 The tool name is the capability id with `nas_` in front and `_` for `.` (`share.permission.set` is `nas_share_permission_set`). `user.password.set` is not an MCP tool at any ceiling: it takes a secret, so it is CLI only (see `nasone-users-permissions`). `nas init`, `nas migrate`, `nas approve`, `nas audit repair` and `nas audit reanchor` have no MCP tool either.
 
@@ -269,10 +295,15 @@ Generated by `cargo xtask gen`; do not edit by hand. Full reference: `docs/refer
 | `nas share update <NAME> --description <string>` | `nas_share_update` | write, dry-run | Update a share description |
 | `nas storage disk get <ID>` | `nas_storage_disk_get` | read | Show a simulated disk |
 | `nas storage disk list` | `nas_storage_disk_list` | read | List simulated disks |
+| `nas storage pool create <NAME> --disks <string>... --raid <basic\|raid1\|raid5\|raid6\|raid10>` | `nas_storage_pool_create` | destructive, dry-run | Create a RAID storage pool |
+| `nas storage pool delete <NAME>` | `nas_storage_pool_delete` | destructive, dry-run | Delete a storage pool |
 | `nas storage pool get <NAME>` | `nas_storage_pool_get` | read | Show a simulated storage pool |
 | `nas storage pool list` | `nas_storage_pool_list` | read | List simulated storage pools |
+| `nas storage pool repair <NAME> --disk <string>` | `nas_storage_pool_repair` | destructive, dry-run | Start repair of a degraded storage pool |
 | `nas storage smart get <DISK>` | `nas_storage_smart_get` | read | Show a disk's SMART metadata |
 | `nas storage smart test <DISK> --kind <short\|long>` | `nas_storage_smart_test` | write, dry-run | Start a SMART test |
+| `nas storage volume create <NAME> [--fs <btrfs\|ext4>] --pool <string> --size-bytes <integer>` | `nas_storage_volume_create` | write, dry-run | Create a volume on a storage pool |
+| `nas storage volume delete <NAME>` | `nas_storage_volume_delete` | destructive, dry-run | Delete a volume |
 | `nas storage volume get <NAME>` | `nas_storage_volume_get` | read | Show a simulated volume |
 | `nas storage volume list` | `nas_storage_volume_list` | read | List simulated volumes |
 | `nas system info` | `nas_system_info` | read | Show system and backend information |

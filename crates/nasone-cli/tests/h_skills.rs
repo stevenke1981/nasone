@@ -34,6 +34,7 @@ const SKILLS: &[(&str, Scenario)] = &[
     ("nasone-basics", basics),
     ("nasone-shares", shares),
     ("nasone-users-permissions", users_permissions),
+    ("nasone-storage", storage),
 ];
 
 fn skills_dir() -> PathBuf {
@@ -458,6 +459,7 @@ fn basics(doc: &mut Doc) {
     basics_destructive(doc);
     basics_migrate(doc);
     basics_mcp(doc);
+    basics_jobs(doc);
 }
 
 /// "Destructive and admin work: plan, approve, redeem" on a separate mock root.
@@ -555,6 +557,44 @@ fn basics_destructive(doc: &mut Doc) {
     }
 }
 
+/// "Jobs: start, observe, settle, cancel": the four Job examples. A SMART
+/// test (not shown in this skill) supplies job 10 on the default seed.
+fn basics_jobs(doc: &mut Doc) {
+    let root = Root::new("h23basics-jobs");
+    root.init();
+    let st = root.state();
+    let start = nas_io(
+        &st,
+        &[
+            "storage", "smart", "test", "disk1", "--kind", "short", "--json",
+        ],
+        JOB_1S,
+        None,
+    );
+    assert_eq!(start.code, 0, "{}", start.env);
+    assert_eq!(start.env["data"]["job"]["id"], json!(10), "{}", start.env);
+
+    let list = doc.take("nas job list --json").run(&st);
+    assert_eq!(list.env["data"]["jobs"][0]["id"], json!(10), "{}", list.env);
+    let all = doc.take("nas job list --state all --json").run(&st);
+    assert_eq!(all.env["data"]["jobs"][0]["id"], json!(10), "{}", all.env);
+    let get = doc.take("nas job get 10 --json").run(&st);
+    assert_eq!(
+        get.env["data"]["job"]["phase"],
+        json!("running"),
+        "{}",
+        get.env
+    );
+    let wait = doc.take("nas job wait 10 --timeout 60 --json").run(&st);
+    assert_eq!(wait.code, 0, "{}", wait.env);
+    assert_eq!(
+        wait.env["data"]["job"]["phase"],
+        json!("succeeded"),
+        "{}",
+        wait.env
+    );
+}
+
 /// "State versions and `nas migrate`".
 fn basics_migrate(doc: &mut Doc) {
     let root = Root::new("h23basics-mig");
@@ -629,7 +669,7 @@ fn basics_mcp(doc: &mut Doc) {
         (
             &write,
             "write",
-            27,
+            28,
             &[
                 "share.create",
                 "share.update",
@@ -637,6 +677,8 @@ fn basics_mcp(doc: &mut Doc) {
                 "group.create",
                 // ADR-003 §8, M3-1.
                 "storage.smart.test",
+                // ADR-003 §8, M3-2.
+                "storage.volume.create",
                 "job.settle",
                 "job.cancel",
             ],
@@ -644,13 +686,21 @@ fn basics_mcp(doc: &mut Doc) {
         (
             &destructive,
             "destructive",
-            29,
-            &["share.delete", "user.delete"],
+            34,
+            &[
+                "share.delete",
+                "user.delete",
+                // ADR-003 §8, M3-2.
+                "storage.pool.create",
+                "storage.pool.delete",
+                "storage.pool.repair",
+                "storage.volume.delete",
+            ],
         ),
         (
             &admin,
             "admin",
-            33,
+            38,
             &[
                 "group.delete",
                 "group.member.add",
@@ -1567,11 +1617,11 @@ fn up_mcp(doc: &mut Doc) {
             ][..],
         ),
         // ADR-003 §8, M3-1 counts (batch 2: 11 / 15 / 17 / 21).
-        ("write", 27, &["nas_user_create", "nas_group_create"]),
-        ("destructive", 29, &["nas_user_delete"]),
+        ("write", 28, &["nas_user_create", "nas_group_create"]),
+        ("destructive", 34, &["nas_user_delete"]),
         (
             "admin",
-            33,
+            38,
             &[
                 "nas_group_delete",
                 "nas_group_member_add",
@@ -1633,6 +1683,278 @@ fn up_mcp(doc: &mut Doc) {
 }
 
 // ---------------------------------------------------------------------------
+// nasone-storage
+// ---------------------------------------------------------------------------
+
+/// `line` with the mock job duration set in the environment (the skill does
+/// not show it: it is a test hook). Duration is fixed at the start, so the
+/// dry-run and the redeem of a repair must both use the same value.
+fn run_env(line: &Line, state: &Path, tok: Option<&str>, env: &[(&str, &str)]) -> Run {
+    let args: Vec<String> = line.argv[1..]
+        .iter()
+        .map(|a| match tok {
+            Some(t) if a == "<token>" => t.to_owned(),
+            _ => a.clone(),
+        })
+        .collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    nas_io(state, &args, env, None)
+}
+
+const JOB_1S: &[(&str, &str)] = &[("NASONE_MOCK_JOB_SECS", "1")];
+
+/// The nasone-storage walkthrough, run in document order on one state. The
+/// Job IDs the skill shows (10, 13, 14) are the uids the mock hands out in
+/// this order: the first start takes 10, the scratch pool 11, its volume 12.
+fn storage(doc: &mut Doc) {
+    let root = Root::new("h23storage");
+    let st = root.state();
+    let init = doc.take("nas init --seed home-4bay-degraded --json");
+    assert_eq!(init.run(&st).code, 0);
+    // The policy file, exactly as printed (minus its comment line).
+    let toml = doc.fence("toml", "max_risk = \"destructive\"");
+    let policy: String = toml
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    root.config(&policy);
+
+    // Read.
+    for line in [
+        "nas storage disk list --json",
+        "nas storage disk get disk2 --json",
+        "nas storage smart get disk1 --json",
+        "nas storage pool list --json",
+        "nas storage pool get pool1 --json",
+        "nas storage volume list --json",
+        "nas storage volume get volume1 --json",
+    ] {
+        let r = doc.take(line).run(&st);
+        assert_eq!(r.code, 0, "{line}: {}", r.env);
+    }
+    let r = sh(&st, &["storage", "pool", "get", "pool1", "--json"]);
+    assert_eq!(
+        r.env["data"]["pool"]["status"],
+        json!("degraded"),
+        "{}",
+        r.env
+    );
+    let r = sh(&st, &["storage", "disk", "get", "disk2", "--json"]);
+    assert_eq!(
+        r.env["data"]["disk"]["status"],
+        json!("failed"),
+        "{}",
+        r.env
+    );
+
+    // SMART test as a Job.
+    let dry = doc
+        .take("nas storage smart test disk1 --kind short --dry-run --json")
+        .run(&st);
+    assert_eq!(dry.code, 0, "{}", dry.env);
+    assert_eq!(dry.env["plan"]["data_loss"], json!("none"), "{}", dry.env);
+    let start = run_env(
+        &doc.take("nas storage smart test disk1 --kind short --json"),
+        &st,
+        None,
+        JOB_1S,
+    );
+    assert_eq!(start.code, 0, "{}", start.env);
+    assert_eq!(start.env["data"]["job"]["id"], json!(10), "{}", start.env);
+    assert_eq!(start.env["data"]["job"]["phase"], json!("running"));
+    let list = doc.take("nas job list --json").run(&st);
+    assert_eq!(list.env["data"]["jobs"][0]["id"], json!(10), "{}", list.env);
+    let waited = doc.take("nas job wait 10 --json").run(&st);
+    assert_eq!(waited.code, 0, "{}", waited.env);
+    assert_eq!(waited.env["data"]["job"]["phase"], json!("succeeded"));
+    let smart = doc.take("nas storage smart get disk1 --json").run(&st);
+    assert_eq!(
+        smart.env["data"]["last_test"]["result"],
+        json!("passed"),
+        "{}",
+        smart.env
+    );
+
+    // Pools and volumes: create, refuse, delete in order (frees disk4).
+    let dry = doc
+        .take("nas storage pool create scratch --raid basic --disks disk4 --dry-run --json")
+        .run(&st);
+    assert_eq!(
+        dry.env["plan"]["data_loss"],
+        json!("certain"),
+        "{}",
+        dry.env
+    );
+    let tok = dry.token();
+    approve_ok(&st, &tok);
+    let r = doc
+        .take("nas storage pool create scratch --raid basic --disks disk4 --confirm-token <token> --json")
+        .with_token(&st, &tok);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(r.env["data"]["pool"]["uid"], json!(11), "{}", r.env);
+    let r = doc
+        .take("nas storage volume create scratch1 --pool scratch --size-bytes 1073741824 --json")
+        .run(&st);
+    assert_eq!(r.code, 0, "{}", r.env);
+    assert_eq!(r.env["data"]["volume"]["used_bytes"], json!(0));
+    let r = doc
+        .take("nas storage pool delete scratch --dry-run --json")
+        .run(&st);
+    assert_eq!((r.code, r.err_code()), (7, "E_PRECONDITION"), "{}", r.env);
+    assert_eq!(r.reason(), "pool_in_use");
+    let dry = doc
+        .take("nas storage volume delete scratch1 --dry-run --json")
+        .run(&st);
+    assert_eq!(
+        dry.env["plan"]["data_loss"],
+        json!("certain"),
+        "{}",
+        dry.env
+    );
+    let tok = dry.token();
+    approve_ok(&st, &tok);
+    let r = doc
+        .take("nas storage volume delete scratch1 --confirm-token <token> --json")
+        .with_token(&st, &tok);
+    assert_eq!(r.code, 0, "{}", r.env);
+    let dry = doc
+        .take("nas storage pool delete scratch --dry-run --json")
+        .run(&st);
+    assert_eq!(dry.code, 0, "{}", dry.env);
+    assert_eq!(dry.env["plan"]["data_loss"], json!("none"), "{}", dry.env);
+    assert_eq!(dry.env["plan"]["reversible"], json!(false), "{}", dry.env);
+    let tok = dry.token();
+    approve_ok(&st, &tok);
+    let r = doc
+        .take("nas storage pool delete scratch --confirm-token <token> --json")
+        .with_token(&st, &tok);
+    assert_eq!(r.code, 0, "{}", r.env);
+    let disks = sh(&st, &["storage", "disk", "list", "--json"]);
+    let d4 = disks.env["data"]["disks"]
+        .as_array()
+        .and_then(|a| a.iter().find(|d| d["id"] == json!("disk4")))
+        .cloned()
+        .expect("disk4");
+    assert_eq!(d4["status"], json!("unused"), "{}", disks.env);
+
+    // Repair (job 13). Same duration at dry-run and at redeem.
+    let dry = run_env(
+        &doc.take("nas storage pool repair pool1 --disk disk4 --dry-run --json"),
+        &st,
+        None,
+        JOB_1S,
+    );
+    assert_eq!(dry.code, 0, "{}", dry.env);
+    assert_eq!(
+        dry.env["plan"]["data_loss"],
+        json!("certain"),
+        "{}",
+        dry.env
+    );
+    let tok = dry.token();
+    approve_ok(&st, &tok);
+    let redeem =
+        doc.take("nas storage pool repair pool1 --disk disk4 --confirm-token <token> --json");
+    let start = run_env(&redeem, &st, Some(&tok), JOB_1S);
+    assert_eq!(start.code, 0, "{}", start.env);
+    assert_eq!(start.env["data"]["job"]["id"], json!(13), "{}", start.env);
+    assert_eq!(start.env["data"]["job"]["phase"], json!("running"));
+    // "redeemed once more within its expiry": replayed.
+    let again = run_env(&redeem, &st, Some(&tok), JOB_1S);
+    assert_eq!(again.err_code(), "E_PLAN_INVALID", "{}", again.env);
+    assert_eq!(again.reason(), "replayed");
+    let p = doc.take("nas storage pool get pool1 --json").run(&st);
+    assert_eq!(
+        p.env["data"]["pool"]["status"],
+        json!("repairing"),
+        "{}",
+        p.env
+    );
+    assert_eq!(p.env["data"]["pool"]["job_id"], json!(13), "{}", p.env);
+    let j = doc.take("nas job get 13 --json").run(&st);
+    assert_eq!(j.env["data"]["job"]["phase"], json!("running"), "{}", j.env);
+    // The SMART start on a member is refused while the repair holds disk1.
+    let busy = doc
+        .take("nas storage smart test disk1 --kind short --json")
+        .run(&st);
+    assert_eq!(
+        (busy.code, busy.err_code()),
+        (4, "E_CONFLICT"),
+        "{}",
+        busy.env
+    );
+    assert_eq!(busy.reason(), "resource_busy");
+    assert_eq!(
+        busy.env["error"]["details"]["job_id"],
+        json!(13),
+        "{}",
+        busy.env
+    );
+    let w = doc.take("nas job wait 13 --timeout 150 --json").run(&st);
+    assert_eq!(w.code, 0, "{}", w.env);
+    assert_eq!(w.env["data"]["job"]["phase"], json!("succeeded"));
+    assert_eq!(
+        w.env["data"]["job"]["capability"],
+        json!("storage.pool.repair")
+    );
+    let p = doc.take("nas storage pool get pool1 --json").run(&st);
+    assert_eq!(
+        p.env["data"]["pool"]["status"],
+        json!("healthy"),
+        "{}",
+        p.env
+    );
+
+    // A long SMART test, settled too early, then cancelled (job 14).
+    let start = doc
+        .take("nas storage smart test disk3 --kind long --json")
+        .run(&st);
+    assert_eq!(start.env["data"]["job"]["id"], json!(14), "{}", start.env);
+    let early = doc.take("nas job settle 14 --json").run(&st);
+    assert_eq!(
+        (early.code, early.err_code()),
+        (7, "E_PRECONDITION"),
+        "{}",
+        early.env
+    );
+    assert_eq!(early.reason(), "job_running");
+    assert!(early.env["error"]["details"]["eta_secs"].as_u64().is_some());
+    let c1 = doc.take("nas job cancel 14 --json").run(&st);
+    assert_eq!(
+        c1.env["data"]["job"]["phase"],
+        json!("cancelled"),
+        "{}",
+        c1.env
+    );
+    let c2 = doc.take("nas job cancel 14 --json").run(&st);
+    assert_eq!(c2.code, 0, "{}", c2.env);
+    assert_eq!(
+        revision(&c2),
+        revision(&c1),
+        "a second cancel writes nothing"
+    );
+    let s = sh(&st, &["storage", "smart", "get", "disk3", "--json"]);
+    assert_eq!(
+        s.env["data"]["last_test"]["result"],
+        json!("aborted"),
+        "{}",
+        s.env
+    );
+
+    // Version gate: a v1 profile refuses storage queries; `nas migrate` fixes it.
+    let v1 = Root::from_fixture("h23storage-v1", "media");
+    let r = doc.take("nas storage volume list --json").run(&v1.state());
+    assert_eq!((r.code, r.err_code()), (8, "E_STATE_VERSION"), "{}", r.env);
+    assert_eq!(r.env["error"]["details"]["direction"], json!("older"));
+    let m = doc.take("nas migrate --json").run(&v1.state());
+    assert_eq!(m.code, 0, "{}", m.env);
+    assert_eq!(m.env["data"]["schema_version"], json!(3), "{}", m.env);
+    let r = doc.take("nas storage volume list --json").run(&v1.state());
+    assert_eq!(r.code, 0, "{}", r.env);
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1649,6 +1971,11 @@ fn h23_nasone_shares_every_example_matches_the_product() {
 #[test]
 fn h23_nasone_users_permissions_every_example_matches_the_product() {
     run_check("nasone-users-permissions", users_permissions);
+}
+
+#[test]
+fn h23_nasone_storage_every_example_matches_the_product() {
+    run_check("nasone-storage", storage);
 }
 
 #[test]

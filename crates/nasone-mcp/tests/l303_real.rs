@@ -62,7 +62,10 @@ fn job_start_over_stdio_returns_at_once_and_the_connection_keeps_working() {
         .iter()
         .map(|t| t["name"].as_str().unwrap_or_default().to_owned())
         .collect();
-    assert_eq!(names.len(), 27, "{names:?}");
+    // M3-1's 27 at `--max-risk write` plus `storage.volume.create` (ADR-003 §8).
+    assert_eq!(names.len(), 28, "{names:?}");
+    assert!(names.iter().any(|n| n == "nas_storage_volume_create"));
+    assert!(!names.iter().any(|n| n == "nas_storage_pool_repair"));
     assert!(names.iter().any(|n| n == "nas_storage_smart_test"));
     assert!(!names.iter().any(|n| n.contains("wait")), "{names:?}");
 

@@ -261,9 +261,10 @@ fn g5_smoke_through_acceptance_harness() {
     root.init();
     let mut p = root.mcp(&[]);
     // ADR-003 §8: the default `--max-risk write` lists the batch-2 tools plus
-    // the M3-1 storage and job tools (27), no M3-2 tool.
+    // the M3-1 storage and job tools and `storage.volume.create` (28); the
+    // four destructive M3-2 tools are not listed.
     let names = tool_names(&mut p);
-    acc::mcp_common::assert_m31_tools(&names, "write");
+    acc::mcp_common::assert_m32_tools(&names, "write");
     let info = mcp_call(&mut p, "nas_system_info", json!({}));
     assert_eq!(info["data"]["state"]["status"], json!("healthy"), "{info}");
     mcp_finish(p);

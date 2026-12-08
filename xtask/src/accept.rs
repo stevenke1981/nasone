@@ -139,9 +139,14 @@ const SUITES: &[(&str, &str, &[&str])] = &[
         &["x301a"],
     ),
     (
-        "M3-1 MCP: J11a staged tools/list, J15 Job start responsiveness (real nas-mcp)",
+        "M3-1/M3-2 MCP: J11a/J11b staged tools/list (M3-1 20/27/29/33, M3-2 20/28/34/38), J15 Job start responsiveness (real nas-mcp)",
         "nasone-mcp",
         &["l303_tools", "l303_real", "l303_jobs"],
+    ),
+    (
+        "M3-2 gates J2, J3b, J6, J7b, J8b, J9, J10 (ConPTY, nas approve, elicitation), J11b, J14, J15 (repair), J18 (X3-01b)",
+        "nasone-cli",
+        &["x301b", "l302_pty"],
     ),
 ];
 
