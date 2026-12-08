@@ -95,6 +95,19 @@ pub fn run_nas(
     answer: Option<&str>,
     env: &[(&str, &str)],
 ) -> Console {
+    run_nas_cols(state, args, layout, stdin, answer, env, 200)
+}
+
+/// [`run_nas`] under a pseudo console `cols` columns wide.
+pub fn run_nas_cols(
+    state: &Path,
+    args: &[&str],
+    layout: Layout,
+    stdin: &[u8],
+    answer: Option<&str>,
+    env: &[(&str, &str)],
+    cols: i16,
+) -> Console {
     let mut cmdline = format!(
         "{} --state-dir {}",
         quote(&nas_exe().display().to_string()),
@@ -109,7 +122,7 @@ pub fn run_nas(
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
     env_block.extend(env.iter().map(|(k, v)| format!("{k}={v}")));
-    let mut pty = ffi::Pty::spawn(&cmdline, &env_block, layout);
+    let mut pty = ffi::Pty::spawn_cols(&cmdline, &env_block, layout, cols);
     let screen_rx = collect(pty.screen.take());
     let stdout_rx = collect(pty.stdout.take());
     let stderr_rx = collect(pty.stderr.take());

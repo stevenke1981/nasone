@@ -797,13 +797,6 @@ fn expected_pool(op: Op) -> &'static str {
     }
 }
 
-fn first_job(root: &Root) -> u64 {
-    let l = ok(root, &["job", "list", "--state", "all"]);
-    let jobs = l.env["data"]["jobs"].as_array().unwrap();
-    assert_eq!(jobs.len(), 1, "{}", l.env);
-    jobs[0]["id"].as_u64().unwrap()
-}
-
 fn phase_of(root: &Root, id: u64) -> String {
     let g = ok(root, &["job", "get", &id.to_string()]);
     g.env["data"]["job"]["phase"].as_str().unwrap().to_owned()
@@ -854,12 +847,16 @@ fn faulted(s: &mut Scene, op: Op, tail: Tail, what: &str) -> (u64, usize, usize)
         assert_eq!(r.code, 0, "{what}: {}", r.env);
     }
     if op == Op::Start {
-        s.job = Some(
-            r.env["data"]["job"]["id"]
-                .as_u64()
-                .or_else(|| r.env["error"]["details"]["job_id"].as_u64())
-                .unwrap_or_else(|| first_job(&s.root)),
-        );
+        // The Job id comes from the persisted state (the committed bytes),
+        // before any restart read or snapshot, not from the start reply.
+        let doc = s.root.state_doc();
+        let jobs = doc["jobs"].as_array().expect("jobs");
+        assert_eq!(jobs.len(), 1, "{what}: the start committed one Job");
+        let id = jobs[0]["id"].as_u64().expect("persisted job id");
+        if let Some(from_reply) = r.env["data"]["job"]["id"].as_u64() {
+            assert_eq!(from_reply, id, "{what}: the reply names the stored Job");
+        }
+        s.job = Some(id);
     }
     assert_eq!(s.root.revision(), rev_extra(extra), "{what}: committed");
     // The actual tail bytes the op left, before any restart query.
@@ -1076,93 +1073,121 @@ fn four_dry_runs(pool: &str, volume: &str, disk: &str, spare: &[&str]) -> Vec<Ve
     ]
 }
 
+/// One destructive capability of M3-2 on a fixture where its dry-run is
+/// valid: (capability, seed, commands that shape the fixture, CLI args, MCP
+/// tool and arguments).
+struct J8b {
+    cap: &'static str,
+    seed: &'static str,
+    setup: Vec<Vec<&'static str>>,
+    args: Vec<&'static str>,
+    tool: &'static str,
+    mcp: Value,
+}
+
+fn j8b_cases() -> Vec<J8b> {
+    vec![
+        J8b {
+            cap: "storage.pool.create",
+            seed: "bare-4bay",
+            setup: vec![],
+            args: vec![
+                "storage", "pool", "create", "pnew", "--raid", "raid1", "--disks", "disk2",
+                "--disks", "disk3",
+            ],
+            tool: "nas_storage_pool_create",
+            mcp: json!({"name": "pnew", "raid": "raid1", "disks": ["disk2", "disk3"]}),
+        },
+        J8b {
+            cap: "storage.pool.delete",
+            seed: "home-4bay",
+            // A pool with no volume left: the delete plan is valid.
+            setup: vec![vec!["storage", "volume", "delete", "volume1"]],
+            args: vec!["storage", "pool", "delete", "pool1"],
+            tool: "nas_storage_pool_delete",
+            mcp: json!({"name": "pool1"}),
+        },
+        J8b {
+            cap: "storage.pool.repair",
+            seed: "home-4bay-degraded",
+            setup: vec![],
+            args: REPAIR.to_vec(),
+            tool: "nas_storage_pool_repair",
+            mcp: json!({"name": "pool1", "disk": "disk4"}),
+        },
+        J8b {
+            cap: "storage.volume.delete",
+            seed: "home-4bay",
+            setup: vec![],
+            args: vec!["storage", "volume", "delete", "volume1"],
+            tool: "nas_storage_volume_delete",
+            mcp: json!({"name": "volume1"}),
+        },
+    ]
+}
+
+/// Each of the four destructive capabilities, one by one, on a fixture where
+/// it is valid and with a due, unsettled (unrelated) SMART Job present: the
+/// dry-run succeeds with a plan and a token, through the CLI and through MCP,
+/// and no byte of the root directory changes.
 #[test]
-fn j8b_the_four_destructive_dry_runs_change_no_byte_with_a_due_unsettled_job() {
-    // (seed, the due Job's disk, spare disks for pool create, pool, volume, repair disk)
-    type Case<'a> = (&'a str, &'a str, &'a [&'a str], &'a str, &'a str, &'a str);
-    let cases: [Case; 4] = [
-        (
-            "bare-4bay",
-            "disk1",
-            &["disk2", "disk3"],
-            "pool1",
-            "volume1",
-            "disk4",
-        ),
-        (
-            "home-4bay",
-            "disk4",
-            &["disk4"],
-            "pool1",
-            "volume1",
-            "disk4",
-        ),
-        (
-            "home-4bay-degraded",
-            "disk1",
-            &["disk4"],
-            "pool1",
-            "volume1",
-            "disk4",
-        ),
-        (
-            "home-4bay-degraded",
-            "disk4",
-            &["disk4"],
-            "pool1",
-            "volume1",
-            "disk4",
-        ),
-    ];
-    let mut planned = 0;
-    for (i, (seed, smart_disk, spare, pool, volume, repl)) in cases.iter().enumerate() {
-        let root = seeded(&format!("x301b-j8b-{i}"), seed);
-        let due = start_smart(&root, smart_disk, "0");
-        let dry_runs = four_dry_runs(pool, volume, repl, spare);
+fn j8b_each_destructive_dry_run_plans_and_changes_no_byte_with_a_due_unsettled_job_over_cli_and_mcp()
+ {
+    for (i, c) in j8b_cases().iter().enumerate() {
+        let root = seeded(&format!("x301b-j8b-{i}"), c.seed);
+        for s in &c.setup {
+            high_ok(&root, s, &[]);
+        }
+        // An unrelated Job: a spare disk nothing here refers to.
+        let spare = add_spare(&root, 5);
+        let due = start_smart(&root, &spare, "0");
         let snap = root.snapshot();
-        for a in &dry_runs {
-            let a: Vec<&str> = a.iter().map(String::as_str).collect();
-            let r = dry(&root, &a[..], &[]);
-            if r.code == 0 {
-                planned += 1;
-                assert!(!r.token().is_empty());
-            } else {
-                assert_ne!(r.code, 10, "{a:?}: {}", r.env);
-            }
-            assert!(root.snapshot() == snap, "case {i}: {a:?} wrote");
-        }
-        // The same four through MCP.
+        let files = root.files();
+
+        // CLI.
+        let r = dry(&root, &c.args, &[]);
+        assert_eq!(r.code, 0, "{}: CLI dry-run: {}", c.cap, r.env);
+        assert_eq!(r.env["ok"], json!(true), "{}: {}", c.cap, r.env);
+        assert_eq!(r.env["dry_run"], json!(true), "{}: {}", c.cap, r.env);
+        assert_eq!(r.env["capability"], json!(c.cap), "{}: {}", c.cap, r.env);
+        let cli_tok = r.token();
+        assert!(!cli_tok.is_empty(), "{}: empty token", c.cap);
+        assert_eq!(
+            payload_of(&cli_tok)["cap"],
+            json!(c.cap),
+            "{}: the token is for the capability",
+            c.cap
+        );
+        assert!(root.snapshot() == snap, "{}: CLI dry-run wrote", c.cap);
+        assert_eq!(root.files(), files, "{}: CLI dry-run wrote", c.cap);
+
+        // MCP.
         let mut p = root.mcp(&["--max-risk", "admin"]);
-        let calls = [
-            (
-                "nas_storage_pool_create",
-                json!({"name": "pnew", "raid": "basic", "disks": spare, "dry_run": true}),
-            ),
-            (
-                "nas_storage_pool_delete",
-                json!({"name": pool, "dry_run": true}),
-            ),
-            (
-                "nas_storage_pool_repair",
-                json!({"name": pool, "disk": repl, "dry_run": true}),
-            ),
-            (
-                "nas_storage_volume_delete",
-                json!({"name": volume, "dry_run": true}),
-            ),
-        ];
-        for (tool, args) in calls {
-            let e = envelope(&p.call_tool(tool, args));
-            assert_eq!(e["dry_run"], json!(true), "{tool}: {e}");
-            assert!(root.snapshot() == snap, "case {i}: {tool} wrote");
-        }
+        let mut args = c.mcp.clone();
+        args["dry_run"] = json!(true);
+        let e = envelope(&p.call_tool(c.tool, args));
+        assert_eq!(e["ok"], json!(true), "{}: MCP dry-run: {e}", c.cap);
+        assert_eq!(e["dry_run"], json!(true), "{}: {e}", c.cap);
+        assert_eq!(e["capability"], json!(c.cap), "{}: {e}", c.cap);
+        let mcp_tok = e["plan"]["confirmation"]["token"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{}: MCP plan has no token: {e}", c.cap));
+        assert!(!mcp_tok.is_empty(), "{}", c.cap);
+        assert_eq!(
+            token_facts(mcp_tok),
+            token_facts(&cli_tok),
+            "{}: CLI and MCP plan the same facts",
+            c.cap
+        );
         acc::mcp_finish(p);
-        // The Job is still due and unsettled.
+        assert!(root.snapshot() == snap, "{}: MCP dry-run wrote", c.cap);
+        assert_eq!(root.files(), files, "{}: MCP dry-run wrote", c.cap);
+
+        // The Job is still due and unsettled; reading it writes nothing.
         let g = ok(&root, &["job", "get", &due.to_string()]);
-        assert_eq!(g.env["data"]["job"]["phase"], json!("running"));
-        assert!(root.snapshot() == snap, "case {i}: job get wrote");
+        assert_eq!(g.env["data"]["job"]["phase"], json!("running"), "{}", c.cap);
+        assert!(root.snapshot() == snap, "{}: job get wrote", c.cap);
     }
-    assert!(planned >= 4, "only {planned} dry-runs reached a plan");
 
     // A due unsettled repair: the four are busy, byte for byte nothing.
     let root = seeded("x301b-j8b-repair", "home-4bay-degraded");
@@ -1478,6 +1503,7 @@ fn j9_corrupt_fixtures_are_e_state_corrupt_and_the_file_is_left_alone() {
         "duplicate slot",
         "over-allocation",
         "one-sided membership",
+        "in_pool disk missing from the members",
     ] {
         let root = seeded(
             &format!("x301b-j9c-{}", kind.replace(' ', "-")),
@@ -1492,7 +1518,19 @@ fn j9_corrupt_fixtures_are_e_state_corrupt_and_the_file_is_left_alone() {
                 doc["volumes"][0]["size_bytes"] =
                     json!(doc["pools"][0]["size_bytes"].as_u64().unwrap() + 1);
             }
-            _ => doc["disks"][3]["pool"] = doc["pools"][0]["uid"].clone(),
+            "one-sided membership" => doc["disks"][3]["pool"] = doc["pools"][0]["uid"].clone(),
+            _ => {
+                // disk4 is `in_pool` and names pool1, but pool1 does not list it.
+                assert_eq!(doc["disks"][3]["id"], json!("disk4"));
+                assert!(
+                    !doc["pools"][0]["disks"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&doc["disks"][3]["uid"])
+                );
+                doc["disks"][3]["status"] = json!("in_pool");
+                doc["disks"][3]["pool"] = doc["pools"][0]["uid"].clone();
+            }
         }
         write_doc(&root, &doc);
         let snap = root.snapshot();
@@ -1524,9 +1562,10 @@ fn j9_corrupt_fixtures_are_e_state_corrupt_and_the_file_is_left_alone() {
 #[test]
 fn j10_issue_and_redeem_with_different_job_secs_is_state_changed_and_the_nonce_is_unspent() {
     let root = seeded("x301b-j10secs", "home-4bay-degraded");
-    let tok = ready(&root, &REPAIR, &[(JOB_SECS, "1")]);
+    let tok = ready(&root, &REPAIR, &[(JOB_SECS, "3600")]);
     let before = root.state_doc();
-    for other in [Some("2"), None] {
+    // ADR §6.8: cross-process acceptance only uses 0, 1 and 3600.
+    for other in [Some("1"), Some("0"), None] {
         let env: Vec<(&str, &str)> = other.map(|s| (JOB_SECS, s)).into_iter().collect();
         let r = redeem(&root, &REPAIR, &tok, &env);
         r.assert_refused("E_PLAN_STALE", "state_changed");
@@ -1538,9 +1577,9 @@ fn j10_issue_and_redeem_with_different_job_secs_is_state_changed_and_the_nonce_i
         );
         assert_eq!(doc["jobs"], json!([]));
     }
-    let r = redeem(&root, &REPAIR, &tok, &[(JOB_SECS, "1")]);
+    let r = redeem(&root, &REPAIR, &tok, &[(JOB_SECS, "3600")]);
     assert_eq!(r.code, 0, "the same duration redeems: {}", r.env);
-    assert_eq!(r.env["data"]["job"]["duration_secs"], json!(1));
+    assert_eq!(r.env["data"]["job"]["duration_secs"], json!(3600));
 }
 
 // ===========================================================================
@@ -1958,8 +1997,29 @@ fn j18_a_terminal_job_may_point_at_a_deleted_pool_and_volume_and_the_profile_sti
         "uids are not reused"
     );
     let got = stored(&root);
+    // The complete old record, field by field: nothing was re-pointed.
+    let (want_fields, got_fields) = (record.as_object().unwrap(), got.as_object().unwrap());
+    assert_eq!(
+        want_fields.keys().collect::<Vec<_>>(),
+        got_fields.keys().collect::<Vec<_>>(),
+        "the record keeps its fields"
+    );
+    for (k, v) in want_fields {
+        assert_eq!(&got[k], v, "old terminal Job field `{k}` changed");
+    }
     assert_eq!(got["target"], json!(old_pool));
     assert_ne!(got["target"], json!(new_pool));
+    let claims = got["claims"].as_array().unwrap();
+    assert_eq!(claims, record["claims"].as_array().unwrap());
+    assert!(claims.contains(&json!(old_pool)) || claims.contains(&json!(old_volume)));
+    for c in claims {
+        assert_ne!(c, &json!(new_pool), "claims name the new pool");
+        assert_ne!(c, &json!(new_volume), "claims name the new volume");
+    }
+    // The stored state agrees with the reader.
+    let stored_job = root.state_doc()["jobs"][0].clone();
+    assert_eq!(stored_job["target"], json!(old_pool));
+    assert_eq!(stored_job["claims"], record["claims"]);
     assert_membership(&root.state_doc(), "J18");
     assert_complete(&root, "J18");
 }
@@ -1973,6 +2033,8 @@ fn j18_a_terminal_job_may_point_at_a_deleted_pool_and_volume_and_the_profile_sti
 /// prompt, fixture seed, setup, args).
 struct Cap {
     id: &'static str,
+    /// The number of facts the plan lists (checked against the token).
+    facts: usize,
     tool: &'static str,
     /// What the prompt asks to type (the target name).
     answer: &'static str,
@@ -1988,6 +2050,7 @@ fn caps() -> Vec<Cap> {
     vec![
         Cap {
             id: "storage.pool.repair",
+            facts: 51,
             tool: "nas_storage_pool_repair",
             answer: "pool1",
             seed: "home-4bay-degraded",
@@ -1997,6 +2060,7 @@ fn caps() -> Vec<Cap> {
         },
         Cap {
             id: "storage.pool.create",
+            facts: 27,
             tool: "nas_storage_pool_create",
             answer: "pa",
             seed: "bare-4bay",
@@ -2009,6 +2073,7 @@ fn caps() -> Vec<Cap> {
         },
         Cap {
             id: "storage.pool.delete",
+            facts: 29,
             tool: "nas_storage_pool_delete",
             answer: "pa",
             seed: "bare-4bay",
@@ -2021,6 +2086,7 @@ fn caps() -> Vec<Cap> {
         },
         Cap {
             id: "storage.volume.delete",
+            facts: 7,
             tool: "nas_storage_volume_delete",
             answer: "volume1",
             seed: "home-4bay",
@@ -2057,7 +2123,21 @@ fn token_facts(tok: &str) -> Vec<(String, String)> {
 #[cfg(windows)]
 mod conpty {
     use super::*;
-    use acc::pty::{STDIN_PIPE, run_nas};
+    use acc::pty::{STDIN_PIPE, run_nas_cols};
+
+    /// Wide enough that no fact line wraps: every line is compared whole.
+    const COLS: i16 = 400;
+
+    fn run_nas(
+        state: &std::path::Path,
+        args: &[&str],
+        layout: acc::pty::Layout,
+        stdin: &[u8],
+        answer: Option<&str>,
+        env: &[(&str, &str)],
+    ) -> acc::pty::Console {
+        run_nas_cols(state, args, layout, stdin, answer, env, COLS)
+    }
 
     /// The screen without VT control sequences and without any white space
     /// (the pseudo console wraps long lines).
@@ -2102,15 +2182,10 @@ mod conpty {
             )
         });
         for (i, (k, v)) in facts.iter().enumerate() {
-            // A line longer than the console (200 columns) is repainted by the
-            // pseudo console at its wrap point; its first 150 characters are
-            // compared, every shorter line whole.
+            // No truncation: the console is 400 columns, so nothing wraps.
             let line: String = format!("{}.{k}:{v}", i + 1)
                 .split_whitespace()
-                .collect::<String>()
-                .chars()
-                .take(150)
-                .collect();
+                .collect::<String>();
             let at = text[cursor..].find(&line).unwrap_or_else(|| {
                 panic!("{what}: fact {line:?} missing or out of order on {screen:?}")
             });
@@ -2125,7 +2200,16 @@ mod conpty {
             // The terminal prompt of the process that redeems.
             let a = cap_root(&format!("x301b-j10p-{}", cap.id), &cap);
             let facts = token_facts(&issue(&a, &cap.args, &[]));
-            assert!(!facts.is_empty(), "{}", cap.id);
+            assert_eq!(facts.len(), cap.facts, "{}: fact count", cap.id);
+            // The long closing lines (what stays permanently erased or
+            // removed) are among the facts compared whole below.
+            if cap.id == "storage.pool.repair" || cap.id == "storage.pool.delete" {
+                assert!(
+                    facts.iter().any(|(_, v)| v.contains("permanently")),
+                    "{}: the plan states the permanent effect",
+                    cap.id
+                );
+            }
             let prompted = run_nas(
                 &a.state(),
                 &cap.args,
@@ -2251,6 +2335,7 @@ mod elicitation {
             // The same fixture as the CLI prompt: its facts are the reference.
             let reference = cap_root(&format!("x301b-j10e0-{}", cap.id), &cap);
             let facts = token_facts(&issue(&reference, &cap.args, &[]));
+            assert_eq!(facts.len(), cap.facts, "{}: fact count", cap.id);
 
             let root = cap_root(&format!("x301b-j10e-{}", cap.id), &cap);
             let mut p = start(&root);

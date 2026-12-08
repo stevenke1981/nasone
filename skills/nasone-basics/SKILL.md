@@ -120,7 +120,7 @@ nas share create --input '{"name":"docs","volume":"volume1"}' --json
 
 ## Destructive and admin work: plan, approve, redeem
 
-Capabilities with risk `destructive` or `admin` need two independent things: a valid plan token, and a human approval. Missing either one is refused. Today these are `share.delete`, `user.delete`, `storage.pool.create`, `storage.pool.delete`, `storage.pool.repair` and `storage.volume.delete`. The flow is the same for all of them.
+Capabilities with risk `destructive` or `admin` need two independent things: a valid plan token, and a human approval. Missing either one is refused. Today these are, destructive: `share.delete`, `user.delete`, `storage.pool.create`, `storage.pool.delete`, `storage.pool.repair` and `storage.volume.delete`; admin: `group.delete`, `group.member.add`, `group.member.remove`, `share.permission.set` and `user.password.set`. `nas --json help` is the authoritative list (each entry has a `risk`). The flow is the same for all of them.
 
 1. **Issue a token.** Run the command with `--dry-run`. Nothing is written. The envelope carries `plan.confirmation`:
 
@@ -179,7 +179,7 @@ nas job wait 10 --timeout 60 --json    # poll once a second, then settle
 - `job wait` (default 60 s, 1 to 3600) polls and, once the Job is due, settles it and prints the settle envelope. A timeout gives `E_TIMEOUT` (exit 9) and changes nothing; the Job keeps running.
 - `nas job settle <ID>` settles a due Job by hand. Before it is due: `E_PRECONDITION`, `details.reason = "job_running"` (exit 7), with `details.eta_secs`. A finished Job is returned as it is, with no write.
 - `ok: true` on a settle does not mean success. Read `data.job.phase`: `succeeded`, `failed` (the outcome was a failure; `error` says why) or `cancelled`.
-- `nas job cancel <ID>` works only before the Job is due. After that, or once finished: `E_PRECONDITION`, `details.reason = "job_finished"`; settle it instead.
+- `nas job cancel <ID>` works only before the Job is due. After that, or once it succeeded or failed: `E_PRECONDITION`, `details.reason = "job_finished"`; settle it instead. Cancelling a Job that is already `cancelled` is idempotent: `ok: true`, the stored record is returned, and nothing is written (the revision and the audit trail do not move).
 - Cancelling needs the permission to start the Job's capability under the current profile. Otherwise: `E_PERMISSION_DENIED` (exit 5), `details.reason = "job_origin_not_permitted"`. Stop and tell the user.
 - A resource that a running Job claims refuses other work: `E_CONFLICT` (exit 4), `details.reason = "resource_busy"`, `details.job_id`. This code is not retryable, so do not loop on it. Wait for that Job (`nas job wait <job_id>`), then try again, or ask the user.
 - If a reply to a Job start is lost, you cannot tell whether the Job started. Do not assume it did not: look in `nas job list --state all --json`, matching the capability, the target and `start_request_id` when you have it. Do not resend a SMART test. `nasone-storage` has the repair case.

@@ -142,13 +142,18 @@ pub struct Pty {
 impl Pty {
     /// Starts `cmdline` with environment `env` (`KEY=VALUE` entries).
     pub fn spawn(cmdline: &str, env: &[String], layout: Layout) -> Pty {
+        Pty::spawn_cols(cmdline, env, layout, 200)
+    }
+
+    /// As [`Pty::spawn`] with a pseudo console `cols` columns wide.
+    pub fn spawn_cols(cmdline: &str, env: &[String], layout: Layout, cols: i16) -> Pty {
         let (pty_in_r, pty_in_w) = pipe(false);
         let (pty_out_r, pty_out_w) = pipe(false);
         let mut hpc: HANDLE = null_mut();
         // SAFETY: the two pipe handles are valid; `hpc` receives the
         // pseudo console handle.
         let hr = unsafe {
-            CreatePseudoConsole(COORD { x: 200, y: 50 }, pty_in_r, pty_out_w, 0, &mut hpc)
+            CreatePseudoConsole(COORD { x: cols, y: 50 }, pty_in_r, pty_out_w, 0, &mut hpc)
         };
         assert_eq!(hr, 0, "CreatePseudoConsole hr={hr:#x}");
         let mut size = 0usize;

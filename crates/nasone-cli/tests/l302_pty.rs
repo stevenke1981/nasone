@@ -8,7 +8,10 @@
 mod acc;
 
 use acc::high::ADMIN;
-use acc::pty::{STDIN_PIPE, run_nas};
+use acc::pty::{STDIN_PIPE, run_nas_cols};
+
+/// Wide enough that no fact line wraps: every line is compared whole.
+const COLS: i16 = 400;
 use acc::{Root, nas};
 
 /// The screen without VT control sequences (CSI and OSC): the pseudo console
@@ -43,8 +46,8 @@ fn strip_vt(screen: &str) -> String {
 }
 
 /// The numbered fact lines of a rendered screen: every line of the form
-/// `<n>. <key>: <value>` after the `details (` header, cut at 150 characters
-/// (a line longer than the 200-column console is repainted at its wrap).
+/// `<n>. <key>: <value>` after the `details (` header, whole (the console is
+/// 400 columns wide, so no line wraps).
 fn fact_lines(screen: &str) -> Vec<String> {
     strip_vt(screen)
         .lines()
@@ -55,7 +58,7 @@ fn fact_lines(screen: &str) -> Vec<String> {
             l.split_once(". ")
                 .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
         })
-        .map(|l| l.chars().take(150).collect())
+        .map(str::to_owned)
         .collect()
 }
 
@@ -67,7 +70,15 @@ fn j10_the_prompt_and_nas_approve_show_the_same_facts_for_pool_repair() {
     assert_eq!(init.code, 0, "{}", init.env);
     let args = ["storage", "pool", "repair", "pool1", "--disk", "disk4"];
     // The facts of the token this process signs, shown at the prompt.
-    let prompted = run_nas(&root.state(), &args, STDIN_PIPE, b"", Some("pool1"), &[]);
+    let prompted = run_nas_cols(
+        &root.state(),
+        &args,
+        STDIN_PIPE,
+        b"",
+        Some("pool1"),
+        &[],
+        COLS,
+    );
     assert!(prompted.prompted(), "{:?}", prompted.screen);
     let at_prompt = fact_lines(&prompted.screen);
     assert!(!at_prompt.is_empty(), "no facts: {:?}", prompted.screen);
@@ -86,13 +97,14 @@ fn j10_the_prompt_and_nas_approve_show_the_same_facts_for_pool_repair() {
         .as_str()
         .expect("token")
         .to_owned();
-    let approved = run_nas(
+    let approved = run_nas_cols(
         &root2.state(),
         &["approve", &token],
         STDIN_PIPE,
         b"",
         Some("pool1"),
         &[],
+        COLS,
     );
     assert_eq!(fact_lines(&approved.screen), at_prompt);
 }
