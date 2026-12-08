@@ -1,0 +1,39 @@
+{
+  "audit_file_bytes_initial": 40777749,
+  "audit_lines_initial": 100000,
+  "audit_read_fixture_sha256": {
+    "audit": "54a0a9100c36ef64f6f80cf96097dee65c9bdf551478edaffdf9ed4056605dd6",
+    "state": "c7bdb8b04b368cd1283046c7969769bcfed15cddbc7a359f7d9805bc26859ea6"
+  },
+  "audit_runs_each": {
+    "release": 16,
+    "timed": 12
+  },
+  "audit_warmups": 3,
+  "audit_writer_final_revision": {
+    "release": 100018,
+    "timed": 100014
+  },
+  "executables_sha256": {
+    "batch2": "e5ba70d661c5706c449789de35b9612c4125db62f9ea7e547eca8a39ea0326d1",
+    "batch3": "eb93246c3fd9ef4f6761bbc564545a1c4990516f2c7257a381d2d2832769b7ca",
+    "traced": "c83bb24af2b74579220fc7256971a2524d1338b90cc5bfa71ebc98122f4c8df6"
+  },
+  "job_runs_each": 24,
+  "mode": "sample",
+  "python": "3.15.2",
+  "retained_jobs": 256,
+  "retained_jobs_share_pairs": 24,
+  "small_job_share_warmups": 4,
+  "small_share_pairs": 48,
+  "source": {
+    "batch2": "2ccfc3f0e048cb8605694e87bcb2b8671d1406f5",
+    "batch3": "eddb8dfe32f64d0851386c1a79eebe2cbf0592c0",
+    "traced": "eddb8dfe32f64d0851386c1a79eebe2cbf0592c0"
+  },
+  "state_file_bytes_before_samples": {
+    "terminal_jobs": 140016,
+    "zero_jobs": 3151
+  },
+  "windows": "10.0.22631"
+}
